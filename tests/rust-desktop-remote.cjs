@@ -1130,12 +1130,17 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http:
       assert.equal(previews[0].error, true);
       assert.equal(previews[0].sampledAt, null);
       assert.equal(previews[1].error, false);
+      const generations = new Map(rows.map(({ key, terminalGeneration }) => [key, terminalGeneration]));
+      assert.match(previews[1].terminalGeneration, /^[0-9a-f]{64}$/);
+      assert.equal(previews[1].terminalGeneration, generations.get(terminalKey));
       assert.match(previews[1].text, /TERMINAL READY/);
       assert.doesNotMatch(previews[1].text, /SSH TERMINAL READY/);
       assert.ok(previews[1].sampledAt > 0);
       if (sshTarget) {
         assert.equal(previews[2].error, false);
         assert.match(previews[2].text, /SSH TERMINAL READY/);
+        assert.equal(previews[2].terminalGeneration, generations.get(remoteKeys[0]));
+        assert.notEqual(previews[2].terminalGeneration, previews[1].terminalGeneration);
       }
       assert.match((await reply('terminal:previews', [[terminalKey, terminalKey]])).error, /unique units/);
       assert.equal(tmux('display-message', '-p', '-t', terminalId, '#{window_width}x#{window_height}'), originalSize);
@@ -1146,6 +1151,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http:
       assert.equal(historySearch.searched, previewKeys.length - 1);
       assert.deepEqual(historySearch.errors, [unconfiguredKey]);
       assert.match(historySearch.matches.find(({ key }) => key === terminalKey)?.excerpt ?? '', /^TERMINAL READY/);
+      assert.ok(historySearch.matches.every(({ key, terminalGeneration }) => terminalGeneration === generations.get(key)));
       if (sshTarget) {
         assert.match(historySearch.matches.find(({ key }) => key === remoteKeys[0])?.excerpt ?? '', /^SSH TERMINAL READY/);
       }
@@ -1274,11 +1280,13 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http:
     const actionArgs = [lifecycleName, 'local'];
     const stoppedRequest = randomUUID();
     const stopResult = { name: lifecycleName, action: 'stop' };
+    let reviewedGeneration;
     await withPhone(async (connected, rpc, reply) => {
       assert.ok(connected.capabilities.includes('interrupt') && connected.capabilities.includes('stop'));
       const rows = (await rpc('inventory', [])).sessions;
       const lifecycle = rows.find((row) => row.id === lifecycleName && row.hostId === 'local');
       assert.ok(lifecycle?.canInterrupt && lifecycle?.canStop);
+      reviewedGeneration = lifecycle.terminalGeneration;
       assert.match((await reply('stop', actionArgs)).error, /Open the terminal/);
       const handle = await rpc('terminal:open', [lifecycleName, 90, 25, 'local']);
       assert.match((await rpc('terminal:ready', [handle])).text, /LIFECYCLE READY/);
@@ -1302,11 +1310,23 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http:
     });
     const replacementLifecycleId = tmux('new-session', '-P', '-F', '#{session_id}', '-d', '-s', lifecycleName, 'sleep 600');
     tmux('set-option', '-t', replacementLifecycleId, '@hq_provider', 'terminal');
-    await withPhone(async (_connected, rpc) => {
+    await withPhone(async (_connected, rpc, reply) => {
       assert.deepEqual(await rpc('stop', actionArgs, stoppedRequest), stopResult);
+      const staleOpen = await reply('terminal:open', [lifecycleName, 90, 25, 'local', reviewedGeneration || '0'.repeat(64)]);
+      assert.match(staleOpen.error ?? '', /Terminal session changed/, 'A reviewed name must not open a replacement terminal');
+      assert.match(reviewedGeneration, /^[0-9a-f]{64}$/);
+      const replacement = await until('a fresh terminal generation after same-name replacement', async () => {
+        const row = (await rpc('inventory', [])).sessions.find((item) => item.id === lifecycleName && item.hostId === 'local');
+        return row?.terminalGeneration && row.terminalGeneration !== reviewedGeneration && row;
+      });
+      assert.match(replacement.terminalGeneration, /^[0-9a-f]{64}$/);
+      const current = await rpc('terminal:open', [lifecycleName, 90, 25, 'local', replacement.terminalGeneration]);
+      assert.equal((await rpc('terminal:ready', [current])).state.controller, null);
+      await rpc('terminal:close', [current]);
     });
     assert.equal(tmux('display-message', '-p', '-t', replacementLifecycleId, '#{session_name}'), lifecycleName);
     console.log('PASS production phone interrupt, managed stop and hook cleanup, and receipt replay with same-name replacement');
+    console.log('PASS phone attachment refuses an obsolete terminal generation and opens the reviewed replacement');
     const loopRequest = [loopName, 'local', loopFaultId];
     const loopReceipt = randomUUID();
     let loopOutcome;

@@ -68,7 +68,8 @@ export function PhoneTerminal({ client, session, fault, connected, onResume, onR
       addon.fit(); void client.request('terminal:resize', handle.current, term.cols, term.rows).catch(showError);
     }); resize.observe(node);
     setControl(null); setError('');
-    void client.request<string>('terminal:open', session.id, 100, 30, session.hostId).then(async (id) => {
+    const generation = session.terminalGeneration ? [session.terminalGeneration] : [];
+    void client.request<string>('terminal:open', session.id, 100, 30, session.hostId, ...generation).then(async (id) => {
       if (cancelled) { void client.request('terminal:close', id).catch(() => {}); return; }
       handle.current = id;
       const snapshot = await client.request<TerminalSnapshot>('terminal:ready', id);
@@ -83,7 +84,7 @@ export function PhoneTerminal({ client, session, fault, connected, onResume, onR
       if (handle.current) void client.request('terminal:close', handle.current).catch(() => {});
       handle.current = null; terminal.current = null; fit.current = null; term.dispose();
     };
-  }, [client, session.id, session.hostId, session.canAttach, session.stale, attached, attempt]); // Inventory refreshes must not detach a terminal.
+  }, [client, session.id, session.hostId, session.terminalGeneration, session.canAttach, session.stale, attached, attempt]); // Inventory refreshes must not detach a terminal.
 
   async function take() {
     if (!handle.current) return;
@@ -116,7 +117,8 @@ export function PhoneTerminal({ client, session, fault, connected, onResume, onR
     finally { setBusy(false); }
   }
   async function send() {
-    if (!draft || !handle.current || !canControl) return;
+    const target = handle.current;
+    if (!draft || !target || !canControl) return;
     setBusy(true); setError('');
     try {
       // xterm.paste uses the provider's bracketed-paste mode. Resolve its write
@@ -127,9 +129,10 @@ export function PhoneTerminal({ client, session, fault, connected, onResume, onR
       writable.current = false;
       term.paste(draft);
       listener.dispose(); writable.current = true;
-      await client.request('terminal:write', handle.current, data.join(''));
-      await client.request('terminal:write', handle.current, '\r');
-      setDraft('');
+      await client.request('terminal:write', target, data.join(''));
+      if (handle.current !== target || !writable.current) return;
+      await client.request('terminal:write', target, '\r');
+      setDraft((current) => current === draft ? '' : current);
     } catch (cause) { showError(cause); } finally { setBusy(false); }
   }
   async function upload(file: File) {

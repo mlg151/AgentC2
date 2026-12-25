@@ -810,6 +810,10 @@ fn project_phone_inventory(inventory: &mut Value, live: &std::collections::HashS
                 for field in ["canResume", "providerSessionId", "roeProfile"] {
                     projected.insert(field.to_owned(), row[field].clone());
                 }
+            } else if row["canAttach"] == true
+                && let Some(generation) = row["terminalGeneration"].as_str()
+            {
+                projected.insert("terminalGeneration".into(), json!(generation));
             }
         }
         *row = Value::Object(projected);

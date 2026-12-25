@@ -30,6 +30,7 @@ export interface Session {
   canStop?: boolean;
   hostId: string;
   hostName: string;
+  terminalGeneration?: string;
   stale?: boolean;
   missing?: boolean;
   exitCode?: number | null;
@@ -103,8 +104,8 @@ export interface AttentionItem { id: string; sessionKey: string; hostId: string;
 
 export interface TerminalState { id: string; cols: number; rows: number; controller: { id: string; name: string } | null; canControl: boolean; exitCode: number | null; connection: 'connecting' | 'connected' | 'reconnecting' | 'exited' }
 export interface TerminalSnapshot { text: string; sequence: number; state: TerminalState }
-export interface UnitPreview { key: string; text: string; sampledAt: number | null; error: boolean }
-export interface HistoryMatches { matches: { key: string; line: number; excerpt: string }[]; searched: number; total: number; truncated: boolean; errors: string[] }
+export interface UnitPreview { key: string; text: string; sampledAt: number | null; error: boolean; terminalGeneration?: string }
+export interface HistoryMatches { matches: { key: string; line: number; excerpt: string; terminalGeneration?: string }[]; searched: number; total: number; truncated: boolean; errors: string[] }
 export interface PairedDevice { id: string; name: string; createdAt: string; expiresAt: number }
 export interface RemoteConfig { enabled: boolean; port: number; url: string; transport?: 'https' | 'tailnet-http' }
 export interface RemoteStatus extends RemoteConfig { running: boolean; error: string; devices: PairedDevice[] }

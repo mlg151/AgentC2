@@ -10,6 +10,7 @@ use std::{
 use axum::extract::ws::WebSocket;
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{
     sync::{Mutex as AsyncMutex, Semaphore, watch},
     time::Instant,
@@ -60,6 +61,23 @@ pub(super) const RPCS: [&str; 11] = [
 pub(super) const LIFECYCLE_RPCS: [&str; 4] = ["stop", "interrupt", "flash:decide", "image:upload"];
 pub(super) const LOOP_RPCS: [&str; 3] = ["loop:review", "loop:interrupt", "loop:reset"];
 const VIEWS_PER_SOCKET: usize = 4;
+
+// Bind a phone's review to both the configured endpoint and the tmux session.
+// Keep the server PID and tmux ID out of the paired inventory.
+fn terminal_generation(route: &ConfiguredRoute, identity: &TmuxIdentity) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"AgentC2 terminal generation v1\0");
+    digest.update((route.id.len() as u64).to_be_bytes());
+    digest.update(route.id.as_bytes());
+    if let Some((target, port)) = &route.ssh {
+        digest.update(b"ssh");
+        digest.update(port.to_be_bytes());
+        digest.update(target.as_bytes());
+    }
+    digest.update(b"\0");
+    digest.update(identity.generation().as_bytes());
+    format!("{:x}", digest.finalize())
+}
 
 /// A live, shared attachment. Its writer owns the actual PTY. Dropping the
 /// last viewer closes the input channel and ends only the attachment client.
@@ -496,8 +514,15 @@ impl Terminals {
         cols: u16,
         rows: u16,
     ) -> Result<Arc<LiveTerminal>, String> {
-        self.open(host_id, name, cols.clamp(20, 400), rows.clamp(3, 150), true)
-            .await
+        self.open(
+            host_id,
+            name,
+            cols.clamp(20, 400),
+            rows.clamp(3, 150),
+            true,
+            None,
+        )
+        .await
     }
 
     async fn open(
@@ -507,6 +532,7 @@ impl Terminals {
         cols: u16,
         rows: u16,
         desktop: bool,
+        expected_generation: Option<&str>,
     ) -> Result<Arc<LiveTerminal>, String> {
         if name.is_empty()
             || name.len() > 80
@@ -591,6 +617,11 @@ impl Terminals {
         };
         if !self.current(&route) {
             return Err("Terminal host changed; refresh the session list".into());
+        }
+        if expected_generation
+            .is_some_and(|expected| expected != terminal_generation(&route, &identity))
+        {
+            return Err("Terminal session changed; refresh the session list".into());
         }
         if let Some(active) = existing.upgrade()
             && active.identity == identity
@@ -888,6 +919,8 @@ impl Terminals {
         });
         if let Some(chat) = chat_session_id {
             value["chatSessionId"] = json!(chat);
+        } else if row.state == "live" {
+            value["terminalGeneration"] = json!(terminal_generation(route, &session.identity));
         }
         value
     }
@@ -1040,6 +1073,23 @@ impl TerminalViews {
                         value.clamp(f64::from(min), f64::from(max)) as u16
                     })
             };
+            let expected_generation = match request.args.get(4) {
+                None | Some(Value::Null) => None,
+                Some(Value::String(generation))
+                    if generation.len() == 64
+                        && generation.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                {
+                    Some(generation.as_str())
+                }
+                _ => {
+                    return send_json_error(
+                        socket,
+                        Some(&request.id),
+                        "Invalid terminal generation",
+                    )
+                    .await;
+                }
+            };
             let source = match terminals
                 .open(
                     host,
@@ -1047,6 +1097,7 @@ impl TerminalViews {
                     dimension(1, 100, 20, 400),
                     dimension(2, 30, 3, 150),
                     false,
+                    expected_generation,
                 )
                 .await
             {

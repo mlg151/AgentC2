@@ -33,7 +33,7 @@ async function routePhone(context, service) {
       create: input => service.create(input, false),
       'session:rename': service.renameSession,
       'chat:open': service.chats?.open, 'chat:ready': service.chats?.ready, 'chat:close': service.chats?.close,
-      'terminal:open': () => service.terminals.open(socket),
+      'terminal:open': (...args) => service.terminals.open(socket, ...args),
       'terminal:ready': service.terminals.ready, 'terminal:close': service.terminals.close,
       'terminal:resize': () => null, 'terminal:previews': service.terminalPreviews,
       'terminal:search': service.searchHistory,

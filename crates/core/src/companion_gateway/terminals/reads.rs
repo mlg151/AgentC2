@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use super::{
     ConfiguredRoute, LiveTmuxSession, Request, TerminalHistory, Terminals, list_live_terminals,
+    terminal_generation,
 };
 use crate::companion_gateway::{
     now_ms,
@@ -20,7 +21,11 @@ enum TerminalRead<'a> {
 }
 
 enum TerminalReadResult {
-    Snapshot(String, u64),
+    Snapshot {
+        text: String,
+        sampled_at: u64,
+        generation: String,
+    },
     History(Vec<Value>, bool),
 }
 
@@ -29,8 +34,8 @@ impl Terminals {
         let keys = preview_keys(request)?;
         let mut snapshots = self.read_live_units(&keys, TerminalRead::Snapshot).await?;
         Ok(Value::Array(keys.iter().map(|key| {
-            if let Some(TerminalReadResult::Snapshot(text, sampled_at)) = snapshots.remove(*key) {
-                json!({"key": key, "text": text, "sampledAt": sampled_at, "error": false})
+            if let Some(TerminalReadResult::Snapshot {text, sampled_at, generation}) = snapshots.remove(*key) {
+                json!({"key": key, "text": text, "sampledAt": sampled_at, "error": false, "terminalGeneration": generation})
             } else {
                 json!({"key": key, "text": "Snapshot unavailable", "sampledAt": null, "error": true})
             }
@@ -142,14 +147,24 @@ impl TerminalRead<'_> {
                     TerminalHistory::capture_bound_preview(route.route(), &session.identity, home)
                         .await
                         .ok()?;
-                Some(TerminalReadResult::Snapshot(text, now_ms()))
+                Some(TerminalReadResult::Snapshot {
+                    text,
+                    sampled_at: now_ms(),
+                    generation: terminal_generation(route, &session.identity),
+                })
             }
             Self::History(query) => {
                 let capture =
                     TerminalHistory::capture_bound_history(route.route(), &session.identity, home)
                         .await
                         .ok()?;
-                let (matches, truncated) = history_matches(&capture.text, query, key);
+                let (mut matches, truncated) = history_matches(&capture.text, query, key);
+                if !matches.is_empty() {
+                    let generation = json!(terminal_generation(route, &session.identity));
+                    for result in &mut matches {
+                        result["terminalGeneration"] = generation.clone();
+                    }
+                }
                 Some(TerminalReadResult::History(
                     matches,
                     truncated || capture.truncated,

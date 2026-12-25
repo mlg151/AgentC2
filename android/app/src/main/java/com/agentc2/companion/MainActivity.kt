@@ -588,11 +588,12 @@ private fun HistorySearch(m: CompanionModel) {
             !row.optBoolean("stale") && row.optString("key").isNotBlank()
     }.distinctBy { it.optString("key") }.take(200).associateBy { it.optString("key") }
     val keys = terminals.keys.toList()
+    val targets = terminals.mapValues { (_, row) -> row.optString("terminalGeneration") }
     var query by rememberSaveable(origin) { mutableStateOf("") }
-    var response by remember(origin, connected, keys) { mutableStateOf<JSONObject?>(null) }
-    var error by remember(origin, connected, keys) { mutableStateOf("") }
-    var searching by remember(origin, connected, keys) { mutableStateOf(false) }
-    var revision by remember(origin, connected, keys) { mutableIntStateOf(0) }
+    var response by remember(origin, connected, targets) { mutableStateOf<JSONObject?>(null) }
+    var error by remember(origin, connected, targets) { mutableStateOf("") }
+    var searching by remember(origin, connected, targets) { mutableStateOf(false) }
+    var revision by remember(origin, connected, targets) { mutableIntStateOf(0) }
     Field("Search retained history", query) {
         query = it
         revision++
@@ -623,7 +624,9 @@ private fun HistorySearch(m: CompanionModel) {
     }
     if (error.isNotEmpty()) Text(error)
     response?.let { result ->
-        val matches = result.optJSONArray("matches").rows().filter { it.optString("key") in terminals }
+        val matches = result.optJSONArray("matches").rows().filter { match ->
+            targets[match.optString("key")] == match.optString("terminalGeneration")
+        }
         val searched = result.optInt("searched")
         val matchLabel = if (matches.size == 1) "1 match" else "${matches.size} matches"
         val searchLabel = if (searched == 1) "1 terminal searched" else "$searched terminals searched"
@@ -673,12 +676,12 @@ private fun Overwatch(m: CompanionModel) {
     var refresh by remember(origin) { mutableIntStateOf(0) }
     val current = page.coerceIn(pages.indices)
     val rows = pages[current]
-    val keys = rows.map { it.optString("key") }
+    val targets = rows.map { it.optString("key") to it.optString("terminalGeneration") }
     val connected = m.connected
-    var snapshots by remember(origin, keys, refresh, connected) { mutableStateOf<Map<String, JSONObject>?>(null) }
-    var error by remember(origin, keys, refresh, connected) { mutableStateOf("") }
-    LaunchedEffect(origin, keys, refresh, connected) {
-        if (connected) m.call("terminal:previews", JSONArray(keys),
+    var snapshots by remember(origin, targets, refresh, connected) { mutableStateOf<Map<String, JSONObject>?>(null) }
+    var error by remember(origin, targets, refresh, connected) { mutableStateOf("") }
+    LaunchedEffect(origin, targets, refresh, connected) {
+        if (connected) m.call("terminal:previews", JSONArray(targets.map { it.first }),
             onError = { error = it }, onNoReply = { error = "No reply for terminal snapshots." }) { result ->
             snapshots = (result as? JSONArray).rows().associateBy { it.optString("key") }
         }
@@ -696,7 +699,7 @@ private fun Overwatch(m: CompanionModel) {
     }
     rows.forEach { row ->
         val key = row.optString("key")
-        val snapshot = snapshots?.get(key)
+        val snapshot = snapshots?.get(key)?.takeIf { it.optString("terminalGeneration") == row.optString("terminalGeneration") }
         val title = row.optString("title", row.optString("id"))
         val host = row.optString("hostName", row.optString("hostId"))
         key(key) {

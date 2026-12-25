@@ -7,28 +7,35 @@ export function PhoneHistory({ sessions, onSelect, onClose }: { sessions: Sessio
   const hosts = new Map(terminals.map((session) => [session.hostId, session.hostName]));
   const [query, setQuery] = useState('');
   const [host, setHost] = useState('');
-  const [result, setResult] = useState<HistoryMatches | null>(null);
+  const [searchResult, setSearchResult] = useState<{ response: HistoryMatches; targets: Map<string, string | undefined> } | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const selected = host ? terminals.filter((session) => session.hostId === host) : terminals;
+  const result = searchResult?.response;
   const matches = (result?.matches ?? []).flatMap((match) => {
     const session = selected.find((entry) => entry.key === match.key);
-    return session ? [{ match, session }] : [];
+    const targets = searchResult?.targets;
+    return session && targets?.has(match.key) && targets.get(match.key) === match.terminalGeneration
+      && session.terminalGeneration === match.terminalGeneration ? [{ match, session }] : [];
   });
   async function search() {
-    setBusy(true); setError(''); setResult(null);
-    try { setResult(await window.agentHQ!.searchHistory(query.trim(), selected.slice(0, 200).map((session) => session.key))); }
+    setBusy(true); setError(''); setSearchResult(null);
+    const targets = new Map(selected.slice(0, 200).map(({ key, terminalGeneration }) => [key, terminalGeneration]));
+    try {
+      const response = await window.agentHQ!.searchHistory(query.trim(), [...targets.keys()]);
+      setSearchResult({ response, targets });
+    }
     catch (cause) { setError(String(cause)); }
     finally { setBusy(false); }
   }
   return <Modal title="Search session history" onClose={onClose} wide>
     <div className="dialog-heading"><h2>Search session history</h2><button aria-label="Close history search" onClick={onClose}>×</button></div>
-    {hosts.size > 1 ? <label>Host<select value={host} disabled={busy} onChange={(event) => { setHost(event.target.value); setResult(null); setError(''); }}>
+    {hosts.size > 1 ? <label>Host<select value={host} disabled={busy} onChange={(event) => { setHost(event.target.value); setSearchResult(null); setError(''); }}>
       <option value="">All hosts</option>
       {[...hosts].map(([id, name]) => <option key={id} value={id}>{name}</option>)}
     </select></label> : null}
     <form className="phone-history-search" onSubmit={(event) => { event.preventDefault(); void search(); }}>
-      <label>Search retained history<input value={query} onChange={(event) => { setQuery(event.target.value); setResult(null); setError(''); }} disabled={busy} minLength={3} maxLength={200} required /></label>
+      <label>Search retained history<input value={query} onChange={(event) => { setQuery(event.target.value); setSearchResult(null); setError(''); }} disabled={busy} minLength={3} maxLength={200} required /></label>
       <button type="submit" disabled={busy || query.trim().length < 3 || !selected.length}>{busy ? 'Searching…' : 'Search'}</button>
     </form>
     {error ? <p role="alert">{error}</p> : null}

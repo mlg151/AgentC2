@@ -164,6 +164,43 @@ class NativeProtocolTest {
         assertTrue(wire.sent.none { it.optString("method") == "terminal:open" || it.optString("method") == "terminal:close" })
     }
 
+    @Test fun reconnectRefusesASameNameReplacementAndKeepsTheOriginalDraft() {
+        val wire = attachSocket(model)
+        val original = obj("id" to "build", "hostId" to "desk", "key" to "desk/tmux:build",
+            "transport" to "terminal", "canAttach" to true, "terminalGeneration" to "a".repeat(64))
+        val replacement = JSONObject(original.toString()).put("terminalGeneration", "b".repeat(64))
+        model.open(original)
+        wire.reply(model, "terminal:open", "old-view")
+        val oldDraftKey = model.draftKey
+        model.drafts[oldDraftKey] = "only for the original build"
+        model.leaveForeground()
+
+        val reconnected = attachSocket(model)
+        model.refresh()
+        reconnected.reply(model, "inventory", obj("sessions" to JSONArray().put(replacement)))
+        assertEquals("", model.current)
+        assertEquals("The session changed while offline.", model.status)
+        assertTrue(reconnected.sent.none { it.optString("method") == "terminal:open" })
+        assertEquals("only for the original build", model.drafts[oldDraftKey])
+
+        model.open(replacement)
+        val request = reconnected.sent.single { it.optString("method") == "terminal:open" }.getJSONArray("args")
+        assertEquals("b".repeat(64), request.getString(4))
+        assertFalse(model.drafts.containsKey(model.draftKey))
+
+        reconnected.reply(model, "terminal:open", "reviewed-replacement")
+        val currentDraftKey = model.draftKey
+        model.drafts[currentDraftKey] = "reviewed replacement draft"
+        model.leaveForeground()
+        val sameSession = attachSocket(model)
+        model.refresh()
+        sameSession.reply(model, "inventory", obj("sessions" to JSONArray().put(JSONObject(replacement.toString()))))
+        val reopened = sameSession.sent.single { it.optString("method") == "terminal:open" }.getJSONArray("args")
+        assertEquals("b".repeat(64), reopened.getString(4))
+        assertEquals(currentDraftKey, model.draftKey)
+        assertEquals("reviewed replacement draft", model.drafts[model.draftKey])
+    }
+
     @Test fun monitorRequiresPermissionAndASavedOrigin() {
         val controller = Robolectric.buildService(AlertService::class.java).create()
         val service = controller.get()

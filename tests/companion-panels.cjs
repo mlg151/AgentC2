@@ -1,9 +1,13 @@
 const assert = require('node:assert/strict');
 const { phoneComponent } = require('./fixtures/phone-component.cjs');
 (async () => {
-  const session = { key: 'build/tmux:alpha', title: 'Alpha', hostId: 'build', hostName: 'Build', canAttach: true }, calls = [], selected = [];
-  const other = { ...session, key: 'qa/tmux:alpha', hostId: 'qa', hostName: 'QA' };
-  let result = { matches: [{ key: session.key, line: 4, excerpt: 'Needle found' }, { key: other.key, line: 7, excerpt: 'Wrong host' }], searched: 1, total: 1, errors: [], truncated: false };
+  const session = { key: 'build/tmux:alpha', title: 'Alpha', hostId: 'build', hostName: 'Build', canAttach: true, terminalGeneration: 'a'.repeat(64) }, calls = [], selected = [];
+  const other = { ...session, key: 'qa/tmux:alpha', hostId: 'qa', hostName: 'QA', terminalGeneration: 'b'.repeat(64) };
+  let result = { matches: [
+    { key: session.key, line: 4, excerpt: 'Needle found', terminalGeneration: session.terminalGeneration },
+    { key: other.key, line: 7, excerpt: 'Wrong host', terminalGeneration: other.terminalGeneration },
+    { key: session.key, line: 8, excerpt: 'Wrong generation', terminalGeneration: 'c'.repeat(64) },
+  ], searched: 1, total: 1, errors: [], truncated: false };
   let failure, resolveSearch, pending = false;
   const props = { sessions: [session, other, { ...session, key: 'build/chat:alpha', transport: 'chat' }, { ...session, key: 'build/tmux:stale', stale: true }, { key: 'not-attachable', title: 'Archive' }], onSelect: (value) => selected.push(value), onClose() {} };
   const view = phoneComponent('PhoneHistory.tsx', props, { window: { agentHQ: { searchHistory: async (...args) => { calls.push(args); if (failure) throw failure; if (pending) await new Promise((resolve) => { resolveSearch = resolve; }); return result; } } } });

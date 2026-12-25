@@ -16,7 +16,7 @@ import org.json.JSONObject
 import java.util.UUID
 import kotlin.random.Random
 
-private val sessionIdentityFields = listOf("key", "hostId", "id", "transport", "chatSessionId")
+private val sessionIdentityFields = listOf("key", "hostId", "id", "transport", "chatSessionId", "terminalGeneration")
 
 internal class CompanionModel(
     app: Application,
@@ -99,7 +99,11 @@ internal class CompanionModel(
     val inbox get() = (inventory.optJSONArray("attention") ?: bootstrap.optJSONArray("attention")).rows().filterNot { it.optBoolean("acknowledged") }
     val pending get() = commander.optJSONArray("directives").rows().filter { it.optString("state") == "pending" }
     val proposals get() = commander.optJSONArray("automations").rows().filter { it.optString("state") == "proposed" }
-    val draftKey get() = address + "/" + current + "/" + selected?.optString("chatSessionId").orEmpty()
+    val draftKey get(): String {
+        val key = address + "/" + current + "/" + selected?.optString("chatSessionId").orEmpty()
+        val generation = (selected?.opt("terminalGeneration") as? String).orEmpty()
+        return if (generation.isEmpty()) key else "$key/$generation"
+    }
     private var refreshing = 0
     private var lastChatPage = 0L
     val unresolved get() = receipt.isNotEmpty()
@@ -423,19 +427,24 @@ internal class CompanionModel(
             if (currentRefresh != refreshing || result !is JSONObject) return@call
             inventory = result
             val remembered = restoredSession
+            val previous = selected
             if (remembered != null) {
                 restoredSession = null
                 val origin = ConnectionPolicy.parse(address)?.origin
                 if (origin != null && origin == remembered.getString("origin") && alert.isEmpty()) {
                     val row = sessions.singleOrNull { candidate ->
-                        !candidate.optBoolean("stale") && sessionIdentityFields
-                            .all { field -> candidate.optString(field) == remembered.getString(field) }
+                        canObserve(candidate) && sessionIdentityFields
+                            .all { field -> candidate.optString(field) == remembered.getString(field).orEmpty() }
                     }
                     if (row != null) open(row) else status = "The session changed while offline."
                 }
-            } else if (selected != null && handle.isEmpty() && !openingView) {
-                val fresh = sessions.find { it.optString("key") == current }
-                if (fresh != null && fresh.optString("chatSessionId") == selected?.optString("chatSessionId")) open(fresh)
+            } else if (previous != null && handle.isEmpty() && !openingView) {
+                val fresh = sessions.singleOrNull { candidate ->
+                    canObserve(candidate) && sessionIdentityFields.all { field ->
+                        candidate.optString(field) == previous.optString(field)
+                    }
+                }
+                if (fresh != null) open(fresh)
                 else { detach(); status = "The session changed while offline." }
             }
             if (tab == "Attention" && alert.isNotEmpty()) {
@@ -526,7 +535,11 @@ internal class CompanionModel(
         val version = view
         val host = row.optString("hostId")
         val channel = if (chat) "chat" else "terminal"
-        val args = if (chat) arrayOf(row.optString("chatSessionId"), host) else arrayOf(row.optString("id"), 80, 24, host)
+        val args = if (chat) arrayOf(row.optString("chatSessionId"), host) else {
+            val terminal = arrayOf(row.optString("id"), 80, 24, host)
+            val generation = row.opt("terminalGeneration") as? String
+            if (generation.isNullOrEmpty()) terminal else terminal + generation
+        }
         openingView = true
         call("$channel:open", *args, onError = { detach() }, onNoReply = { detach() },
             failureIsCurrent = { version == view }) { id ->

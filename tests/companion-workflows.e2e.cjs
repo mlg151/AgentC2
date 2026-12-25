@@ -22,7 +22,12 @@ const path = require('node:path');
   sessions[0].canAttach = true;
   sessions[1].canAttach = true;
   service.hostId = (id) => id;
-  service.terminals.open = async (client) => { service.terminals.handles.set('fixture-handle', { client }); return 'fixture-handle'; };
+  const terminalOpens = [];
+  service.terminals.open = async (client, ...args) => {
+    terminalOpens.push(args);
+    service.terminals.handles.set('fixture-handle', { client });
+    return 'fixture-handle';
+  };
   service.terminals.ready = async () => ({ text: 'Read-only phone fixture', sequence: 0, state: { id: 'fixture-handle', cols: 100, rows: 30, canControl: false, controller: { id: 'desktop', name: 'Desktop' }, exitCode: null, connection: 'connected' } });
   service.terminals.close = async () => { service.terminals.handles.delete('fixture-handle'); };
   const chatId = 'chat-00000000000000000000000000000044';
@@ -182,6 +187,23 @@ const path = require('node:path');
     await page.getByRole('button', { name: 'Sessions', exact: true }).click();
     await rows.filter({ hasText: 'Beta live chat' }).waitFor();
     assert.deepEqual(chatCalls, [['open', chatId, 'beta'], ['close', chatHandle]]);
+
+    sessions[0].terminalGeneration = 'a'.repeat(64);
+    events.emit('inventory:updated', await service.inventory());
+    await rows.filter({ hasText: 'Alpha managed' }).click();
+    await page.getByText('Viewing · Desktop controls', { exact: true }).waitFor();
+    const openCount = terminalOpens.length;
+    sessions[0].terminalGeneration = 'b'.repeat(64);
+    events.emit('inventory:updated', await service.inventory());
+    await page.getByText('The selected terminal changed. Choose the current session from the list.', { exact: true }).waitFor();
+    assert.equal(terminalOpens.length, openCount, 'The replacement must not be opened without a new selection');
+    assert.equal(terminalOpens.at(-1)[4], 'a'.repeat(64));
+    await page.screenshot({ path: path.join(screenshots, 'phone-terminal-replaced.png') });
+    await page.getByRole('button', { name: 'Back to sessions', exact: true }).click();
+    await rows.filter({ hasText: 'Alpha managed' }).click();
+    await page.getByText('Viewing · Desktop controls', { exact: true }).waitFor();
+    assert.equal(terminalOpens.at(-1)[4], 'b'.repeat(64));
+    assert.ok(terminalOpens.some((args) => args.length === 4), 'Legacy inventory still uses the deployed open arguments');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true); assert.deepEqual(errors, []);
     console.log('PASS phone workflow navigation, private HTTP host/preset/OpOrder IDs, notes/project synchronization, and responsive layout');
   } finally { if (stopCoverage) await stopCoverage(); await browser?.close(); }
