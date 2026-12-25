@@ -1,14 +1,14 @@
 use std::{
     collections::BTreeSet,
-    fs::{File, Metadata},
+    fs::{File, Metadata, Permissions},
     io::{Read, Write},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
 };
 
 use rustix::{
     fs::{
-        AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, fchmod, flock, linkat, mkdirat, open,
-        openat, renameat, statat, unlinkat,
+        AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, flock, linkat, mkdirat, open, openat,
+        renameat, statat, unlinkat,
     },
     io::Errno,
 };
@@ -282,7 +282,7 @@ pub fn save_local_project_file_guarded(
     };
 
     let previous = open_file(&parent_dir, name)?;
-    let mut permissions = Mode::from_bits_truncate(0o600);
+    let mut permissions = Permissions::from_mode(0o600);
     if let Some(file) = &previous {
         flock(file, FlockOperation::LockExclusive)
             .map_err(|e| format!("Failed to lock project file: {e}"))?;
@@ -294,7 +294,7 @@ pub fn save_local_project_file_guarded(
         if redact_project_content(&req.path, &current)?.1 {
             return Err(READ_ONLY.into());
         }
-        permissions = Mode::from_bits_truncate(regular_metadata(file, name)?.mode() & 0o777);
+        permissions = Permissions::from_mode(regular_metadata(file, name)?.mode() & 0o777);
     } else if req.revision != sha256_hex(b"missing") {
         return Err(CHANGED.into());
     }
@@ -304,7 +304,9 @@ pub fn save_local_project_file_guarded(
         .file
         .write_all(req.content.as_bytes())
         .map_err(|e| format!("Failed to write project edit: {e}"))?;
-    fchmod(&staged.file, permissions)
+    staged
+        .file
+        .set_permissions(permissions)
         .map_err(|e| format!("Failed to set file permissions: {e}"))?;
     staged
         .file
