@@ -305,27 +305,13 @@ function ChatViewInner({ api, sessionId, hostId, enabled = true, connected = tru
     else if (follow.current) node.scrollTop = node.scrollHeight;
   }, [timeline]);
 
-  async function submit(command: ChatCommand, retry = false) {
+  async function submit(command: ChatCommand) {
     const id = handle.current;
     if (!id || !canControl) return;
     const currentPending = pendingRef.current;
     const unresolvedReceipts = pendingCommandsRef.current;
     const control = command.operation === 'stop' || command.operation === 'interrupt';
-    if (currentPending.length && (retry
-      ? currentPending.some((item) => item.command.commandId !== command.commandId)
-      : !control)) return;
-    if (unresolvedReceipts.length && (retry
-      ? unresolvedReceipts.some((receipt) => receipt.commandId !== command.commandId)
-      : !control)) return;
-    if (retry && (currentPending.some((item) => item.command.commandId === command.commandId && item.receipt?.state === 'unknown') ||
-      unresolvedReceipts.some((receipt) => receipt.commandId === command.commandId && receipt.state === 'unknown'))) {
-      setError('The action has an unknown outcome; reconcile its receipt before retrying.');
-      return;
-    }
-    if (retry && command.operation === 'send' && queueRef.current.length > 0) {
-      setError('Resolve the retained prompt queue and reconcile this action before retrying.');
-      return;
-    }
+    if (!control && (currentPending.length || unresolvedReceipts.length)) return;
     const epoch = generation.current;
     const queuedEntries = queueRef.current.filter((entry) => entry.commandId === command.commandId);
     if (queuedEntries.length > 1) {
@@ -427,8 +413,6 @@ function ChatViewInner({ api, sessionId, hostId, enabled = true, connected = tru
 
   const unknown = pendingCommands.filter((receipt) => receipt.state === 'unknown');
   const journalOnly = pendingCommands.filter((receipt) => !pendingList.some((item) => item.command.commandId === receipt.commandId));
-  const retryBlocked = Boolean(pending && pendingCommands.some((receipt) => receipt.commandId === pending.command.commandId && receipt.state === 'unknown')) ||
-    (pending?.command.operation === 'send' && (!writable || queue.length > 0 || queueSubmissionBlocked(queueRef.current, pending.command.commandId, session?.state, 'send')));
   async function checkJournalReceipt(commandId: string) {
     const id = handle.current;
     if (!id || !connected || !control) return;
@@ -457,7 +441,7 @@ function ChatViewInner({ api, sessionId, hostId, enabled = true, connected = tru
   return <div className="structured-chat" aria-label="Structured agent chat">
     <div className="chat-controls"><span className="chat-live-state" role="status">{!wanted ? 'Detached' : !connected || control?.connection === 'reconnecting' ? 'Reconnecting' : connecting ? 'Connecting…' : session?.state || 'Waiting for chat'}</span><span className="chat-controller">{control?.canControl ? 'You control this chat' : control?.controller ? `${control.controller.name} has control` : 'Read only'}</span><div className="chat-control-buttons">{!wanted || (!connecting && !control && connected) ? <button onClick={() => { setWanted(true); setAttempt((value) => value + 1); }}>Attach chat</button> : null}{wanted && !control?.canControl ? <button disabled={!connected || !control || control.connection !== 'connected' || taking} onClick={() => void takeControl()}>Take control</button> : null}<button disabled={!canControl || !active || !session?.capabilities.interrupt || controlBusy} onClick={() => void submit({ protocolVersion: 1, commandId: chatCommandId(), operation: 'interrupt', sessionId, payload: {} })}><Zap size={14} />Interrupt</button><button disabled={!control || !wanted} onClick={() => { setWanted(false); setControl(null); }}><Link2Off size={14} />Detach</button><button className="danger" disabled={!canControl || !session || session.canStop === false || session.state === 'stopped' || controlBusy} onClick={() => { if (window.confirm(`Stop “${session?.title}”? This ends its managed remote process.`)) void submit({ protocolVersion: 1, commandId: chatCommandId(), operation: 'stop', sessionId, payload: {} }); }}><Square size={13} />Stop</button></div></div>
     {error ? <p className="chat-local-error" role="alert">{error}<button aria-label="Dismiss chat error" onClick={() => setError('')}>×</button></p> : null}
-    {receiptError ? <div className="chat-uncertain" role="alert"><p>{receiptError}</p><button disabled={!connected || !control} onClick={() => checkActionStatus(pending)}>Check action status</button><small>The prompt will not be resent automatically.</small>{pending?.phase === 'uncertain' && pending.receipt?.state !== 'unknown' ? <button disabled={!canControl || retryBlocked} title="Reuses the original action ID so an accepted command is deduplicated" onClick={() => void submit(pending.command, true)}>Retry same action</button> : null}</div> : null}
+    {receiptError ? <div className="chat-uncertain" role="alert"><p>{receiptError}</p><button disabled={!connected || !control} onClick={() => checkActionStatus(pending)}>Check action status</button><small>The prompt will not be resent automatically.</small></div> : null}
     {unknown.length || pendingList.some((item) => item.receipt?.state === 'unknown') ? <div className="chat-uncertain" role="status"><strong>A previous action has an uncertain outcome.</strong><p>Review this conversation and native provider history before repeating the action.</p>{pendingList.filter((item) => item.receipt?.state === 'unknown').map((item) => <button type="button" key={item.id} disabled={!connected || !control} onClick={() => checkActionStatus(item)}>Check action status</button>)}</div> : null}
     {(journalOnly.length || queuedRecovery.length) ? <div className="chat-uncertain" role="status"><strong>A previous action still needs receipt reconciliation.</strong><p>Review this conversation and native provider history before repeating the action.</p>{journalOnly.map((receipt) => <button type="button" key={receipt.commandId} disabled={!connected || !control} onClick={() => void checkJournalReceipt(receipt.commandId)}>Check action status</button>)}{queuedRecovery.map((entry) => <button type="button" key={entry.commandId} disabled={!connected || !control} onClick={() => void checkJournalReceipt(entry.commandId)}>Check action status</button>)}</div> : null}
     <div className="chat-transcript" ref={viewport} role="log" aria-label="Conversation messages" aria-live="off" onScroll={(event) => { const node = event.currentTarget; const next = node.scrollHeight - node.scrollTop - node.clientHeight < 80; follow.current = next; setFollowing(next); }}>

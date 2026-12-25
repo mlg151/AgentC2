@@ -381,6 +381,21 @@ async function reconnect(label) { const previous = current; await mount({ connec
     await page.getByText('Queued behind review in another tab', { exact: true }).waitFor({ state: 'hidden' });
     await otherTab.close();
 
+    session.state = 'idle'; session.activeTurnId = null;
+    await publish('Ready for a new prompt');
+    await page.getByText('Ready for a new prompt', { exact: true }).waitFor();
+    await draft.fill('Keep my draft after an unobserved queue change');
+    await send.waitFor();
+    await page.evaluate((key) => localStorage.setItem(key, JSON.stringify([
+      { commandId: '33333333-3333-4333-8333-333333333333', text: 'Saved before the storage event arrives', status: 'queued' },
+    ])), duplicateKey);
+    await send.click();
+    await page.getByRole('alert').filter({ hasText: 'The saved prompt queue changed or could not be read.' }).waitFor();
+    assert.equal(await draft.inputValue(), 'Keep my draft after an unobserved queue change');
+    assert.equal(commands().length, beforeDuplicates);
+    await page.evaluate((key) => localStorage.removeItem(key), duplicateKey);
+    await draft.fill('');
+
     await page.getByRole('button', { name: 'Detach', exact: true }).click();
     await page.getByRole('status').filter({ hasText: /^Detached$/ }).waitFor();
     assert.equal(await draft.getAttribute('placeholder'), 'Attach this chat to continue');
@@ -397,7 +412,7 @@ async function reconnect(label) { const previous = current; await mount({ connec
     await page.screenshot({ path: path.join(directory, 'chat-command-uncertainty.png') });
     await page.evaluate(() => window.qaUnmountChat()); await page.getByText('Chat fixture unmounted', { exact: true }).waitFor();
     assert.deepEqual(errors, []);
-    console.log('PASS exact stop/interrupt commands, foreign-handle rejection, keyboard guards, explicit same-ID retry, late submit/draft preservation, stale poll cancellation, unknown-submit fencing, and empty-page receipt retention');
+    console.log('PASS exact stop/interrupt commands, foreign-handle rejection, keyboard guards, explicit receipt checks, draft preservation, stale queue rejection, and unknown action fencing');
   } catch (error) { if (page && !page.isClosed()) { await page.screenshot({ path: path.join(directory, 'chat-command-failure.png') }).catch(() => {}); fs.writeFileSync(path.join(directory, 'failure-body.txt'), await page.locator('body').innerText().catch(() => 'Page unavailable')); } throw error; }
   finally { await stopCoverage?.(); await browser?.close(); await server?.close(); fs.rmSync(cache, { recursive: true, force: true }); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });
