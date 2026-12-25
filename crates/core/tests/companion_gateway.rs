@@ -160,6 +160,17 @@ async fn missing_heartbeat_requests_reconnect_without_expiring_pairing() {
         matches!(&close, Message::Close(Some(frame)) if u16::from(frame.code) == 4004),
         "heartbeat loss must be reconnectable: {close:?}"
     );
+    let MaybeTlsStream::Plain(transport) = socket.get_ref() else {
+        panic!("fixture uses a plain loopback socket");
+    };
+    let mut next_byte = [0];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), transport.peek(&mut next_byte))
+            .await
+            .is_err(),
+        "server closed the transport before receiving the close acknowledgment"
+    );
+    socket.flush().await.unwrap();
     assert!(server.ws(Some(ORIGIN), Some(&server.cookie)).await.is_ok());
 }
 

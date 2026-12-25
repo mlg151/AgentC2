@@ -86,6 +86,7 @@ const STATE_PATH: &str = "/api/v1/state";
 const CONNECTION_LIMIT: usize = 20;
 const REQUESTS_PER_SECOND: u16 = 200;
 const HEARTBEAT: Duration = Duration::from_secs(15);
+const HEARTBEAT_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Only the fields exposed to a v1 phone. Supply the phone-safe projection,
@@ -1882,10 +1883,20 @@ async fn connection_session(
                     break;
                 }
                 if !alive {
-                    let _ = send(&mut socket, Frame::Close(Some(CloseFrame {
+                    if send(&mut socket, Frame::Close(Some(CloseFrame {
                         code: 4004,
                         reason: "Heartbeat missed; reconnect".into(),
-                    }))).await;
+                    }))).await {
+                        // A late pong can arrive before the close acknowledgment.
+                        // Drain it so closing TCP cannot discard the reconnect frame.
+                        let _ = timeout(HEARTBEAT_CLOSE_TIMEOUT, async {
+                            while let Some(Ok(frame)) = socket.recv().await {
+                                if matches!(frame, Frame::Close(_)) {
+                                    break;
+                                }
+                            }
+                        }).await;
+                    }
                     break;
                 }
                 alive = false;
