@@ -13,7 +13,7 @@ export function mountProjectInspector(invoke, appendTool, workspace) {
   const panel = document.createElement('details');
   panel.id = 'project-inspector';
   panel.innerHTML = `<summary>Project inspector</summary>
-    <p>Inspect and edit allowlisted guidance, MCP, and skill files through the native Rust commands.</p>
+    <p>Inspect guidance, MCP, and skill files in an OpOrder repository or an owned worktree on this host.</p>
     <label>Host <select data-role="host"></select></label>
     <label>Project directory <input data-role="project" list="project-inspector-paths" placeholder="/home/user/project"></label>
     <datalist id="project-inspector-paths"></datalist>
@@ -32,11 +32,6 @@ export function mountProjectInspector(invoke, appendTool, workspace) {
   const status = panel.querySelector('[role=status]');
   const paths = panel.querySelector('#project-inspector-paths');
   host.replaceChildren(...hosts.map(item => new Option(item.name, item.id)));
-  paths.replaceChildren(...orders.map(order => {
-    const option = document.createElement('option');
-    option.value = order.repository;
-    return option;
-  }));
   let selected = null;
   let entries = [];
   let dirty = false;
@@ -85,7 +80,11 @@ export function mountProjectInspector(invoke, appendTool, workspace) {
     }
   }
 
-  host.onchange = project.oninput = () => {
+  function updatePaths() {
+    paths.replaceChildren(...orders.filter(order => order.hostId === host.value).map(order => new Option(order.repository)));
+  }
+
+  function resetSelection() {
     generation++;
     selected = null;
     entries = [];
@@ -93,7 +92,9 @@ export function mountProjectInspector(invoke, appendTool, workspace) {
     files.replaceChildren();
     status.textContent = '';
     render();
-  };
+  }
+  host.onchange = () => { updatePaths(); resetSelection(); };
+  project.oninput = resetSelection;
   inspectButton.onclick = () => void load();
   content.oninput = () => {
     if (!selected) return;
@@ -120,6 +121,7 @@ export function mountProjectInspector(invoke, appendTool, workspace) {
       if (id === generation) { busy = false; render(); }
     }
   };
+  updatePaths();
   render();
   appendTool(panel);
   return panel;

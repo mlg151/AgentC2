@@ -127,7 +127,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "linux")]
     if let [mode, version, action] = args.as_slice()
         && mode == agentc2_host::project_remote::MODE
-        && version == "v1"
+        && (version == "v1" || version == agentc2_host::project_remote::PROTOCOL)
     {
         let mut input = Vec::new();
         io::stdin()

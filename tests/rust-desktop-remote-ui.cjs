@@ -28,7 +28,10 @@ async function checkSituationRoom(page, origin, output) {
       situation: { callsigns: { 'local/tmux:alpha': '07', 'ssh/tmux:bravo': '09', 'local/tmux:charlie': '02' } },
       settings: { hosts, presets: [{
         id: 'review', name: 'Review', provider: 'codex', cwd: '/fixture', instructions: 'Review changes',
-      }] },
+      }], opOrders: [
+        { id: 'fixture-local', hostId: 'local', repository: '/fixture/desktop', enabled: false },
+        { id: 'fixture-ssh', hostId: 'ssh', repository: '/fixture/remote', enabled: false },
+      ] },
     };
     const scheduledChat = {
       id: 'chat-00000000000000000000000000000003',
@@ -58,6 +61,11 @@ async function checkSituationRoom(page, origin, output) {
           return structuredClone(workspace.settings);
         }
         case 'workspace_snapshot': return structuredClone(workspace);
+        case 'inspect_project': {
+          window.room.inspectedProject = args.request;
+          return { ...args.request, files: [{ path: '.mcp.json', kind: 'mcp', exists: true, revision: 'c'.repeat(64),
+            content: '{"credentials":{"token":"[REDACTED]"}}', redacted: true }] };
+        }
         case 'scheduled_runs': return [
           ['Terminal scheduled run', 'ssh/tmux:bravo'],
           ['Chat scheduled run', `ssh/tmux:${scheduledChat.managedName}`],
@@ -684,6 +692,25 @@ async function checkSituationRoom(page, origin, output) {
   await scheduledTranscript.getByRole('button', { name: 'Close', exact: true }).click();
   await page.waitForFunction(() => window.room.scheduledChatCloses?.[0] === 'scheduled-chat-handle');
   assert.deepEqual(await page.evaluate(() => window.room.scheduledChatLists), ['ssh', 'ssh']);
+
+  const tools = page.locator('.session-tool-shelf');
+  await tools.locator(':scope > summary').click();
+  const inspector = tools.locator('#project-inspector');
+  await inspector.locator('summary').click();
+  const inspectorHost = inspector.locator('select[data-role="host"]');
+  const projectPath = inspector.getByLabel('Project directory');
+  const suggestions = () => projectPath.evaluate(input => Array.from(input.list.options, option => option.value));
+  await inspectorHost.selectOption('local');
+  assert.deepEqual(await suggestions(), ['/fixture/desktop']);
+  await inspectorHost.selectOption('ssh');
+  assert.deepEqual(await suggestions(), ['/fixture/remote']);
+  await projectPath.fill('/fixture/remote');
+  await inspector.getByRole('button', { name: 'Inspect project' }).click();
+  await inspector.getByText('Inspected /fixture/remote', { exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.room.inspectedProject), { hostId: 'ssh', project: '/fixture/remote' });
+  assert.ok(await inspector.locator('textarea').evaluate(field => field.readOnly));
+  assert.ok(await inspector.getByRole('button', { name: 'Save remote file' }).isDisabled());
+  await inspector.screenshot({ path: path.join(output, 'project-inspector-scoped.png') });
   console.log('PASS Situation Room roster, native worktree review/publication, CI badge, shortcuts, terminal isolation, Overwatch, presets and two-pane launch');
 }
 

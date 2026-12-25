@@ -1,19 +1,14 @@
 use std::collections::HashSet;
-#[cfg(unix)]
-use std::fs::{File, OpenOptions};
-#[cfg(unix)]
-use std::io::{Read, Write};
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-#[cfg(unix)]
-use std::os::unix::io::AsRawFd;
-#[cfg(unix)]
-use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use toml_edit::{
+    Formatted, Item, KeyMut, Value as TomlValue,
+    visit_mut::{self, VisitMut},
+};
 
 pub const PROJECT_GUIDANCE: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 pub const PROJECT_MCP: &[&str] = &[
@@ -160,24 +155,25 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn is_sensitive_key(key: &str) -> bool {
-    let re = Regex::new(
-        r"(?i)token|secret|password|api[_-]?key|authorization|credential|private[_-]?key|access[_-]?key",
-    )
-    .unwrap();
-    re.is_match(key)
+    static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)token|secret|password|api[._-]?key|authorization|credential|private[._-]?key|access[._-]?key").unwrap()
+    });
+    SENSITIVE.is_match(key)
 }
 
 fn is_safe_reference(value: &str) -> bool {
-    let re =
-        Regex::new(r"^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{env:[A-Za-z_][A-Za-z0-9_]*\})$").unwrap();
-    re.is_match(value.trim())
+    static REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{env:[A-Za-z_][A-Za-z0-9_]*\})$").unwrap()
+    });
+    REFERENCE.is_match(value.trim())
 }
 
 /// Rejects duplicate keys at any nesting depth and rejects non-finite numbers
 /// (NaN, Infinity, -Infinity via serde_json).
 pub fn validate_json_strict(input: &str) -> Result<Value, String> {
+    let value = serde_json::from_str::<Value>(input).map_err(|_| "Invalid project JSON")?;
     reject_duplicate_json_keys(input)?;
-    serde_json::from_str::<Value>(input).map_err(|e| format!("Invalid JSON: {e}"))
+    Ok(value)
 }
 
 fn reject_duplicate_json_keys(input: &str) -> Result<(), String> {
@@ -242,7 +238,7 @@ fn reject_duplicate_json_keys(input: &str) -> Result<(), String> {
                     skip_ws(b, i);
                     let key = parse_json_string(b, i)?;
                     if !seen.insert(key.clone()) {
-                        return Err(format!("Duplicate JSON key: {key}"));
+                        return Err("Duplicate project JSON key".into());
                     }
                     skip_ws(b, i);
                     if *i >= b.len() || b[*i] != b':' {
@@ -306,426 +302,122 @@ fn reject_duplicate_json_keys(input: &str) -> Result<(), String> {
 }
 
 pub fn redact_json_value(value: &mut Value) -> bool {
+    redact_json_node(value, false)
+}
+
+fn redact_json_node(value: &mut Value, sensitive: bool) -> bool {
     let mut redacted = false;
     match value {
         Value::Object(map) => {
-            for (k, v) in map.iter_mut() {
-                if is_sensitive_key(k) {
-                    if let Value::String(s) = v
-                        && !is_safe_reference(s)
-                    {
-                        *v = Value::String(REDACTED_VALUE.to_string());
-                        redacted = true;
-                    }
-                } else if redact_json_value(v) {
-                    redacted = true;
-                }
+            for (key, child) in map {
+                redacted |= redact_json_node(child, sensitive || is_sensitive_key(key));
             }
         }
-        Value::Array(arr) => {
-            for item in arr.iter_mut() {
-                if redact_json_value(item) {
-                    redacted = true;
-                }
+        Value::Array(items) => {
+            for child in items {
+                redacted |= redact_json_node(child, sensitive);
             }
         }
-        _ => {}
+        Value::Null => (),
+        Value::String(text) if is_safe_reference(text) => (),
+        _ if sensitive => {
+            *value = Value::String(REDACTED_VALUE.into());
+            redacted = true;
+        }
+        _ => (),
     }
     redacted
 }
 
-fn unescape_toml_key(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
-        return trimmed[1..trimmed.len() - 1].to_string();
-    }
-    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
-        let inner = &trimmed[1..trimmed.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('u') => {
-                        let hex: String = chars.by_ref().take(4).collect();
-                        if let Ok(code) = u32::from_str_radix(&hex, 16)
-                            && let Some(ch) = char::from_u32(code)
-                        {
-                            out.push(ch);
-                            continue;
-                        }
-                        out.push_str("\\u");
-                        out.push_str(&hex);
-                    }
-                    Some('U') => {
-                        let hex: String = chars.by_ref().take(8).collect();
-                        if let Ok(code) = u32::from_str_radix(&hex, 16)
-                            && let Some(ch) = char::from_u32(code)
-                        {
-                            out.push(ch);
-                            continue;
-                        }
-                        out.push_str("\\U");
-                        out.push_str(&hex);
-                    }
-                    Some('x') => {
-                        let hex: String = chars.by_ref().take(2).collect();
-                        if let Ok(code) = u8::from_str_radix(&hex, 16) {
-                            out.push(code as char);
-                            continue;
-                        }
-                        out.push_str("\\x");
-                        out.push_str(&hex);
-                    }
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('r') => out.push('\r'),
-                    Some('\\') => out.push('\\'),
-                    Some('"') => out.push('"'),
-                    Some(other) => out.push(other),
-                    None => out.push('\\'),
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        return out;
-    }
-    trimmed.to_string()
+#[derive(Default)]
+struct TomlRedactor {
+    sensitive: bool,
+    redacted: bool,
 }
 
-fn split_toml_comment(line: &str) -> (&str, &str) {
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
+impl VisitMut for TomlRedactor {
+    fn visit_table_like_kv_mut(&mut self, key: KeyMut<'_>, item: &mut Item) {
+        let parent_sensitive = self.sensitive;
+        self.sensitive |= is_sensitive_key(key.get());
+        self.visit_item_mut(item);
+        self.sensitive = parent_sensitive;
+    }
+
+    fn visit_value_mut(&mut self, value: &mut TomlValue) {
+        match value {
+            TomlValue::Array(_) | TomlValue::InlineTable(_) => {
+                visit_mut::visit_value_mut(self, value)
             }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
+            TomlValue::String(text) if is_safe_reference(text.value()) => (),
+            _ if self.sensitive => {
+                let mut replacement = Formatted::new(REDACTED_VALUE.to_owned());
+                *replacement.decor_mut() = value.decor().clone();
+                *value = TomlValue::String(replacement);
+                self.redacted = true;
             }
-        } else {
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '#' => return (&line[..idx], &line[idx..]),
-                _ => {}
-            }
+            _ => (),
         }
     }
-    (line, "")
 }
 
-/// Redacts sensitive TOML assignments (leaf keys, dotted keys, escaped keys)
-/// while preserving comments and safe `${VAR}` / `{env:VAR}` references.
+fn redact_toml_document(input: &str) -> Result<Option<String>, String> {
+    let mut document: toml_edit::Document = input.parse().map_err(|_| "Invalid project TOML")?;
+    let mut redactor = TomlRedactor::default();
+    redactor.visit_document_mut(&mut document);
+    Ok(redactor.redacted.then(|| document.to_string()))
+}
+
+/// Preserve comments and exact source when no credential is present. Invalid
+/// TOML has no trustworthy value boundaries, so expose no part of its source.
 pub fn redact_toml_text(input: &str) -> (String, bool) {
-    let mut redacted = false;
-    let mut out_lines = Vec::new();
-    for line in input.lines() {
-        let (code, comment) = split_toml_comment(line);
-        if let Some(eq_idx) = code.find('=') {
-            let lhs = &code[..eq_idx];
-            let rhs = &code[eq_idx + 1..];
-            let key_parts: Vec<String> = lhs.split('.').map(unescape_toml_key).collect();
-            let sensitive = key_parts.iter().any(|part| is_sensitive_key(part));
-            let rhs_trimmed = rhs.trim();
-            let unquoted = if (rhs_trimmed.starts_with('"')
-                && rhs_trimmed.ends_with('"')
-                && rhs_trimmed.len() >= 2)
-                || (rhs_trimmed.starts_with('\'')
-                    && rhs_trimmed.ends_with('\'')
-                    && rhs_trimmed.len() >= 2)
-            {
-                &rhs_trimmed[1..rhs_trimmed.len() - 1]
-            } else {
-                rhs_trimmed
-            };
-            if sensitive && !rhs_trimmed.is_empty() && !is_safe_reference(unquoted) {
-                redacted = true;
-                let ws_suffix = if comment.is_empty() { "" } else { " " };
-                out_lines.push(format!(
-                    "{}= \"{}\"{}{}",
-                    lhs, REDACTED_VALUE, ws_suffix, comment
-                ));
-                continue;
-            }
-        }
-        out_lines.push(line.to_string());
+    match redact_toml_document(input) {
+        Ok(Some(redacted)) => (redacted, true),
+        Ok(None) => (input.to_owned(), false),
+        Err(_) => (
+            "# Invalid TOML. File contents are hidden.\n".to_owned(),
+            true,
+        ),
     }
-    let mut result = out_lines.join("\n");
-    if input.ends_with('\n') {
-        result.push('\n');
-    }
-    (result, redacted)
 }
 
-#[cfg(unix)]
-fn flock_exclusive(file: &File) -> Result<(), String> {
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc != 0 {
-        return Err(format!(
-            "Failed to acquire cooperative flock: {}",
-            std::io::Error::last_os_error()
-        ));
+pub fn redact_project_content(path: &str, content: &str) -> Result<(String, bool), String> {
+    if path.ends_with(".json") {
+        let mut config = validate_json_strict(content)?;
+        if redact_json_value(&mut config) {
+            return serde_json::to_string_pretty(&config)
+                .map(|content| (content, true))
+                .map_err(|_| "Could not display redacted JSON".to_owned());
+        }
+    } else if path.ends_with(".toml") {
+        return Ok(redact_toml_text(content));
     }
-    Ok(())
+    Ok((content.to_owned(), false))
 }
 
-#[cfg(unix)]
-fn check_identity(path: &Path, expected_dev: u64, expected_ino: u64) -> Result<(), String> {
-    let meta =
-        std::fs::symlink_metadata(path).map_err(|e| format!("Identity check failed: {e}"))?;
-    if meta.dev() != expected_dev || meta.ino() != expected_ino {
-        return Err("Project file changed remotely; reload before saving".to_string());
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn real_parents(root: &Path, child: &str) -> Result<(), String> {
-    let mut directory = root.to_owned();
-    for segment in child.split('/').take(child.matches('/').count()) {
-        directory.push(segment);
-        match std::fs::symlink_metadata(&directory) {
-            Ok(meta) if meta.is_dir() => (),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            _ => return Err("Unsafe project file parent".into()),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-pub fn inspect_local_project(req: &ProjectInspectRequest) -> Result<ProjectInspectResult, String> {
-    validate_project_dir(&req.project)?;
-    let root = Path::new(&req.project);
-    if !root.is_dir() {
-        return Err("Project must be a real absolute directory".to_string());
-    }
-
-    let mut targets: Vec<String> = if let Some(ref p) = req.path {
-        validate_project_file(p)?;
-        vec![p.clone()]
-    } else {
-        PROJECT_GUIDANCE
-            .iter()
-            .chain(PROJECT_MCP.iter())
-            .map(|s| (*s).to_string())
-            .collect()
-    };
-
-    if req.path.is_none() {
-        for base in PROJECT_SKILL_ROOTS {
-            real_parents(root, &format!("{base}/SKILL.md"))?;
-            if let Ok(entries) = std::fs::read_dir(root.join(base)) {
-                for entry in entries.take(100).flatten() {
-                    let path = format!("{base}/{}/SKILL.md", entry.file_name().to_string_lossy());
-                    if entry.file_type().is_ok_and(|ty| ty.is_dir())
-                        && validate_project_file(&path).is_ok()
-                        && root.join(&path).is_file()
-                    {
-                        targets.push(path);
-                    }
-                }
-            }
-        }
-        targets.sort();
-    }
-    let mut bytes_read = 0;
-    let mut files = Vec::with_capacity(targets.len());
-    for rel in targets {
-        let kind = validate_project_file(&rel)?;
-        real_parents(root, &rel)?;
-        let full = root.join(&rel);
-        let missing = match std::fs::symlink_metadata(&full) {
-            Ok(_) => false,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(error) => return Err(format!("Failed to stat {rel}: {error}")),
-        };
-        if missing {
-            files.push(ProjectFileEntry {
-                path: rel,
-                kind,
-                exists: false,
-                revision: Some(sha256_hex(b"missing")),
-                content: Some(String::new()),
-                redacted: false,
-            });
-            continue;
-        }
-        let f = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&full)
-            .map_err(|e| format!("Failed to open {rel}: {e}"))?;
-        let meta = f
-            .metadata()
-            .map_err(|e| format!("Stat failed for {rel}: {e}"))?;
-        if !meta.is_file() || meta.nlink() != 1 || meta.len() > PROJECT_MAX_BYTES as u64 {
-            return Err(format!("Project file {rel} exceeds maximum size"));
-        }
-        let mut buf = Vec::new();
-        f.take(PROJECT_MAX_BYTES as u64 + 1)
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("Read failed for {rel}: {e}"))?;
-        bytes_read += buf.len();
-        if buf.len() > PROJECT_MAX_BYTES || bytes_read > 3_000_000 {
-            return Err("Inspector read limit exceeded".into());
-        }
-        let revision = sha256_hex(&buf);
-        let raw_text =
-            String::from_utf8(buf).map_err(|_| format!("Project file {rel} is not valid UTF-8"))?;
-
-        let (content, redacted) = if rel.ends_with(".json") {
-            let mut val = validate_json_strict(&raw_text)?;
-            let r = redact_json_value(&mut val);
-            let out = if r {
-                serde_json::to_string_pretty(&val).unwrap_or(raw_text)
-            } else {
-                raw_text
-            };
-            (out, r)
-        } else if rel.ends_with(".toml") {
-            redact_toml_text(&raw_text)
-        } else {
-            (raw_text, false)
-        };
-
-        files.push(ProjectFileEntry {
-            path: rel,
-            kind,
-            exists: true,
-            revision: Some(revision),
-            content: Some(content),
-            redacted,
-        });
-    }
-
-    Ok(ProjectInspectResult {
-        host_id: req.host_id.clone(),
-        project: req.project.clone(),
-        files,
-    })
-}
-
-#[cfg(unix)]
-pub fn save_local_project_file(req: &ProjectSaveRequest) -> Result<ProjectSaveResult, String> {
+pub fn validate_project_edit(req: &ProjectSaveRequest) -> Result<(), String> {
     validate_project_dir(&req.project)?;
     validate_project_file(&req.path)?;
     validate_save_content(&req.content, &req.revision)?;
-
-    if req.path.ends_with(".json") {
-        validate_json_strict(&req.content)?;
-    }
-
-    let root = Path::new(&req.project);
-    if !root.is_dir() {
-        return Err("Project directory is unavailable".into());
-    }
-    real_parents(root, &req.path)?;
-    let current = inspect_local_project(&ProjectInspectRequest {
-        host_id: req.host_id.clone(),
-        project: req.project.clone(),
-        path: Some(req.path.clone()),
-    })?;
-    if current.files[0].redacted {
-        return Err("Files containing credentials are read-only".into());
-    }
-    if current.files[0].revision.as_deref() != Some(req.revision.as_str()) {
-        return Err("Project file changed remotely; reload before saving".into());
-    }
-    let target = root.join(&req.path);
-    let parent = target
-        .parent()
-        .ok_or_else(|| "Invalid project file parent".to_string())?;
-    std::fs::create_dir_all(parent)
-        .map_err(|e| format!("Failed to create parent directory: {e}"))?;
-
-    let target_exists = match std::fs::symlink_metadata(&target) {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => return Err(format!("Failed to stat target: {error}")),
+    let contains_credentials = if req.path.ends_with(".json") {
+        redact_json_value(&mut validate_json_strict(&req.content)?)
+    } else if req.path.ends_with(".toml") {
+        redact_toml_document(&req.content)?.is_some()
+    } else {
+        false
     };
-    if target_exists {
-        let existing = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&target)
-            .map_err(|e| format!("Failed to open target for locking: {e}"))?;
-        flock_exclusive(&existing)?;
-        let meta = existing
-            .metadata()
-            .map_err(|e| format!("Failed to stat target: {e}"))?;
-        let mut current_bytes = Vec::new();
-        (&existing)
-            .take(PROJECT_MAX_BYTES as u64 + 1)
-            .read_to_end(&mut current_bytes)
-            .map_err(|e| format!("Failed to read target: {e}"))?;
-        if sha256_hex(&current_bytes) != req.revision {
-            return Err("Project file changed remotely; reload before saving".to_string());
-        }
-        check_identity(&target, meta.dev(), meta.ino())?;
-    } else if req.revision != sha256_hex(b"missing") {
-        return Err("Project file changed remotely; reload before saving".to_string());
+    if contains_credentials {
+        return Err("Use environment references in project inspector edits".into());
     }
+    Ok(())
+}
 
-    let tmp_name = format!(".agentc2-inspector-{}.tmp", uuid::Uuid::new_v4());
-    let tmp_path: PathBuf = parent.join(tmp_name);
-    {
-        let mut tmp_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp_path)
-            .map_err(|e| format!("Failed to create 0600 temp file: {e}"))?;
-        let tmp_meta = tmp_file
-            .metadata()
-            .map_err(|e| format!("Failed to stat temp file: {e}"))?;
-        if tmp_meta.permissions().mode() & 0o777 != 0o600 {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err("Temp file permissions are not 0600".to_string());
-        }
-        tmp_file
-            .write_all(req.content.as_bytes())
-            .map_err(|e| format!("Failed to write temp file: {e}"))?;
-        tmp_file
-            .sync_all()
-            .map_err(|e| format!("Failed to sync temp file: {e}"))?;
-    }
+#[cfg(unix)]
+mod filesystem;
+#[cfg(unix)]
+pub use filesystem::{inspect_local_project, save_local_project_file_guarded};
 
-    std::fs::rename(&tmp_path, &target)
-        .map_err(|e| format!("Failed to replace project file: {e}"))?;
-
-    // Post-replace readback verification
-    let mut verify_file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&target)
-        .map_err(|e| format!("Post-replace readback failed: {e}"))?;
-    let mut verify_bytes = Vec::new();
-    verify_file
-        .read_to_end(&mut verify_bytes)
-        .map_err(|e| format!("Post-replace readback read failed: {e}"))?;
-    let new_revision = sha256_hex(&verify_bytes);
-    if new_revision != sha256_hex(req.content.as_bytes()) {
-        return Err("Post-replace readback verification mismatch".to_string());
-    }
-
-    Ok(ProjectSaveResult {
-        host_id: req.host_id.clone(),
-        project: req.project.clone(),
-        path: req.path.clone(),
-        revision: new_revision,
-    })
+pub fn save_local_project_file(req: &ProjectSaveRequest) -> Result<ProjectSaveResult, String> {
+    save_local_project_file_guarded(req, || Ok(()))
 }
 
 #[cfg(not(unix))]
@@ -734,13 +426,18 @@ pub fn inspect_local_project(_req: &ProjectInspectRequest) -> Result<ProjectInsp
 }
 
 #[cfg(not(unix))]
-pub fn save_local_project_file(_req: &ProjectSaveRequest) -> Result<ProjectSaveResult, String> {
+pub fn save_local_project_file_guarded(
+    _req: &ProjectSaveRequest,
+    _authorize: impl Fn() -> Result<(), String>,
+) -> Result<ProjectSaveResult, String> {
     Err("Project saving is unsupported on this platform: Unix no-follow opens and file modes are required".to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     #[cfg(unix)]
     use tempfile::TempDir;
 
@@ -770,12 +467,115 @@ safe_token = \"${GITHUB_TOKEN}\"\n";
         assert!(out.contains("safe_token = \"${GITHUB_TOKEN}\""));
     }
 
+    #[test]
+    fn redacts_structured_toml_values_and_preserves_reference_only_files() {
+        let input = r#"
+model = "fixture-model"
+token = """fixture-token-first
+fixture-token-second"""
+mcp = { env = { "api.key" = "fixture-inline", API_KEY = "fixture-key", OPT = "keep-option" } }
+[[accounts.credentials]]
+value = '''fixture-literal-first
+fixture-literal-second'''
+recovery = ["fixture-array", "{env:RECOVERY_CODE}"]
+[auth.token]
+value = "fixture-table"
+"#;
+        let (display, redacted) = redact_toml_text(input);
+        assert!(redacted);
+        for private in [
+            "fixture-token-first",
+            "fixture-token-second",
+            "fixture-inline",
+            "fixture-key",
+            "fixture-literal-first",
+            "fixture-literal-second",
+            "fixture-array",
+            "fixture-table",
+        ] {
+            assert!(
+                !display.contains(private),
+                "a credential value was retained"
+            );
+        }
+        for visible in ["fixture-model", "keep-option", "{env:RECOVERY_CODE}"] {
+            assert!(display.contains(visible));
+        }
+        let references = "# keep formatting\r\n[auth.credentials]\r\nitems = [\"${TOKEN}\", \"{env:SECOND}\"]\r\n";
+        assert_eq!(redact_toml_text(references), (references.into(), false));
+    }
+
+    #[test]
+    fn malformed_toml_never_exposes_the_unparsed_input() {
+        let input = "token = \"\"\"fixture-unfinished\nfixture-private-tail";
+        let (display, redacted) = redact_toml_text(input);
+        assert!(redacted);
+        assert!(!display.contains("fixture-private-tail"));
+    }
+
+    #[test]
+    fn json_redaction_inherits_credential_scope_through_arrays_and_objects() {
+        let mut config = serde_json::json!({
+            "credential": {"nested": [{"value": "fixture-secret", "reference": "${TOKEN}"}], "pin": 1234},
+            "tokens": ["fixture-array", "{env:SECOND}"],
+            "visible": {"value": "fixture-public"},
+        });
+        assert!(redact_json_value(&mut config));
+        assert_eq!(
+            config,
+            serde_json::json!({
+                "credential": {"nested": [{"value": REDACTED_VALUE, "reference": "${TOKEN}"}], "pin": REDACTED_VALUE},
+                "tokens": [REDACTED_VALUE, "{env:SECOND}"],
+                "visible": {"value": "fixture-public"},
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspector_refuses_new_literal_credentials_and_invalid_mcp_configuration() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join(".codex")).unwrap();
+        for (path, content) in [
+            (
+                ".mcp.json",
+                r#"{"authorization":{"value":"fixture-private"}}"#,
+            ),
+            (
+                ".codex/config.toml",
+                "[auth.token]\nvalue = \"fixture-private\"\n",
+            ),
+            (".codex/config.toml", "token = \"\"\"fixture-unfinished"),
+        ] {
+            let req = ProjectSaveRequest {
+                host_id: "local".into(),
+                project: dir.path().canonicalize().unwrap().to_str().unwrap().into(),
+                path: path.into(),
+                content: content.into(),
+                revision: sha256_hex(b"missing"),
+            };
+            assert!(save_local_project_file(&req).is_err());
+            assert!(!dir.path().join(path).exists());
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn inspect_and_save_local_project_with_readback_verification() {
         let dir = TempDir::new().unwrap();
-        let project = dir.path().to_str().unwrap().to_string();
+        let project = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
         std::fs::write(dir.path().join("AGENTS.md"), "# Initial\n").unwrap();
+        std::fs::set_permissions(
+            dir.path().join("AGENTS.md"),
+            std::fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
 
         let inspected = inspect_local_project(&ProjectInspectRequest {
             host_id: "local".to_string(),
@@ -799,13 +599,27 @@ safe_token = \"${GITHUB_TOKEN}\"\n";
             std::fs::read_to_string(dir.path().join("AGENTS.md")).unwrap(),
             "# Updated\n"
         );
+        assert_eq!(
+            std::fs::metadata(dir.path().join("AGENTS.md"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn creates_missing_file_with_revision_and_rejects_stale_save() {
         let dir = TempDir::new().unwrap();
-        let project = dir.path().to_str().unwrap().to_string();
+        let project = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
         let inspected = inspect_local_project(&ProjectInspectRequest {
             host_id: "local".to_string(),
             project: project.clone(),
@@ -838,6 +652,108 @@ safe_token = \"${GITHUB_TOKEN}\"\n";
             })
             .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn withdrawn_access_leaves_no_staged_file_or_replacement() {
+        use std::cell::Cell;
+
+        let fixture = TempDir::new().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let file = root.join("AGENTS.md");
+        std::fs::write(&file, "original").unwrap();
+        let request = ProjectSaveRequest {
+            host_id: "local".into(),
+            project: root.to_str().unwrap().into(),
+            path: "AGENTS.md".into(),
+            content: "replacement".into(),
+            revision: sha256_hex(b"original"),
+        };
+        let checked = Cell::new(false);
+        let result = save_local_project_file_guarded(&request, || {
+            if checked.replace(true) {
+                assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+                return Err("Project access changed".into());
+            }
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err(), "Project access changed");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "original");
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspector_requires_real_project_directory_components() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = TempDir::new().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let registered = root.join("registered");
+        std::fs::create_dir_all(registered.join("checkout")).unwrap();
+        let file = registered.join("checkout/AGENTS.md");
+        std::fs::write(&file, "# Fixture\n").unwrap();
+        symlink(&registered, root.join("linked-parent")).unwrap();
+        symlink(registered.join("checkout"), root.join("linked-checkout")).unwrap();
+
+        for project in [
+            root.join("linked-parent/checkout"),
+            root.join("linked-checkout"),
+        ] {
+            let project = project.to_str().unwrap().to_owned();
+            let inspect = ProjectInspectRequest {
+                host_id: "local".into(),
+                project: project.clone(),
+                path: Some("AGENTS.md".into()),
+            };
+            assert!(inspect_local_project(&inspect).is_err());
+            let save = ProjectSaveRequest {
+                host_id: "local".into(),
+                project,
+                path: "AGENTS.md".into(),
+                content: "# Changed\n".into(),
+                revision: sha256_hex(b"# Fixture\n"),
+            };
+            assert!(save_local_project_file(&save).is_err());
+        }
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "# Fixture\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_lists_the_first_hundred_real_skills_in_path_order() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = TempDir::new().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let profiles = root.join("skills");
+        for index in (0..101).rev() {
+            let directory = profiles.join(format!("skill-{index:03}"));
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("SKILL.md"), "# Fixture\n").unwrap();
+        }
+        let linked = profiles.join("alias");
+        std::fs::create_dir(&linked).unwrap();
+        symlink(profiles.join("skill-000/SKILL.md"), linked.join("SKILL.md")).unwrap();
+
+        let listed = inspect_local_project(&ProjectInspectRequest {
+            host_id: "local".into(),
+            project: root.to_str().unwrap().into(),
+            path: None,
+        })
+        .unwrap();
+        let mut listed = listed
+            .files
+            .iter()
+            .filter(|file| file.kind == ProjectFileKind::Skill);
+        for index in 0..100 {
+            assert_eq!(
+                listed.next().unwrap().path,
+                format!("skills/skill-{index:03}/SKILL.md")
+            );
+        }
+        assert!(listed.next().is_none());
     }
 
     #[test]
