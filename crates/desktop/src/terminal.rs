@@ -799,9 +799,7 @@ pub(super) async fn terminal_create(
             message,
             confirmed_rejection,
         } = error;
-        // Only telemetry's deferred create carries the fixed classification.
-        // Situation Room's ordinary deferred launches keep their legacy text.
-        if defer_attach && classify_launch_errors && confirmed_rejection {
+        if classify_launch_errors && confirmed_rejection {
             super::session_ops::prelaunch_rejection(message)
         } else {
             message

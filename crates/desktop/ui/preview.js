@@ -775,8 +775,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     const launch = document.querySelector('.create-session');
     if (launch) {
       const focus = new MutationObserver(() => {
-        if (launch.hidden) document.querySelector('.new-session')?.focus();
-        else launch.querySelector('select')?.focus();
+        if (!launch.hidden) launch.querySelector('select:enabled, button[type="submit"]:enabled')?.focus();
       });
       focus.observe(launch, { attributes: true, attributeFilter: ['hidden'] });
     }

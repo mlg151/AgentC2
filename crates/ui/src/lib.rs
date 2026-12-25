@@ -82,57 +82,36 @@ fn crypto_launch_entropy() -> Option<String> {
     Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn submit_create(
+async fn submit_create(
     create: &Function,
-    request: JsValue,
-    on_created: Callback<(String, Option<String>)>,
+    request: &JsValue,
     status: RwSignal<String>,
-) {
-    let Ok(reply) = create.call1(&JsValue::UNDEFINED, &request) else {
-        return;
-    };
-    spawn_local(async move {
-        match JsFuture::from(Promise::resolve(&reply)).await {
-            Ok(value) => {
-                // The create reply is an outcome object: the name always, plus
-                // whether this preview attached. A created-but-unattached
-                // session is a success with a note, never a failure that would
-                // invite a duplicate launch next to a running one.
-                let name = js_sys::Reflect::get(&value, &JsValue::from_str("name"))
-                    .ok()
-                    .and_then(|name| name.as_string());
-                let attached = js_sys::Reflect::get(&value, &JsValue::from_str("attached"))
-                    .ok()
-                    .and_then(|attached| attached.as_bool())
-                    .unwrap_or(true);
-                if let Some(name) = name {
-                    let key = js_sys::Reflect::get(&value, &JsValue::from_str("key"))
-                        .ok()
-                        .and_then(|key| key.as_string());
-                    on_created.run((name.clone(), key));
-                    // The room mounts its destination pane after inventory
-                    // refresh. Only an actual attachment error warrants a warning.
-                    if !attached
-                        && let Some(error) =
-                            js_sys::Reflect::get(&value, &JsValue::from_str("error"))
-                                .ok()
-                                .and_then(|error| error.as_string())
-                    {
-                        status.set(format!(
-                            "Created {name}, but attaching failed: {error}. Select it in the inventory to attach it."
-                        ));
-                    }
-                }
-            }
-            // The IPC error travels back as the rejection reason; surface it
-            // so the launch dialog's refusals (capability gate, invalid
-            // options) are visible instead of swallowed.
-            Err(error) => {
-                let reason = error.as_string().unwrap_or_else(|| format!("{error:?}"));
-                status.set(format!("Could not start the session: {reason}"));
-            }
-        }
-    });
+) -> Result<(String, Option<String>), JsValue> {
+    let reply = create.call1(&JsValue::UNDEFINED, request)?;
+    let outcome = JsFuture::from(Promise::resolve(&reply)).await?;
+    let name = js_sys::Reflect::get(&outcome, &JsValue::from_str("name"))
+        .ok()
+        .and_then(|name| name.as_string())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| JsValue::from_str("The desktop did not confirm the launch"))?;
+    let key = js_sys::Reflect::get(&outcome, &JsValue::from_str("key"))
+        .ok()
+        .and_then(|key| key.as_string());
+    // The room mounts its destination pane after inventory refresh. Only an
+    // actual attachment error warrants a warning once creation is confirmed.
+    if js_sys::Reflect::get(&outcome, &JsValue::from_str("attached"))
+        .ok()
+        .and_then(|attached| attached.as_bool())
+        == Some(false)
+        && let Some(error) = js_sys::Reflect::get(&outcome, &JsValue::from_str("error"))
+            .ok()
+            .and_then(|error| error.as_string())
+    {
+        status.set(format!(
+            "Created {name}, but attaching failed: {error}. Select it in the inventory to attach it."
+        ));
+    }
+    Ok((name, key))
 }
 
 /// One worker capability report, as the chat worker returns it. Only the
@@ -563,7 +542,7 @@ pub fn mount_preview(
                             selection.set(TerminalAction::Reconnect);
                         }
                     }>"Reconnect terminal"</button>
-                    <button type="button" aria-label="Create a managed terminal session"
+                    <button type="button" class="new-session" aria-label="Create a managed terminal session"
                         on:click=move |_| toggle_launch.run(())>"Create session"</button>
                     <button type="button" hidden=move || !can_detach.get()
                         aria-label="Rename the managed session"
@@ -681,10 +660,10 @@ fn launch_form(
     let create_instructions = RwSignal::new(String::new());
     let create_conversation = RwSignal::new(String::new());
     let create_preset = RwSignal::new(String::new());
-    // One identity per dialog opening: every retry of the same launch
-    // reuses it, so the backend can reconcile instead of relaunching.
     let create_launch_id = RwSignal::new(String::new());
     let regenerate_launch_id = move || create_launch_id.set(next_launch_id());
+    let pending_launch = RwSignal::new_local(None::<JsValue>);
+    let launch_busy = RwSignal::new(false);
     // The deployed isolated-task input: the checkbox, the base ref (HEAD
     // by default), and the task slug (sanitized like the deployed
     // dialog). The repository is the working-directory field.
@@ -846,8 +825,41 @@ fn launch_form(
             js_sys::JSON::parse(&route.to_string()).unwrap_or_default(),
         ));
     });
+    let run_create = StoredValue::new_local(move |request: JsValue, retrying: bool| {
+        pending_launch.set(Some(request.clone()));
+        launch_busy.set(true);
+        problem.set(String::new());
+        let create_session = create_session.clone();
+        spawn_local(async move {
+            let outcome = submit_create(&create_session, &request, status).await;
+            launch_busy.set(false);
+            match outcome {
+                Ok(created) => {
+                    pending_launch.set(None);
+                    create_open.set(false);
+                    on_created.run(created);
+                }
+                Err(error) => {
+                    let rejection = telemetry_center::confirmed_prelaunch_rejection(&error);
+                    if !retrying && let Some(reason) = &rejection {
+                        pending_launch.set(None);
+                        problem.set(format!("Could not start the session: {reason}"));
+                        return;
+                    }
+                    let reason = rejection
+                        .or_else(|| error.as_string())
+                        .unwrap_or_else(|| format!("{error:?}"));
+                    problem.set(format!("{reason}. The launch is unconfirmed. Retry the same request or check the host's session list."));
+                }
+            }
+        });
+    });
     let submit = Callback::new(move |()| {
-        if !create_open.get_untracked() {
+        if !create_open.get_untracked() || launch_busy.get_untracked() {
+            return;
+        }
+        if let Some(request) = pending_launch.get_untracked() {
+            run_create.with_value(|run| run(request, true));
             return;
         }
         let issue = selection_issue();
@@ -906,13 +918,26 @@ fn launch_form(
                 &create_host.get_untracked().into(),
             );
         }
-        create_open.set(false);
-        submit_create(&create_session, request, on_created, status);
+        let _ = js_sys::Reflect::set(&request, &"classifyLaunchErrors".into(), &JsValue::TRUE);
+        run_create.with_value(|run| run(request, false));
     });
+    let dismiss = move || {
+        if !launch_busy.get_untracked() {
+            create_open.set(false);
+            if let Ok(Some(opener)) = document().query_selector(".new-session")
+                && let Some(button) = opener.dyn_ref::<leptos::web_sys::HtmlElement>()
+            {
+                let _ = button.focus();
+            }
+        }
+    };
     let toggle = Callback::new(move |_| {
-        let showing = create_open.get_untracked();
-        create_open.set(!showing);
-        if !showing {
+        if create_open.get_untracked() {
+            dismiss();
+            return;
+        }
+        create_open.set(true);
+        if pending_launch.with_untracked(Option::is_none) {
             regenerate_launch_id();
             capabilities.set(Vec::new());
             create_transport.set("terminal".into());
@@ -944,8 +969,9 @@ fn launch_form(
         <form class="create-session" hidden=move || !create_open.get()
             on:submit=move |event|{event.prevent_default();submit.run(());}
             on:keydown=move |event: leptos::ev::KeyboardEvent| {
-                if event.key()=="Escape" && !event.is_composing(){event.prevent_default();create_open.set(false);}
+                if event.key()=="Escape" && !event.is_composing(){event.prevent_default();dismiss();}
             }>
+            <fieldset disabled=move || pending_launch.with(Option::is_some)>
             <label>"Session type"<select aria-label="Session type" prop:value=move || mode.get() on:change=move |event|{
                 let value=event_target_value(&event);
                 if value=="shell" {
@@ -1276,9 +1302,22 @@ fn launch_form(
                 let label=match permission.as_str(){"full"=>"Full permissions","gated"=>"Gated",_=>"Provider defaults (unverified)"};
                 format!("{name} · {path} · {} / {} · {tree} · {label} ({source})",create_provider.get(),create_transport.get())
             }}</div>
-            <p role="alert" hidden=move || selection_issue().is_empty() && problem.get().is_empty()>{move || if selection_issue().is_empty(){problem.get()}else{selection_issue().into()}}</p>
-            <button type="button" on:click=move |_|create_open.set(false)>"Cancel"</button>
-            <button type="submit" disabled=move || !selection_issue().is_empty()>"Start"</button>
+            </fieldset>
+            <p role="alert" hidden=move || selection_issue().is_empty() && problem.get().is_empty()>{move || {
+                if pending_launch.with(Option::is_some) || selection_issue().is_empty(){problem.get()}else{selection_issue().into()}
+            }}</p>
+            <button type="button" disabled=move || launch_busy.get() on:click=move |_|dismiss()>"Cancel"</button>
+            <button type="button" hidden=move || pending_launch.with(Option::is_none) || launch_busy.get() on:click=move |_| {
+                if window().confirm_with_message("Check the host's session list before clearing this launch. The session may already be running.").unwrap_or(false) {
+                    pending_launch.set(None);
+                    problem.set(String::new());
+                    regenerate_launch_id();
+                    fetch_capabilities.with_value(|f| f());
+                }
+            }>"Clear retained launch"</button>
+            <button type="submit" disabled=move || launch_busy.get() || (pending_launch.with(Option::is_none) && !selection_issue().is_empty())>{move || {
+                if launch_busy.get() { "Starting…" } else if pending_launch.with(Option::is_some) { "Retry launch" } else { "Start" }
+            }}</button>
         </form>
     };
     (toggle, form)

@@ -58,7 +58,7 @@ fn confirmed_create(value: &JsValue) -> bool {
         .is_some_and(|name| !name.is_empty())
 }
 
-fn confirmed_prelaunch_rejection(error: &JsValue) -> Option<String> {
+pub(crate) fn confirmed_prelaunch_rejection(error: &JsValue) -> Option<String> {
     error
         .as_string()?
         .strip_prefix(PRE_LAUNCH_REJECTION_PREFIX)

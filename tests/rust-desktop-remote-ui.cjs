@@ -101,12 +101,26 @@ async function checkSituationRoom(page, origin, output) {
           return '';
         case 'terminal_focus': window.room.focused = args.pane; return;
         case 'terminal_input': window.room.input.push([args.pane, ...args.bytes]); return;
-        case 'terminal_create':
+        case 'terminal_create': {
           window.room.request = args;
+          window.room.launches ??= [];
+          window.room.launches.push(args);
+          if (window.room.rejectLaunch) {
+            window.room.rejectLaunch = false;
+            throw 'AGENTC2_PRE_LAUNCH_REJECTION: Working directory is unavailable';
+          }
           // The single-pane command attaches in the focused slot before returning.
-          sessions.push({ ...sessions[0], id: 'echo', title: 'echo', key: 'local/tmux:echo' });
+          if (!sessions.some(row => row.id === 'echo')) {
+            sessions.push({ ...sessions[0], id: 'echo', title: 'echo', key: 'local/tmux:echo' });
+          }
+          if (window.room.loseLaunchReply) {
+            window.room.loseLaunchReply = false;
+            await new Promise(resolve => { window.room.releaseLaunch = resolve; });
+            throw 'Launch acknowledgement timed out';
+          }
           if (!args.deferAttach) attached[window.room.focused] = 'local/tmux:echo';
           return { name: 'echo', key: 'local/tmux:echo', attached: !args.deferAttach, error: null };
+        }
         case 'worktree_files': return [{
           id: 'f'.repeat(64), path: 'changes.txt', staged: true, unstaged: true, untracked: false,
         }];
@@ -459,8 +473,34 @@ async function checkSituationRoom(page, origin, output) {
   await page.screenshot({path:path.join(output,'resume.png')});
   await provider.selectOption('terminal');
   await form.getByLabel('Working directory for the new session').fill('/edited');
-  await form.getByRole('button', { name: 'Start', exact: true }).click();
+  const start = form.getByRole('button', { name: 'Start', exact: true });
+  await page.evaluate(() => { window.room.rejectLaunch = true; });
+  await start.click();
+  await form.getByText('Could not start the session: Working directory is unavailable').waitFor();
+  assert.ok(await form.getByLabel('Working directory for the new session').isEnabled());
+  await page.evaluate(() => { window.room.launches = []; });
+  await page.evaluate(() => { window.room.loseLaunchReply = true; });
+  await start.click();
+  await page.waitForFunction(() => !!window.room.releaseLaunch);
+  assert.ok(await form.isVisible(), 'launch dialog closed before launch was confirmed');
+  assert.ok(await form.locator('button[type=submit]').isDisabled(), 'a second launch was allowed while the first request was in flight');
+  await page.evaluate(() => window.room.releaseLaunch());
+  await form.getByText(/Launch acknowledgement timed out/).waitFor();
+  await page.screenshot({path:path.join(output,'launch-uncertain.png')});
+  const retry = form.getByRole('button', { name: 'Retry launch', exact: true });
+  await retry.focus();
+  await page.keyboard.press('Escape');
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Create session');
+  await button('Create session').click();
+  assert.ok(await form.getByLabel('Working directory for the new session').isDisabled());
+  await retry.click();
   await page.getByText('Connected to tmux: echo', { exact: true }).waitFor({ timeout: 3000 });
+  assert.ok(await form.isHidden());
+  assert.notEqual(await page.evaluate(() => document.activeElement.textContent), 'Create session');
+  const launches = await page.evaluate(() => window.room.launches);
+  assert.equal(launches.length, 2);
+  assert.match(launches[0].launchId, /^[a-f0-9]{32}$/);
+  assert.deepEqual(launches[1], launches[0], 'retry must send exactly the retained launch request');
   const request = await page.evaluate(() => window.room.request);
   assert.equal(request.provider, 'terminal');
   assert.equal(request.transport, 'terminal');

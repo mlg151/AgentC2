@@ -33,6 +33,7 @@ p { margin: 0.25rem 0 0; color: #a9c8c2; }
 header button { margin-top: 0.45rem; }
 .create-session[hidden] { display: none; }
 .create-session { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-top: 0.5rem; }
+.create-session > fieldset { display: contents; }
 .create-session label { display: flex; gap: 0.5rem; align-items: center; font-size: 0.85rem; color: #a9c8c2; white-space: nowrap; }
 .create-session input { width: 22rem; padding: 0.3rem 0.4rem; border: 1px solid #365752; border-radius: 0.3rem; background: #0a1012; color: inherit; }
 #workspace > section:not([hidden]) + section { border-top: 1px solid #365752; margin-top: 0.75rem; padding-top: 0.75rem; }
