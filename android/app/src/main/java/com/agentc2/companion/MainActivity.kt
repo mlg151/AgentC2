@@ -171,7 +171,7 @@ private fun Roster(m: CompanionModel) {
                     Text(listOf("hostName", "provider", "state").joinToString(" · ") { row.optString(it) })
                     Text(row.optString("cwd"), maxLines = 2)
                     Row {
-                        Action("Open", !row.optBoolean("stale") && m.connected) { m.open(row) }
+                        Action("Open", m.canObserve(row)) { m.open(row) }
                         Action(if (pinned) "Unpin" else "Pin") { m.call("session:pin", sessionKey, !pinned) { m.refresh() } }
                     }
                     if (row.optBoolean("canResume")) Launch(m, row)
@@ -329,7 +329,7 @@ private fun Inbox(m: CompanionModel) {
         Text(item.optString("sessionKey") + " · " + item.optString("createdAt"))
         val row = m.sessions.find { it.optString("key") == item.optString("sessionKey") }
         Row {
-            Action("Open", row != null) { row?.let { m.open(it) } }
+            Action("Open", row != null && m.canObserve(row)) { row?.let { m.open(it) } }
             Action("Acknowledge") { m.call("acknowledge", item.optString("id")) { m.refresh() } }
         }
         HorizontalDivider()

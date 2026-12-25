@@ -116,6 +116,54 @@ class NativeProtocolTest {
         assertEquals("terminal:close", wire.sent.single().getString("method"))
     }
 
+    @Test fun failedObserverOpenReturnsToTheRosterWithoutRepeatingTheRequest() {
+        val wire = attachSocket(model)
+        val row = obj("id" to "build", "hostId" to "desk", "key" to "desk/tmux:build", "canAttach" to true)
+        model.open(row)
+        val rejected = wire.sent.removeAt(0)
+        model.receive(obj("id" to rejected.getString("id"), "error" to "The selected terminal has ended."))
+        assertEquals("", model.current)
+        assertEquals("The selected terminal has ended.", model.status)
+        assertTrue(wire.sent.isEmpty())
+
+        model.open(row)
+        shadowOf(Looper.getMainLooper()).idleFor(45, TimeUnit.SECONDS)
+        assertEquals("", model.current)
+        assertTrue(model.status.contains("No reply for terminal:open"))
+        assertEquals(listOf("terminal:open"), wire.sent.map { it.optString("method") })
+    }
+
+    @Test fun inventoryRefreshDoesNotReplaceAnInFlightObserverOpen() {
+        val wire = attachSocket(model)
+        val row = obj("id" to "build", "hostId" to "desk", "key" to "desk/tmux:build", "canAttach" to true)
+        model.open(row)
+        model.refresh()
+        wire.reply(model, "inventory", obj("sessions" to JSONArray().put(row)))
+        assertEquals(1, wire.sent.count { it.optString("method") == "terminal:open" })
+        wire.reply(model, "terminal:open", "current")
+        assertEquals("current", model.handle)
+        assertTrue(wire.sent.none { it.optString("method") == "terminal:close" })
+    }
+
+    @Test fun anOldOpenErrorDoesNotInterruptTheCurrentObserver() {
+        val wire = attachSocket(model)
+        val first = obj("id" to "build", "hostId" to "desk", "key" to "desk/tmux:build", "canAttach" to true)
+        val second = obj("id" to "qa", "hostId" to "desk", "key" to "desk/tmux:qa", "canAttach" to true)
+        model.open(first)
+        val old = wire.sent.removeAt(0)
+        model.open(second)
+        model.receive(obj("id" to old.getString("id"), "error" to "Old terminal ended"))
+        assertEquals("desk/tmux:qa", model.current)
+        assertFalse(model.status.contains("Old terminal ended"))
+        wire.reply(model, "terminal:open", "current")
+        assertEquals("current", model.handle)
+
+        first.put("canAttach", false)
+        model.open(first)
+        assertEquals("current", model.handle)
+        assertTrue(wire.sent.none { it.optString("method") == "terminal:open" || it.optString("method") == "terminal:close" })
+    }
+
     @Test fun monitorRequiresPermissionAndASavedOrigin() {
         val controller = Robolectric.buildService(AlertService::class.java).create()
         val service = controller.get()

@@ -66,13 +66,15 @@ internal class CompanionModel(
     private var socket: WebSocket? = null
     private var epoch = 0
     private var view = 0
+    private var openingView = false
     private var retry = 1000L
     private var retryTask: Runnable? = null
     private var pairing: Job? = null
     private var foreground = true
     private data class Reply(
         val success: (Any?) -> Unit,
-        val failure: ((String) -> Unit)?
+        val failure: ((String) -> Unit)?,
+        val failureIsCurrent: (() -> Boolean)?
     )
     private val callbacks = mutableMapOf<String, Reply>()
     private val main = Handler(Looper.getMainLooper())
@@ -196,6 +198,7 @@ internal class CompanionModel(
         connected = false
         control = false
         view++
+        openingView = false
         handle = ""
         forgettableReceipt = ""
         callbacks.clear()
@@ -345,7 +348,7 @@ internal class CompanionModel(
     }
 
     fun call(method: String, vararg args: Any?, onError: ((String) -> Unit)? = null,
-        onNoReply: (() -> Unit)? = null, then: (Any?) -> Unit = {}) {
+        onNoReply: (() -> Unit)? = null, failureIsCurrent: (() -> Boolean)? = null, then: (Any?) -> Unit = {}) {
         val id = UUID.randomUUID().toString()
         val request = obj("id" to id, "method" to method, "args" to JSONArray(args.toList()))
         if (!connected || socket?.send(request.toString()) != true) {
@@ -354,9 +357,10 @@ internal class CompanionModel(
             onNoReply?.invoke()
             return
         }
-        callbacks[id] = Reply(then, onError)
+        callbacks[id] = Reply(then, onError, failureIsCurrent)
         main.postDelayed({
-            if (callbacks.remove(id) != null) {
+            val pending = callbacks.remove(id)
+            if (pending != null && pending.failureIsCurrent?.invoke() != false) {
                 busy = false
                 status = "No reply for $method. Check the outcome before trying again."
                 onNoReply?.invoke()
@@ -401,6 +405,7 @@ internal class CompanionModel(
             else -> {
                 val callback = callbacks.remove(packet.optString("id")) ?: return
                 if (packet.has("error")) {
+                    if (callback.failureIsCurrent?.invoke() == false) return
                     val error = packet.optString("error").take(500)
                     status = error
                     busy = false
@@ -428,7 +433,7 @@ internal class CompanionModel(
                     }
                     if (row != null) open(row) else status = "The session changed while offline."
                 }
-            } else if (selected != null && handle.isEmpty()) {
+            } else if (selected != null && handle.isEmpty() && !openingView) {
                 val fresh = sessions.find { it.optString("key") == current }
                 if (fresh != null && fresh.optString("chatSessionId") == selected?.optString("chatSessionId")) open(fresh)
                 else { detach(); status = "The session changed while offline." }
@@ -490,6 +495,7 @@ internal class CompanionModel(
 
     fun detach() {
         view++
+        openingView = false
         restoredSession = null
         if (handle.isNotEmpty() && connected) call(if (chat) "chat:close" else "terminal:close", handle)
         handle = ""
@@ -507,17 +513,34 @@ internal class CompanionModel(
         terminalSize = 80 to 24
     }
 
+    fun canObserve(row: JSONObject): Boolean =
+        connected && !row.optBoolean("stale") && row.optBoolean("canAttach", true)
+
     fun open(row: JSONObject) {
+        if (!canObserve(row)) {
+            status = "This session is unavailable to observe."
+            return
+        }
         detach()
         selected = row
         val version = view
         val host = row.optString("hostId")
         val channel = if (chat) "chat" else "terminal"
         val args = if (chat) arrayOf(row.optString("chatSessionId"), host) else arrayOf(row.optString("id"), 80, 24, host)
-        call("$channel:open", *args) { id ->
-            if (id !is String) return@call
-            if (version != view) call("$channel:close", id)
-            else { handle = id; receipt = receipts.getString(draftKey, "").orEmpty(); ready() }
+        openingView = true
+        call("$channel:open", *args, onError = { detach() }, onNoReply = { detach() },
+            failureIsCurrent = { version == view }) { id ->
+            if (version != view) {
+                if (id is String && id.isNotBlank()) call("$channel:close", id)
+            } else if (id is String && id.isNotBlank()) {
+                openingView = false
+                handle = id
+                receipt = receipts.getString(draftKey, "").orEmpty()
+                ready()
+            } else {
+                detach()
+                status = "The desktop did not return a session view."
+            }
         }
     }
 
