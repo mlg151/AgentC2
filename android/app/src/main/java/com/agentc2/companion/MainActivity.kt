@@ -115,7 +115,7 @@ private fun Companion(m: CompanionModel) {
             Text(m.tab, style = MaterialTheme.typography.headlineSmall)
             Action("Refresh", m.connected) { m.refresh() }
         }
-        holder.SaveableStateProvider(m.tab) {
+        holder.SaveableStateProvider(m.address + "/" + m.tab) {
             Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 when (m.tab) {
@@ -162,18 +162,20 @@ private fun Roster(m: CompanionModel) {
     }
     if (sessions.isEmpty()) Text(if (m.pins || m.query.isNotEmpty()) "No matches. Clear the filters to see all sessions." else "No live sessions.")
     sessions.forEach { row ->
-        val key = row.optString("key")
-        val pinned = metadata?.optJSONObject(key)?.optBoolean("pinned") == true
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(12.dp)) {
-                Text(row.optString("title", key), style = MaterialTheme.typography.titleMedium)
-                Text(listOf("hostName", "provider", "state").joinToString(" · ") { row.optString(it) })
-                Text(row.optString("cwd"), maxLines = 2)
-                Row {
-                    Action("Open", !row.optBoolean("stale") && m.connected) { m.open(row) }
-                    Action(if (pinned) "Unpin" else "Pin") { m.call("session:pin", key, !pinned) { m.refresh() } }
+        val sessionKey = row.optString("key")
+        val pinned = metadata?.optJSONObject(sessionKey)?.optBoolean("pinned") == true
+        key(sessionKey) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp)) {
+                    Text(row.optString("title", sessionKey), style = MaterialTheme.typography.titleMedium)
+                    Text(listOf("hostName", "provider", "state").joinToString(" · ") { row.optString(it) })
+                    Text(row.optString("cwd"), maxLines = 2)
+                    Row {
+                        Action("Open", !row.optBoolean("stale") && m.connected) { m.open(row) }
+                        Action(if (pinned) "Unpin" else "Pin") { m.call("session:pin", sessionKey, !pinned) { m.refresh() } }
+                    }
+                    if (row.optBoolean("canResume")) Launch(m, row)
                 }
-                if (row.optBoolean("canResume")) Launch(m, row)
             }
         }
     }
@@ -183,54 +185,129 @@ private fun Roster(m: CompanionModel) {
 private fun Launch(m: CompanionModel, row: JSONObject? = null) {
     val settings = m.bootstrap.optJSONObject("settings")
     val hosts = settings?.optJSONArray("hosts").rows().filter { it.optBoolean("enabled", true) }
-    var host by rememberSaveable { mutableStateOf(row?.optString("hostId") ?: hosts.firstOrNull()?.optString("id").orEmpty()) }
-    var provider by rememberSaveable { mutableStateOf(row?.optString("provider") ?: "terminal") }
+    var selectedHost by rememberSaveable { mutableStateOf("") }
+    val host = row?.optString("hostId") ?: selectedHost.ifEmpty { hosts.firstOrNull()?.optString("id").orEmpty() }
+    val hostRecord = hosts.find { it.optString("id") == host }
+    val hostName = hostRecord?.optString("name").orEmpty().ifEmpty { host }
+    val hostLabel = if (hostName == host) host else "$hostName ($host)"
+    var selectedProvider by rememberSaveable { mutableStateOf("terminal") }
+    val provider = row?.optString("provider") ?: selectedProvider
     var transport by rememberSaveable { mutableStateOf("terminal") }
     var cwd by rememberSaveable { mutableStateOf(row?.optString("cwd").orEmpty()) }
-    var profile by rememberSaveable { mutableStateOf("gated") }
+    var profileOverride by rememberSaveable { mutableStateOf("") }
+    var model by rememberSaveable { mutableStateOf("") }
     var preset by rememberSaveable { mutableStateOf("") }
-    var title by rememberSaveable { mutableStateOf("") }
-    val presets = settings?.optJSONArray("presets").rows()
+    var title by rememberSaveable { mutableStateOf(row?.optString("title").orEmpty()) }
+    val profiles = listOf("gated", "provider-default", "full")
+    val providers = listOf("terminal", "codex", "claude", "antigravity", "opencode")
+    val presets = settings?.optJSONArray("presets").rows().filter { item ->
+        val route = item.optString("hostId")
+        route.isBlank() || hosts.any { it.optString("id") == route }
+    }
     val chosen = presets.find { it.optString("id") == preset }
-    val resume = row?.optString("providerSessionId", "")?.ifBlank { row.optString("id") }
+    val resume = (row?.opt("providerSessionId") as? String)?.takeIf(String::isNotBlank)
+    fun clearPreset() {
+        if (preset.isNotEmpty()) cwd = ""
+        preset = ""
+        profileOverride = ""
+        transport = "terminal"
+        model = ""
+    }
     if (row == null) {
         Row(Modifier.horizontalScroll(rememberScrollState())) {
-            hosts.forEach { item -> Action(item.optString("name")) { host = item.optString("id"); preset = ""; transport = "terminal" } }
+            hosts.forEach { item ->
+                val target = item.optString("id")
+                Action(item.optString("name")) {
+                    if (target != host) {
+                        selectedHost = target
+                        clearPreset()
+                        cwd = ""
+                    }
+                }
+            }
         }
         Row(Modifier.horizontalScroll(rememberScrollState())) {
-            listOf("terminal", "codex", "claude", "antigravity", "opencode").forEach { Action(it) { provider = it; preset = ""; transport = "terminal"; profile = "gated" } }
+            providers.forEach { item -> Action(item) { clearPreset(); selectedProvider = item } }
         }
     }
     if (row == null && presets.isNotEmpty()) {
         Row(Modifier.horizontalScroll(rememberScrollState())) {
             presets.forEach { item ->
                 Action(item.optString("name")) {
+                    clearPreset()
                     preset = item.optString("id")
-                    item.optString("hostId", "").takeIf { it.isNotBlank() }?.let { host = it }
-                    provider = item.optString("provider")
+                    item.optString("hostId").takeIf(String::isNotBlank)?.let { selectedHost = it }
+                    selectedProvider = item.optString("provider")
                     cwd = item.optString("cwd")
-                    transport = "terminal"
-                    profile = item.optString("roeProfile", "").ifBlank { if (item.optBoolean("fullPermissions")) "full" else "gated" }
                 }
             }
         }
-        chosen?.let { Text("Preset · " + it.optString("name")) }
+        if (chosen != null) Action("Clear preset") { clearPreset() }
     }
     Field("Title", title) { title = it.take(100) }
     Field("Working directory", cwd) { cwd = it }
     val agent = provider != "terminal"
+    val requiresTerminal = chosen?.optBoolean("requiresTerminal") == true
+    val mode = when {
+        !agent || requiresTerminal -> "terminal"
+        row != null -> row.optString("transport", "terminal")
+        else -> transport
+    }
+    val hostDefault = settings?.optJSONObject("roe")?.optJSONObject("hostDefaults")?.optString(host)
+    val profile = listOf(profileOverride, row?.optString("roeProfile"), chosen?.optString("roeProfile"), hostDefault)
+        .firstOrNull { it in profiles } ?: when {
+        chosen == null -> "gated"
+        chosen.optBoolean("fullPermissions", true) -> "full"
+        else -> "provider-default"
+    }
+    val modelId = model.trim()
     if (agent) {
         Row(Modifier.horizontalScroll(rememberScrollState())) {
-            listOf("gated", "provider-default", "full").forEach { Action(it) { profile = it } }
-            Action(if (transport == "chat") "Use terminal" else "Use chat", chosen?.optBoolean("requiresTerminal") != true && m.supports("chat:open")) { transport = if (transport == "chat") "terminal" else "chat" }
+            profiles.forEach { Action(it) { profileOverride = it } }
         }
+        if (row == null && !requiresTerminal && m.supports("chat:open")) {
+            Action(if (mode == "chat") "Use terminal" else "Use chat") { transport = if (mode == "chat") "terminal" else "chat" }
+        }
+        if (mode == "chat") Field("Launch model (optional)", model) { model = it.take(200) }
     }
+    val effectiveDirectory = cwd.ifEmpty { chosen?.optString("cwd").orEmpty() }
     val input = obj("title" to title, "presetId" to preset.ifBlank { null }, "hostId" to host, "provider" to provider, "cwd" to cwd, "conversationId" to resume,
-        "roeProfile" to if (agent) profile else null, "transport" to if (agent) transport else "terminal")
-    Text("$host · $provider · " + if (agent) "$transport · $profile permissions" else "shell")
+        "roeProfile" to if (agent) profile else null, "transport" to mode,
+        "model" to modelId.takeIf { mode == "chat" && it.isNotEmpty() })
+    val permissions = when (profile) {
+        "full" -> "Full permissions · Provider can act without confirmation"
+        "provider-default" -> "Provider default permissions"
+        else -> "Gated permissions"
+    }
+    val interaction = if (mode == "chat") "Structured chat" else "Terminal"
+    val summary = buildString {
+        appendLine("$hostLabel · $provider · $interaction")
+        appendLine("Working directory · ${effectiveDirectory.ifEmpty { "Host home directory" }}")
+        if (agent) appendLine(permissions)
+        if (title.isNotBlank()) appendLine("Title · $title")
+        chosen?.let { appendLine("Preset · ${it.optString("name")}") }
+        if (mode == "chat" && modelId.isNotEmpty()) appendLine("Model · $modelId")
+        if (row != null) append("Conversation · ${row.optString("title", resume.orEmpty())}")
+    }.trimEnd()
+    Text(summary)
+    val invalidDirectory = effectiveDirectory.isNotEmpty() && !effectiveDirectory.startsWith("/")
+    val invalidModel = mode == "chat" && modelId.any { it.isWhitespace() || it.isISOControl() }
+    val unavailableGated = agent && profile == "gated" &&
+        (provider == "opencode" || (provider == "antigravity" && mode != "chat") || chosen?.optBoolean("gatedUnavailable") == true)
+    when {
+        invalidDirectory -> Text("Enter an absolute working directory or leave it blank.")
+        invalidModel -> Text("Use a model ID without spaces or control characters.")
+        unavailableGated -> Text("This provider or preset cannot enforce gated permissions in this mode.")
+        row != null && resume == null -> Text("The original provider conversation is unavailable.")
+    }
     val canLaunch = m.connected && !m.busy && !m.launchBusy && m.launchReview == null &&
-        hosts.any { it.optString("id") == host } && (preset.isEmpty() || chosen != null)
-    Confirm(if (resume == null) "Start" else "Resume", input.toString(2), canLaunch) { m.startLaunch(input) }
+        hostRecord != null && provider in providers && (preset.isEmpty() || chosen != null) &&
+        (row == null || (!row.optBoolean("stale") && resume != null)) &&
+        (mode == "terminal" || (mode == "chat" && m.supports("chat:open"))) &&
+        !invalidDirectory && !invalidModel && !unavailableGated
+    key(input.toString()) {
+        Confirm(if (row == null) "Start" else "Resume", summary, canLaunch) { m.startLaunch(input) }
+    }
 }
 
 @Composable

@@ -12,6 +12,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowDialog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "w360dp-h760dp-xxhdpi")
@@ -19,8 +20,8 @@ import org.robolectric.annotation.GraphicsMode
 class NativeScreenTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
 
-    private fun capture(name: String) {
-        val root = compose.activity.window.decorView
+    private fun capture(name: String, window: android.view.Window = compose.activity.window) {
+        val root = window.decorView
         compose.waitForIdle()
         val image = android.graphics.Bitmap.createBitmap(root.width, root.height, android.graphics.Bitmap.Config.ARGB_8888)
         compose.runOnIdle { root.draw(android.graphics.Canvas(image)) }
@@ -146,6 +147,100 @@ class NativeScreenTest {
         compose.waitUntil(5000) { compose.runOnIdle { reconnected.sent.count { it.optString("method") == "create" } == 1 } }
         compose.runOnIdle { reconnected.reply(model, "create", obj("name" to "hq-fixture")) }
         compose.waitUntil(5000) { compose.runOnIdle { model.launchReview == null } }
+    }
+
+    @Test fun changingLaunchHostClearsPresetDirectoryAndPermissions() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.bootstrap = obj("settings" to obj(
+                "hosts" to JSONArray(listOf(obj("id" to "build", "name" to "Build host"), obj("id" to "qa", "name" to "QA host"))),
+                "roe" to obj("hostDefaults" to obj("qa" to "provider-default")),
+                "presets" to JSONArray().put(obj("id" to "build-only", "name" to "Build preset", "provider" to "codex",
+                    "hostId" to "build", "cwd" to "/build/project", "roeProfile" to "full", "requiresTerminal" to true))))
+            attachSocket(model)
+        }
+        fun tap(label: String) = compose.onNodeWithText(label).performScrollTo().performClick()
+        tap("New session")
+        tap("Build preset")
+        compose.onNodeWithText("/build/project").performScrollTo().assertIsDisplayed()
+        tap("QA host")
+        tap("Start")
+        val inReview = hasAnyAncestor(isDialog())
+        compose.onNode(inReview and hasText("QA host (qa) · codex · Terminal", substring = true)).assertExists()
+        compose.onNode(inReview and hasText("Host home directory", substring = true)).assertExists()
+        compose.onNode(inReview and hasText("Provider default permissions", substring = true)).assertExists()
+        capture("launch-review-host-and-permissions", requireNotNull(ShadowDialog.getLatestDialog().window))
+        compose.onNodeWithText("Confirm").performClick()
+        compose.waitUntil(5000) { compose.runOnIdle { wire.sent.any { it.optString("method") == "create" } } }
+        compose.runOnIdle {
+            val launch = wire.sent.single { it.optString("method") == "create" }.getJSONArray("args").getJSONObject(0)
+            assertEquals("qa", launch.getString("hostId"))
+            assertEquals("codex", launch.getString("provider"))
+            assertEquals("", launch.getString("cwd"))
+            assertEquals("provider-default", launch.getString("roeProfile"))
+            assertTrue(launch.isNull("presetId"))
+        }
+    }
+
+    @Test fun customPresetsCannotUseGatedOrStructuredChatUntilThePresetIsCleared() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.bootstrap = obj("capabilities" to JSONArray().put("chat:open"), "settings" to obj(
+                "hosts" to JSONArray().put(obj("id" to "desk", "name" to "Desk")),
+                "presets" to JSONArray().put(obj("id" to "custom", "name" to "Custom preset", "provider" to "codex",
+                    "hostId" to "desk", "cwd" to "/preset/dir", "roeProfile" to "gated", "requiresTerminal" to true,
+                    "gatedUnavailable" to true))))
+            attachSocket(model)
+        }
+        fun tap(label: String) = compose.onNodeWithText(label).performScrollTo().performClick()
+        tap("New session")
+        tap("Custom preset")
+        compose.onNodeWithText("Use chat").assertDoesNotExist()
+        compose.onNodeWithText("Start").performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithText("This provider or preset cannot enforce gated permissions in this mode.").assertExists()
+        tap("Clear preset")
+        tap("Use chat")
+        val modelField = compose.onNodeWithText("Launch model (optional)").performScrollTo()
+        modelField.performTextInput("bad model")
+        compose.onNodeWithText("Start").performScrollTo().assertIsNotEnabled()
+        modelField.performScrollTo().performTextReplacement("fixture-model")
+        tap("Start")
+        compose.onNode(hasAnyAncestor(isDialog()) and hasText("Model · fixture-model", substring = true)).assertExists()
+        compose.onNodeWithText("Confirm").performClick()
+        compose.waitUntil(5000) { compose.runOnIdle { wire.sent.any { it.optString("method") == "create" } } }
+        compose.runOnIdle {
+            val launch = wire.sent.single { it.optString("method") == "create" }.getJSONArray("args").getJSONObject(0)
+            assertTrue(launch.isNull("presetId"))
+            assertEquals("", launch.getString("cwd"))
+            assertEquals("chat", launch.getString("transport"))
+            assertEquals("gated", launch.getString("roeProfile"))
+            assertEquals("fixture-model", launch.getString("model"))
+        }
+    }
+
+    @Test fun resumeKeepsTheStructuredConversationOnItsOriginalHost() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.bootstrap = obj("capabilities" to JSONArray().put("chat:open"), "settings" to obj(
+                "hosts" to JSONArray(listOf(obj("id" to "build", "name" to "Build host"), obj("id" to "qa", "name" to "QA host")))))
+            model.inventory = obj("sessions" to JSONArray().put(obj("id" to "placeholder-id", "key" to "qa/chat:placeholder-id",
+                "hostId" to "qa", "title" to "Reviewed conversation", "provider" to "codex", "transport" to "chat",
+                "providerSessionId" to "original-conversation", "canResume" to true, "roeProfile" to "provider-default")))
+            attachSocket(model)
+        }
+        compose.onNodeWithText("Resume").performScrollTo().performClick()
+        compose.onNodeWithText("Confirm").performClick()
+        compose.waitUntil(5000) { compose.runOnIdle { wire.sent.any { it.optString("method") == "create" } } }
+        compose.runOnIdle {
+            val launch = wire.sent.single { it.optString("method") == "create" }.getJSONArray("args").getJSONObject(0)
+            assertEquals("qa", launch.getString("hostId"))
+            assertEquals("original-conversation", launch.getString("conversationId"))
+            assertEquals("chat", launch.getString("transport"))
+            assertEquals("provider-default", launch.getString("roeProfile"))
+        }
     }
 
     @Test fun chatQuestionRequiresConfirmationAndPreservesRequestIdentity() {
