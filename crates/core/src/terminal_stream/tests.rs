@@ -69,22 +69,52 @@ fn subscribers_get_a_snapshot_then_ordered_chunks_or_disconnect() {
 }
 
 #[test]
-fn overlong_incomplete_control_disconnects_for_a_fresh_snapshot() {
+fn overlong_control_resubscribes_at_the_preserved_screen_and_sequence() {
     let mut output = Output::new(80, 24);
     output.feed(b"http://localhost:517");
     let subscription = output.subscribe().unwrap();
-    let mut chunk = b"\x1b]0;unterminated".to_vec();
-    chunk.extend(vec![b'x'; 10_000]);
-    for _ in 0..4 {
-        output.feed(&chunk);
-    }
+    let chunk = [b"\x1b]0;long title".as_slice(), &[b'x'; 4096]].concat();
+    output.feed(&chunk);
     assert!(matches!(
         subscription.events().try_recv(),
         Err(TryRecvError::Disconnected)
     ));
-    let snapshot = output.subscribe().unwrap();
-    assert_eq!(snapshot.snapshot.sequence, 5);
-    assert!(!snapshot.snapshot.text.contains("http://localhost:517"));
+    assert!(matches!(
+        output.subscribe(),
+        Err(SubscribeError::Snapshot(RedrawError::IncompleteOutput))
+    ));
+    output.feed(b"title suffix\x07 complete");
+    let next = output.subscribe().unwrap();
+    assert_eq!(next.snapshot.sequence, 3);
+    assert!(next.snapshot.text.contains("http://localhost:517 complete"));
+    assert!(!next.snapshot.text.contains("title suffix"));
+    output.feed(b".");
+    assert!(
+        matches!(next.events().try_recv(), Ok(Event::Output { sequence: 4, bytes }) if &*bytes == b".")
+    );
+}
+
+#[test]
+fn terminal_startup_survives_overlong_titles_before_or_after_its_marker() {
+    let title = [b"\x1b]0;".as_slice(), &[b'x'; 4096]].concat();
+    for marker in STARTUP_MARKERS {
+        let mut output = Output::new(80, 24);
+        output.feed(&[marker, title.as_slice()].concat());
+        assert!(output.connected_once);
+        assert!(output.startup_tail.is_none());
+
+        let mut output = Output::new(80, 24);
+        output.feed(&title);
+        assert!(!output.connected_once);
+        output.feed(&[b"TITLE\x07".as_slice(), &marker[..marker.len() - 1]].concat());
+        assert!(!output.connected_once);
+        output.feed(&[&marker[marker.len() - 1..], b"Ready"].concat());
+        assert!(output.connected_once);
+        assert!(output.startup_tail.is_none());
+        let frame = output.subscribe().unwrap().snapshot;
+        assert!(frame.text.contains("Ready"));
+        assert!(!frame.text.contains("TITLE"));
+    }
 }
 
 #[test]

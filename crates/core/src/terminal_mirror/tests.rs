@@ -106,27 +106,90 @@ fn boundary_waits_at_each_split_inside_utf8_and_terminal_controls() {
 }
 
 #[test]
-fn incomplete_control_storage_is_bounded_and_forces_a_resnapshot() {
+fn overlong_control_preserves_scrollback_and_both_screens() {
     let mut mirror = Mirror::new(80, 24);
-    let mut chunk = b"\x1b]0;unterminated".to_vec();
-    chunk.extend(vec![b'x'; 10_000]);
-    for _ in 0..4 {
-        mirror.feed(&chunk);
-        assert!(mirror.boundary.pending_bytes <= MAX_INCOMPLETE_BYTES);
+    for _ in 0..25 {
+        mirror.feed(b"saved history\r\n");
     }
-    assert!(mirror.needs_resnapshot());
-    mirror.feed(b"http://localhost:517");
-    assert!(
-        mirror.needs_resnapshot(),
-        "continuation output must stay dropped"
-    );
-    let frame = mirror
-        .redraw()
-        .expect("the dropped sequence must not wedge redraw");
-    assert!(!frame.text.contains("http://localhost:517"));
-    assert!(!mirror.needs_resnapshot());
-    mirror.feed(b"after");
-    assert!(mirror.redraw().unwrap().text.contains("after"));
+    mirror.feed(b"primary\x1b[?1049h\x1b[?2004hvisible ");
+    mirror.feed(b"\x1b]0;long title");
+    for _ in 0..4 {
+        mirror.feed(&[b'x'; MAX_INCOMPLETE_BYTES]);
+        assert!(mirror.pending.len() < MAX_INCOMPLETE_BYTES);
+    }
+    assert!(matches!(
+        mirror.redraw(),
+        Err(RedrawError::IncompleteOutput)
+    ));
+    mirror.feed(b"title suffix\x07after");
+    let frame = mirror.redraw().unwrap();
+    assert_eq!(frame.sequence, 32);
+    assert!(frame.text.contains("saved history"));
+    assert!(frame.text.contains("primary"));
+    assert!(frame.text.contains("visible after"));
+    assert!(frame.text.contains("\x1b[?2004h"));
+    assert!(!frame.text.contains("title suffix"));
+}
+
+#[test]
+fn overlong_controls_recover_at_the_correct_boundary() {
+    for (start, end) in [
+        (b"\x1b]0;".as_slice(), b"\x1b\\".as_slice()),
+        (b"\x1bP$q", b"\x18"),
+        (b"\x1bP$q", b"\x9c"),
+        (b"\x1b_", b"\x1a"),
+        (b"\x1b^", "\u{9c}".as_bytes()),
+        ("\u{9d}0;".as_bytes(), "\u{9c}".as_bytes()),
+    ] {
+        for split in 0..=end.len() {
+            let mut mirror = Mirror::new(80, 24);
+            mirror.feed(b"before ");
+            mirror.feed(start);
+            mirror.feed(&[b'x'; MAX_INCOMPLETE_BYTES + 30]);
+            mirror.feed(&end[..split]);
+            let tail = [&end[split..], b"after"].concat();
+            mirror.feed(&tail);
+            assert!(
+                mirror.redraw().unwrap().text.contains("before after"),
+                "{start:?} {end:?} at {split}"
+            );
+        }
+    }
+}
+
+#[test]
+fn overlong_control_keeps_the_next_escape_and_synchronized_text() {
+    let mut mirror = Mirror::new(80, 24);
+    mirror.feed(b"\x1b[?2026hbefore \x1b]0;");
+    mirror.feed(&[b'x'; MAX_INCOMPLETE_BYTES]);
+    mirror.feed(b"discarded\x1b");
+    assert!(matches!(
+        mirror.redraw(),
+        Err(RedrawError::IncompleteOutput)
+    ));
+    mirror.feed(b"[?2004hafter\x1b[?2026l");
+    let frame = mirror.redraw().unwrap();
+    assert!(frame.text.contains("before after"));
+    assert!(frame.text.contains("\x1b[?2004h"));
+    assert!(!frame.text.contains("discarded"));
+}
+
+#[test]
+fn overlong_control_keeps_a_new_escape_at_the_cutoff() {
+    let mut mirror = Mirror::new(80, 24);
+    let title = b"\x1b]0;";
+    mirror.feed(b"before ");
+    mirror.feed(title);
+    mirror.feed(&vec![b'x'; MAX_INCOMPLETE_BYTES - title.len() - 1]);
+    mirror.feed(b"\x1b");
+    assert!(matches!(
+        mirror.redraw(),
+        Err(RedrawError::IncompleteOutput)
+    ));
+    mirror.feed(b"[?2004hafter");
+    let frame = mirror.redraw().unwrap();
+    assert!(frame.text.contains("before after"));
+    assert!(frame.text.contains("\x1b[?2004h"));
 }
 
 #[test]

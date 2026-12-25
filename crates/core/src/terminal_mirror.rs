@@ -23,8 +23,7 @@ use screen::Screen;
 
 const SCROLLBACK: usize = 5000;
 const MAX_REDRAW_BYTES: usize = 4_000_000;
-// VTE's std parser stores an OSC payload in a Vec. Bound the incomplete
-// sequence before it can grow with an unterminated remote control string.
+// Bound the unfinished sequence retained between PTY reads.
 const MAX_INCOMPLETE_BYTES: usize = 4096;
 
 struct Size(usize, usize);
@@ -53,8 +52,9 @@ pub struct Mirror {
     primary: Option<Grid<Cell>>,
     parser: Processor,
     boundary: Boundary,
+    pending: Vec<u8>,
+    discarding: bool,
     sequence: u64,
-    resnapshot: bool,
 }
 
 #[derive(Debug)]
@@ -93,69 +93,55 @@ impl Mirror {
             primary: None,
             parser: Processor::new(),
             boundary: Boundary::default(),
+            pending: Vec::new(),
+            discarding: false,
             sequence: 0,
-            resnapshot: false,
         }
     }
 
     /// The sequence counts PTY chunks, not redraws. The caller serializes feed,
     /// resize and subscription admission on the same owner task.
     pub fn feed(&mut self, bytes: &[u8]) -> u64 {
-        if !bytes.is_empty() {
-            // A dropped sequence invalidates the current display. Drop output
-            // until the fresh snapshot is taken, rather than parsing the
-            // continuation of an unterminated control string as ground text.
-            if self.resnapshot {
-                self.sequence += 1;
-                return self.sequence;
-            }
-            self.flush_expired_sync(Instant::now());
-            let mut offset = 0;
-            while offset < bytes.len() {
-                // At the limit, drop the rest of this feed and ask subscribers
-                // to resnapshot. The next parser starts at a clean boundary;
-                // no incomplete payload is retained across that reset.
-                if !self.boundary.complete() && self.boundary.pending_bytes >= MAX_INCOMPLETE_BYTES
-                {
-                    self.drop_incomplete();
-                    break;
-                }
-                let room = if self.boundary.complete() {
-                    MAX_INCOMPLETE_BYTES
-                } else {
-                    MAX_INCOMPLETE_BYTES - self.boundary.pending_bytes
-                };
-                let end = offset + (bytes.len() - offset).min(room);
-                self.parser.advance(
-                    &mut Screen {
-                        term: &mut self.term,
-                        primary: &mut self.primary,
-                    },
-                    &bytes[offset..end],
-                );
-                self.boundary.observe(&bytes[offset..end]);
-                offset = end;
-                if !self.boundary.complete() && self.boundary.pending_bytes >= MAX_INCOMPLETE_BYTES
-                {
-                    self.drop_incomplete();
-                    break;
-                }
-            }
-            self.sequence += 1;
+        self.feed_chunk(bytes).0
+    }
+
+    /// Return this chunk's sequence and whether live viewers must resnapshot.
+    /// The mirror retains complete output on either side of a dropped control.
+    pub(crate) fn feed_chunk(&mut self, mut bytes: &[u8]) -> (u64, bool) {
+        if bytes.is_empty() {
+            return (self.sequence, false);
         }
-        self.sequence
-    }
+        self.flush_expired_sync(Instant::now());
+        let mut dropped = self.discarding;
+        while !bytes.is_empty() {
+            if self.discarding {
+                let skipped = self.boundary.discard(bytes);
+                bytes = &bytes[skipped..];
+                self.discarding = !self.boundary.complete();
+                continue;
+            }
 
-    fn drop_incomplete(&mut self) {
-        // ponytail: reset the display on overflow; a lossless bounded discard
-        // parser is needed if pathological controls must preserve the grid.
-        let (cols, rows) = self.dimensions();
-        self.reset(cols, rows);
-        self.resnapshot = true;
-    }
-
-    pub(crate) fn needs_resnapshot(&self) -> bool {
-        self.resnapshot
+            let (complete, scanned, overflow) = self.boundary.scan(bytes);
+            if complete > 0 {
+                let mut screen = Screen {
+                    term: &mut self.term,
+                    primary: &mut self.primary,
+                };
+                self.parser.advance(&mut screen, &self.pending);
+                self.pending.clear();
+                self.parser.advance(&mut screen, &bytes[..complete]);
+            }
+            if overflow {
+                self.pending.clear();
+                self.discarding = true;
+                dropped = true;
+            } else {
+                self.pending.extend_from_slice(&bytes[complete..scanned]);
+            }
+            bytes = &bytes[scanned..];
+        }
+        self.sequence += 1;
+        (self.sequence, dropped)
     }
 
     pub(crate) fn dimensions(&self) -> (u16, u16) {
@@ -209,8 +195,6 @@ impl Mirror {
     }
 
     fn paint(&mut self, now: Instant, history: bool) -> Result<Redraw, RedrawError> {
-        // Consume the drop barrier only when a fresh snapshot is admitted.
-        self.resnapshot = false;
         self.flush_expired_sync(now);
         if !self.boundary.complete() || self.parser.sync_timeout().sync_timeout().is_some() {
             return Err(RedrawError::IncompleteOutput);
