@@ -689,7 +689,7 @@ fn verify_host(host: OnboardingHost) -> OnboardingReport {
         );
         #[cfg(not(windows))]
         let execution = ("sh".to_string(), vec!["-c".into(), PROBE.into()]);
-        execute(&execution.0, &execution.1)
+        execute(execution.0, &execution.1)
     } else {
         execute(ssh_binary(), &ssh_verification_args(&host))
     };

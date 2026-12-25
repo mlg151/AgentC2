@@ -2674,10 +2674,7 @@ impl Service {
             match statat(&directory, "index", AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat)
                     if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
-                        && stat.st_nlink == 1 =>
-                {
-                    ()
-                }
+                        && stat.st_nlink == 1 => {}
                 Err(Errno::NOENT) => (),
                 _ => return Err("Checkpoint index path is unsafe".to_owned()),
             }
