@@ -36,6 +36,7 @@ async function routePhone(context, service) {
       'terminal:open': () => service.terminals.open(socket),
       'terminal:ready': service.terminals.ready, 'terminal:close': service.terminals.close,
       'terminal:resize': () => null, 'terminal:previews': service.terminalPreviews,
+      'terminal:search': service.searchHistory,
       'exercise:list': service.exercises?.list, 'exercise:capabilities': service.exercises?.capabilities,
       'worktrees:list': service.worktrees, 'flash:list': service.flashQueue,
       'cleanup:state': service.cleanup?.state, 'metadata:update': service.updateMetadata,

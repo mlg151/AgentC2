@@ -20,6 +20,7 @@ const path = require('node:path');
   const screenshots = process.env.AGENTC2_QA_SCREENSHOT_DIR || path.join(os.tmpdir(), 'agentc2-v0417-phone'); fs.mkdirSync(screenshots, { recursive: true });
   let browser, stopCoverage;
   sessions[0].canAttach = true;
+  sessions[1].canAttach = true;
   service.hostId = (id) => id;
   service.terminals.open = async (client) => { service.terminals.handles.set('fixture-handle', { client }); return 'fixture-handle'; };
   service.terminals.ready = async () => ({ text: 'Read-only phone fixture', sequence: 0, state: { id: 'fixture-handle', cols: 100, rows: 30, canControl: false, controller: { id: 'desktop', name: 'Desktop' }, exitCode: null, connection: 'connected' } });
@@ -47,6 +48,11 @@ const path = require('node:path');
   service.worktrees = async () => [];
   service.flashQueue = async () => [];
   service.terminalPreviews = async () => [];
+  service.searchHistory = async (query, keys) => {
+    assert.equal(query, 'fixture output');
+    assert.deepEqual(keys, [sessions[1].key]);
+    return { matches: [{ key: sessions[1].key, line: 8, excerpt: 'Fixture output retained on Beta' }], total: 1, searched: 1, errors: [], truncated: false };
+  };
   service.cleanup = { state: async () => ({ lastRuns: {}, results: [] }) };
   service.updateMetadata = async (key, patch) => { store.data.workspace.metadata[key] = { ...store.data.workspace.metadata[key], ...patch }; events.emit('state:updated'); return store.data.workspace.metadata[key]; };
   try {
@@ -126,7 +132,16 @@ const path = require('node:path');
     for (const [label, title] of [['Search history', 'Search session history'], ['Joint Exercises', 'Joint Exercises'], ['Clean up history', 'Session cleanup'], ['Overwatch', 'Overwatch']]) {
       await page.getByRole('button', { name: label, exact: true }).click();
       const modal = page.getByRole('dialog', { name: title, exact: true });
-      await modal.waitFor(); await page.keyboard.press('Escape'); await modal.waitFor({ state: 'hidden' });
+      await modal.waitFor();
+      if (label === 'Search history') {
+        await modal.getByRole('combobox', { name: 'Host' }).selectOption('beta');
+        await modal.getByRole('textbox', { name: 'Search retained history' }).fill('fixture output');
+        await modal.getByRole('button', { name: 'Search', exact: true }).click();
+        await modal.getByRole('button', { name: /Beta managed · Beta host · line 8.*Fixture output retained on Beta/ }).waitFor();
+        await modal.getByRole('status').getByText('1 match in 1 session', { exact: true }).waitFor();
+        await page.screenshot({ path: path.join(screenshots, 'phone-history-search.png') });
+      }
+      await page.keyboard.press('Escape'); await modal.waitFor({ state: 'hidden' });
       await page.getByRole('button', { name: 'Tools', exact: true }).click();
     }
     await page.getByRole('button', { name: 'Flash Traffic', exact: true }).click();

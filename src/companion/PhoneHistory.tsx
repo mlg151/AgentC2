@@ -11,6 +11,10 @@ export function PhoneHistory({ sessions, onSelect, onClose }: { sessions: Sessio
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const selected = host ? terminals.filter((session) => session.hostId === host) : terminals;
+  const matches = (result?.matches ?? []).flatMap((match) => {
+    const session = selected.find((entry) => entry.key === match.key);
+    return session ? [{ match, session }] : [];
+  });
   async function search() {
     setBusy(true); setError(''); setResult(null);
     try { setResult(await window.agentHQ!.searchHistory(query.trim(), selected.slice(0, 200).map((session) => session.key))); }
@@ -29,14 +33,13 @@ export function PhoneHistory({ sessions, onSelect, onClose }: { sessions: Sessio
     </form>
     {error ? <p role="alert">{error}</p> : null}
     {result ? <>
-      <p role="status">{result.matches.length} matches in {result.searched} sessions{result.truncated ? ' · Results limited.' : ''}</p>
+      <p role="status">{matches.length} {matches.length === 1 ? 'match' : 'matches'} in {result.searched} {result.searched === 1 ? 'session' : 'sessions'}{result.truncated ? ' · Results limited.' : ''}</p>
       {result.errors.length ? <p>Some terminal histories were unavailable.</p> : null}
-      {result.matches.map((match, index) => {
-        const session = selected.find((item) => item.key === match.key);
-        return session ? <button className="phone-history-result" key={`${match.key}/${index}`} onClick={() => onSelect(session)}>
+      {matches.map(({ match, session }, index) => (
+        <button className="phone-history-result" key={`${match.key}/${index}`} onClick={() => onSelect(session)}>
           <strong>{session.title} · {session.hostName} · line {match.line}</strong><pre>{match.excerpt}</pre>
-        </button> : null;
-      })}
+        </button>
+      ))}
     </> : <p>Search retained output from up to eight live terminals without taking control.</p>}
   </Modal>;
 }
