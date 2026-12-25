@@ -2,7 +2,7 @@
 
 ## CI and artifacts
 
-The Desktop CI and releases workflow tests the Rust workspace, Python workers, companion and Android client. Linux package tests run in terminal, workspace and companion shards. Windows NSIS and Linux Debian and AppImage installers use Rust v0.5.1 as the upgrade baseline. The manual macOS candidate job uses the same release. Installer checks verify checksums before running downloaded packages. See [test coverage](testing-coverage.md) for the six required coverage shards.
+The Desktop CI and releases workflow tests the Rust workspace, Python workers, companion and Android client. Linux package tests run in terminal, workspace and companion shards. Windows NSIS, Linux Debian and AppImage, and macOS candidate checks use Rust v0.5.1 as the upgrade baseline. The release gate also requires a universal DMG runtime check on Apple Silicon and Intel. The Intel runner mounts the same checksum-verified artifact built by the Apple Silicon runner. Installer checks verify checksums before running downloaded packages. See [test coverage](testing-coverage.md) for the six required coverage shards.
 
 ## Automatic versions
 

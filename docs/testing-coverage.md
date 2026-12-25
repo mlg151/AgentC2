@@ -116,8 +116,8 @@ suite groups pass:
 | Linux companion | linux-web |
 | Separate disposable cleanup account | cleanup |
 
-macOS CI and its coverage/packaged acceptance shards are deferred for issue #106;
-they are not required by the Quality gate.
+The six coverage shards do not include macOS. The v1.0.0 Quality gate separately
+requires the native macOS package jobs and the universal DMG runtime checks.
 
 `node scripts/coverage.cjs export <shard>` writes
 `test-results/coverage/artifact/<shard>.json`. Shard names are
