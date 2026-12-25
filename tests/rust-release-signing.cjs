@@ -98,6 +98,35 @@ try {
     return { status: 0 };
   } });
   assert.deepEqual(verified.sort(), [appimage, deb].sort());
+  const staged = path.join(directory, 'release-assets');
+  fs.mkdirSync(staged);
+  for (const asset of [appimage, deb, ...result.files, publicKey]) {
+    fs.copyFileSync(asset, path.join(staged, path.basename(asset)));
+  }
+  const verifiedCli = spawnSync(process.execPath, ['-e', `
+    const assert = require('node:assert/strict');
+    const path = require('node:path');
+    const { mock } = require('node:test');
+    const gpg = mock.method(require('node:child_process'), 'spawnSync', (file, args) => {
+      assert.equal(file, 'gpgv');
+      assert.equal(path.dirname(args.at(-1)), path.join(process.cwd(), 'release-assets'));
+      return { status: 0 };
+    });
+    process.exitCode = require(process.argv[1]).main(['--verify']);
+    assert.equal(gpg.mock.callCount(), 2);
+  `, cli], { cwd: directory, env: { ...env, AGENTC2_EXPECT_LINUX_GPG: 'true' }, encoding: 'utf8' });
+  assert.equal(verifiedCli.status, 0, verifiedCli.stderr);
+  assert.match(verifiedCli.stdout, /Verified staged publisher signatures for 2 Linux packages/);
+  let exportHome;
+  assert.throws(() => signRustLinuxPackages({ directory: staged, env: { LINUX_GPG_PRIVATE_KEY: 'fixture' },
+    execute: (_file, args, options) => {
+      exportHome = options.env.GNUPGHOME;
+      if (args.includes('--export')) fs.writeFileSync(args[args.indexOf('--output') + 1], '');
+      return { status: 0 };
+    },
+  }), /Linux publisher public key export was empty/);
+  assert.ok(exportHome && !fs.existsSync(exportHome), 'Rejected export must clean up the signing home');
+  assert.throws(() => verifyRustLinuxPackages({ directory: staged, required: true }), /Missing Linux publisher evidence/);
   assert.throws(() => verifyRustLinuxPackages({ directory, execute: () => ({ status: 1, stderr: 'bad signature' }) }), /bad signature/);
   fs.unlinkSync(`${deb}.asc`);
   assert.throws(() => verifyRustLinuxPackages({ directory }), /Missing Linux publisher evidence/);
