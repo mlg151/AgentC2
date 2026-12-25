@@ -56,7 +56,10 @@ class AlertService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val saved = keys.prefs.getString("monitor", null)
-        if (intent?.action == "stop" || saved == null || !manager.areNotificationsEnabled()) {
+        if (intent?.action == "stop" || saved.isNullOrBlank() || !manager.areNotificationsEnabled()) {
+            // The system may have accepted a foreground start before the user
+            // turned monitoring off or revoked notification permission.
+            if (origin.isEmpty()) startForeground(1, status("Stopping monitoring…"))
             end()
             return START_NOT_STICKY
         }
@@ -79,6 +82,8 @@ class AlertService : Service() {
     private fun end() {
         disconnect()
         keys.prefs.edit().remove("monitor").apply()
+        origin = ""
+        stopForeground(STOP_FOREGROUND_REMOVE)
         manager.cancelAll()
         stopSelf()
     }

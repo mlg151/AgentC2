@@ -129,6 +129,34 @@ class NativeProtocolTest {
         }
     }
 
+    @Test fun monitorStartupPromotesBeforeStoppingWhenTheRequestIsNoLongerValid() {
+        for ((savedOrigin, permission, action) in listOf(
+            Triple(null, true, null),
+            Triple("", true, null),
+            Triple(origin, false, null),
+            Triple(origin, true, "stop")
+        )) {
+            val controller = Robolectric.buildService(AlertService::class.java).create()
+            val service = controller.get()
+            val manager = service.getSystemService(NotificationManager::class.java)
+            val lifecycle = shadowOf(service)
+            model.keys.prefs.edit().putString("monitor", savedOrigin).commit()
+            shadowOf(manager).setNotificationsEnabled(permission)
+            try {
+                assertEquals(Service.START_NOT_STICKY, service.onStartCommand(Intent().setAction(action), 0, 1))
+                assertEquals(1, lifecycle.lastForegroundNotificationId)
+                assertNull(lifecycle.lastForegroundNotification)
+                assertTrue(lifecycle.isForegroundStopped)
+                assertTrue(lifecycle.notificationShouldRemoved)
+                assertTrue(lifecycle.isStoppedBySelf)
+                assertTrue(manager.activeNotifications.isEmpty())
+                assertFalse(model.keys.prefs.contains("monitor"))
+            } finally {
+                controller.destroy()
+            }
+        }
+    }
+
     @Test fun receiveOnlyServiceReconcilesPrivateAlertsWithoutRepeatingThem() {
         val controller = Robolectric.buildService(AlertService::class.java).create()
         val service = controller.get()
