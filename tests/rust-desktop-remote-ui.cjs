@@ -30,6 +30,11 @@ async function checkSituationRoom(page, origin, output) {
         id: 'review', name: 'Review', provider: 'codex', cwd: '/fixture', instructions: 'Review changes',
       }] },
     };
+    const scheduledChat = {
+      id: 'chat-00000000000000000000000000000003',
+      managedName: 'hq-000000000003', title: 'Nightly chat transcript',
+      hostId: 'ssh', provider: 'codex', state: 'idle',
+    };
     const saved = localStorage.getItem('settings');
     if (saved) workspace.settings = JSON.parse(saved);
     const attached = {}, previewCalls = [], externalPreviewCalls = [];
@@ -53,6 +58,32 @@ async function checkSituationRoom(page, origin, output) {
           return structuredClone(workspace.settings);
         }
         case 'workspace_snapshot': return structuredClone(workspace);
+        case 'scheduled_runs': return [
+          ['Terminal scheduled run', 'ssh/tmux:bravo'],
+          ['Chat scheduled run', `ssh/tmux:${scheduledChat.managedName}`],
+          ['Unavailable scheduled run', 'ssh/tmux:missing'],
+        ].map(([jobName, sessionKey], index) => ({
+          id: `fixture-${index}`, jobName, sessionKey, hostId: 'ssh', provider: 'codex',
+          status: 'completed', startedAt: '2026-01-01T00:00:00Z', exitCode: 0, durationMs: 2000,
+        }));
+        case 'chat_live_list': {
+          (window.room.scheduledChatLists ??= []).push(args.hostId);
+          return args.hostId === 'ssh' ? [scheduledChat] : [];
+        }
+        case 'chat_live_open': {
+          (window.room.scheduledChatOpens ??= []).push(args);
+          return { handle: 'scheduled-chat-handle' };
+        }
+        case 'chat_live_ready': return {
+          session: scheduledChat, state: { canControl: false, connection: 'connected' },
+          events: [{ sequence: 1, itemId: 'nightly-result', type: 'message.completed',
+            data: { role: 'assistant', text: 'The nightly build passed.' } }],
+        };
+        case 'chat_live_drain': return [];
+        case 'chat_live_close': {
+          (window.room.scheduledChatCloses ??= []).push(args.handle);
+          return { closed: true };
+        }
         case 'workspace_export_metadata':
           await new Promise(resolve => { window.room.finishPin = resolve; });
           if (window.room.failPin) throw new Error('Pin save refused');
@@ -617,6 +648,40 @@ async function checkSituationRoom(page, origin, output) {
   await page.waitForFunction(() => window.room.commitReturned === 2);
   assert.equal(await drawer.getByText('Commit created. Review the new HEAD before pushing.', { exact: false }).count(), 0, 'late commit response leaked into another target');
   await drawer.getByRole('button', { name: 'Close worktree diff', exact: true }).click();
+
+  const schedules = page.getByRole('dialog', { name: 'Scheduled jobs' });
+  async function openSchedules() {
+    await page.locator('.maintenance summary').click();
+    await button('Scheduled jobs').click();
+    await schedules.getByText('Terminal scheduled run').waitFor({ timeout: 5000 });
+  }
+  const outputButton = name => schedules.locator('article').filter({ hasText: name })
+    .getByRole('button', { name: 'Open session output' });
+  await openSchedules();
+  const terminalOutput = outputButton('Terminal scheduled run');
+  assert.ok(await terminalOutput.isEnabled(), 'a live run must open even when the workspace cache has no units');
+  await terminalOutput.click();
+  await schedules.waitFor({ state: 'hidden' });
+  await page.getByRole('region', { name: 'Pane B' }).getByText('Connected to tmux: bravo', { exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.room.attached), { A: 'local/tmux:alpha', B: 'ssh/tmux:bravo' });
+
+  await openSchedules();
+  await outputButton('Unavailable scheduled run').click();
+  await schedules.getByRole('alert').getByText(/output.*unavailable/i).waitFor();
+  assert.ok(await schedules.isVisible());
+  await page.screenshot({ path: path.join(output, 'scheduled-output-unavailable.png') });
+  await outputButton('Chat scheduled run').click();
+  await schedules.waitFor({ state: 'hidden' });
+  const scheduledTranscript = page.getByRole('region', { name: 'Structured agent chat' });
+  await scheduledTranscript.getByRole('heading', { name: 'Live chat: Nightly chat transcript' }).waitFor();
+  await scheduledTranscript.getByText('The nightly build passed.', { exact: true }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.room.scheduledChatOpens), [
+    { hostId: 'ssh', sessionId: 'chat-00000000000000000000000000000003' },
+  ]);
+  await page.screenshot({ path: path.join(output, 'scheduled-chat-output.png') });
+  await scheduledTranscript.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.waitForFunction(() => window.room.scheduledChatCloses?.[0] === 'scheduled-chat-handle');
+  assert.deepEqual(await page.evaluate(() => window.room.scheduledChatLists), ['ssh', 'ssh']);
   console.log('PASS Situation Room roster, native worktree review/publication, CI badge, shortcuts, terminal isolation, Overwatch, presets and two-pane launch');
 }
 

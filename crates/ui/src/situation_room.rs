@@ -17,7 +17,7 @@ use leptos::prelude::*;
 use leptos::{ev::KeyboardEvent, html};
 use serde_json::{Value, json};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
-use wasm_bindgen_futures::{JsFuture, spawn_local};
+use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
 
 use super::situation::{self, GroupBy, LiveRow, Pane, RosterFilter, RosterUnit, Situation};
 use super::workspace::{Inventory, InventoryRequests, Session, Workspace};
@@ -697,6 +697,54 @@ pub(super) fn situation_room(
     let retry_loader = StoredValue::new_local(bridge.load_inventory.clone());
     let load_inventory = bridge.load_inventory.clone();
     requests.refresh(&load_inventory);
+    let scheduled_chat = RwSignal::new(None::<crate::chat::LiveSession>);
+    let scheduled_output = {
+        let load_inventory = load_inventory.clone();
+        let chat = bridge.live_chat.clone();
+        Closure::<dyn Fn(String, String) -> Promise>::new(move |key: String, host: String| {
+            let load_inventory = load_inventory.clone();
+            let chat = chat.clone();
+            future_to_promise(async move {
+                const UNAVAILABLE: &str = "Session output is unavailable on the scheduled host.";
+                let Some((_, name)) = key
+                    .split_once("/tmux:")
+                    .filter(|(id, name)| !host.is_empty() && *id == host && !name.is_empty())
+                else {
+                    return Err(JsValue::from_str(UNAVAILABLE));
+                };
+                requests.request(&load_inventory, host.clone()).await;
+                let available = inventory.with_untracked(|state| match state {
+                    Inventory::Ready(sessions, reached) => {
+                        reached.as_ref().is_none_or(|ids| ids.contains(&host))
+                            && sessions.iter().any(|row| {
+                                row.kind() == "managed"
+                                    && row.state() == "live"
+                                    && row.inventory_key() == key
+                            })
+                    }
+                    _ => false,
+                });
+                if available {
+                    live_chat.set(false);
+                    open_unit(key, situation.get_untracked().focused_pane);
+                } else {
+                    let session = chat
+                        .ok_or_else(|| JsValue::from_str(UNAVAILABLE))?
+                        .scheduled_session(&host, name)
+                        .await
+                        .map_err(|error| JsValue::from_str(&error))?;
+                    scheduled_chat.set(Some(session));
+                    live_chat.set(true);
+                }
+                Ok(JsValue::UNDEFINED)
+            })
+        })
+    };
+    let _ = Reflect::set(
+        &js_sys::global(),
+        &JsValue::from_str("_agentc2_open_scheduled_output"),
+        &scheduled_output.into_js_value(),
+    );
     let (toggle_launch, launch_form) = crate::launch_form(
         Some(workspace),
         RwSignal::new(bridge.worktree.clone()),
@@ -1316,7 +1364,7 @@ pub(super) fn situation_room(
                     {bridge.live_chat.map(|rpc| view! {
                         <section class="workspace-chat" hidden=move || !live_chat.get() aria-label="Live chat">
                             <button type="button" on:click=move |_| live_chat.set(false)>"Back to terminals"</button>
-                            {crate::chat::live_panel(rpc)}
+                            {crate::chat::live_panel(rpc, Some(scheduled_chat))}
                         </section>
                     })}
                     <div class="pane-grid" class:background=move || live_chat.get() aria-label="Situation Room panes" prop:inert=move || overwatch_open.get() || live_chat.get()>

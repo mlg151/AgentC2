@@ -277,8 +277,8 @@ async function schedules() {
   const run = { id: 'run-1', jobName: 'Nightly', hostId, provider: 'codex', startedAt: 1, status: 'uncertain',
     exitCode: null, durationMs: null, retryBlocked: true, sessionKey: session.key, error: 'No receipt' };
   const saved = [], opened = [], retries = [];
-  const props = { sessions: [session], settings: { ...settings, scheduledJobs: [job] },
-    onSave: async value => saved.push(value), onOpenOutput: key => opened.push(key) };
+  const props = { settings: { ...settings, scheduledJobs: [job] },
+    onSave: async value => saved.push(value), onOpenOutput: async (key, host) => opened.push([key, host]) };
   const api = {
     scheduledRuns: async () => [run],
     scheduledRetry: async id => {
@@ -292,7 +292,7 @@ async function schedules() {
   await view.flush();
   assert.match(view.body(), /No receipt/);
   await view.click('Open session output');
-  assert.deepEqual(opened, [session.key]);
+  assert.deepEqual(opened, [[session.key, hostId]]);
   await view.click('Reconcile / retry');
   assert.deepEqual(retries, [run.id]);
   assert.match(view.body(), /2.5s/);
@@ -321,32 +321,26 @@ async function schedules() {
   assert.deepEqual(saved[2].scheduledJobs, []);
   view.close();
 
-  const chat = { ...session, transport: 'chat', chatSessionId: 'chat-1' };
-  const fallback = dialog('ScheduledJobsDialog', { ...props, sessions: [chat] }, {
+  const fallback = dialog('ScheduledJobsDialog', props, {
     scheduledRuns: api.scheduledRuns, scheduledReconcile: async () => [],
   });
   await fallback.flush();
   await fallback.click('Open session output');
-  assert.deepEqual(opened, [session.key, chat.key]);
+  assert.deepEqual(opened, [[session.key, hostId], [session.key, hostId]]);
   await fallback.click('Reconcile / retry');
   assert.match(fallback.body(), /no retry was requested/);
   assert.deepEqual(retries, [run.id]);
   fallback.close();
 
-  const chats = [];
-  for (const chatSessionId of ['chat-1', '', undefined]) {
-    const output = dialog('ScheduledJobsDialog', { ...props, sessions: [{ ...chat, chatSessionId }] }, {
-      scheduledRuns: api.scheduledRuns, openChat: async (...args) => chats.push(args),
-    });
-    await output.flush();
-    await output.click('Open session output');
-    if (!chatSessionId) assert.match(output.body(), /Chat session ID is unavailable/);
-    await output.click('Reconcile / retry');
-    assert.match(output.body(), /desktop app to retry/);
-    output.close();
-  }
-  assert.deepEqual(chats, [['chat-1', hostId]]);
-  assert.deepEqual(opened, [session.key, chat.key], 'a missing chat ID must never open a terminal');
+  const output = dialog('ScheduledJobsDialog', {
+    ...props, onOpenOutput: async () => { throw Error('Scheduled host refused the output request'); },
+  }, { scheduledRuns: api.scheduledRuns });
+  await output.flush();
+  await output.click('Open session output');
+  assert.match(output.body(), /Scheduled host refused the output request/);
+  await output.click('Reconcile / retry');
+  assert.match(output.body(), /desktop app to retry/);
+  output.close();
 
   let offline = true;
   const interrupted = dialog('ScheduledJobsDialog', { ...props,

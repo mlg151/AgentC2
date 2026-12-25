@@ -731,7 +731,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
   // push drain. Tauri maps these camelCase keys to the commands' parameters.
   const liveChat = {
     capabilities: () => invoke('chat_live_capabilities').then(JSON.stringify),
-    list: () => invoke('chat_live_list').then(JSON.stringify),
+    list: hostId => invoke('chat_live_list', hostId ? { hostId } : {}).then(JSON.stringify),
     open: (sessionId, hostId) => invoke('chat_live_open', { sessionId, hostId }).then(JSON.stringify),
     ready: (handle, after) => invoke('chat_live_ready', { handle, after: after ?? null }).then(JSON.stringify),
     history: (handle, after, limit) => invoke('chat_live_history', { handle, after, limit }).then(JSON.stringify),

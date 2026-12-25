@@ -134,7 +134,7 @@ fn with_terminal<R: tauri::Runtime>(
     chat: Option<ChatSnapshot>,
     inbox: Option<Inbox>,
     pin_export: WorkspaceExport,
-    chats: Option<Arc<agentc2_core::companion_gateway::Chats>>,
+    chats: Option<chat_bridge::ChatBridge>,
     cleanup: Option<Arc<agentc2_core::cleanup::CleanupService>>,
     peer_sync: Option<Arc<PeerSync>>,
 ) -> tauri::Builder<R> {
@@ -150,7 +150,7 @@ fn with_terminal<R: tauri::Runtime>(
         .manage(chat)
         .manage(inbox)
         .manage(pin_export)
-        .manage(chats.map(chat_bridge::ChatBridge::new))
+        .manage(chats)
         .manage(cleanup)
         .manage(peer_sync)
         .invoke_handler(tauri::generate_handler![
@@ -2029,7 +2029,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|task| (task, Arc::clone(chats)))
         })
         .transpose()?;
-    let bridge_chats = chats.clone();
+    let bridge_chats = chat_bridge::ChatBridge::new(chats.clone(), production_chats.clone());
     let inbox = attention_log.clone().map(|log| Inbox {
         fleet: production_companion,
         home: home.clone(),

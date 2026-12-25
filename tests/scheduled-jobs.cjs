@@ -39,7 +39,8 @@ assert.doesNotMatch(nativeUi, /scheduledReconcile: runId => invoke\('scheduled_r
 assert.doesNotMatch(nativeUi, /chatSessionId \|\| session\.id/);
 assert.doesNotMatch(dialog, /chatSessionId \|\| session\.id/);
 assert.doesNotMatch(phoneChat, /chatSessionId \|\| session\.id/);
-assert.match(nativeUi, /chat_live_open/);
+assert.match(nativeUi, /_agentc2_open_scheduled_output/);
+assert.doesNotMatch(nativeUi, /chat_live_open|terminal_attach/);
 assert.match(nativeUi, /workspace_save_settings/);
 assert.match(dialog, /Schedule type/);
 assert.match(dialog, /Cron expression/);

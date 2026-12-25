@@ -1,23 +1,19 @@
 import { randomIdentifier } from '../companion/identifier';
-import { useEffect, useState } from 'react';
-import type { ScheduledJob, ScheduledRun, Session, Settings } from '../types';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { ScheduledJob, ScheduledRun, Settings } from '../types';
 import { Modal } from './Modal';
-
-const validChatSessionId = (id?: string): id is string => typeof id === 'string' && id.length > 0;
 
 type ScheduledApi = {
   scheduledRuns?: () => Promise<ScheduledRun[]>;
   scheduledRetry?: (runId: string) => Promise<ScheduledRun[]>;
   scheduledReconcile?: () => Promise<ScheduledRun[]>;
-  openChat?: (sessionId: string, hostId: string) => Promise<unknown>;
 };
 
-export function ScheduledJobsDialog({ settings, sessions, onSave, onClose, onOpenOutput, api = window.agentHQ as ScheduledApi | undefined }: {
+export function ScheduledJobsDialog({ settings, onSave, onClose, onOpenOutput, api = window.agentHQ as ScheduledApi | undefined }: {
   settings: Settings;
-  sessions: Session[];
   onSave: (value: Settings) => Promise<void>;
   onClose: () => void;
-  onOpenOutput: (key: string, session?: Session) => void;
+  onOpenOutput: (key: string, hostId: string) => Promise<void>;
   api?: ScheduledApi;
 }) {
   const [jobs, setJobs] = useState<ScheduledJob[]>(() => structuredClone(settings.scheduledJobs || []));
@@ -26,6 +22,8 @@ export function ScheduledJobsDialog({ settings, sessions, onSave, onClose, onOpe
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [saved, setSaved] = useState('');
+  const openingOutput = useRef(false);
+  const close = useCallback(() => { if (!openingOutput.current) onClose(); }, [onClose]);
   const selected = jobs.find((job) => job.id === selectedId);
   const refresh = async () => {
     if (!api?.scheduledRuns) { setError('Open AgentC2 as a desktop app to read scheduled job history'); return; }
@@ -48,19 +46,15 @@ export function ScheduledJobsDialog({ settings, sessions, onSave, onClose, onOpe
     catch (cause) { setError(String(cause)); }
     finally { setBusy(false); }
   }
-  async function openOutput(session: Session) {
-    if (session.transport === 'chat') {
-      if (!validChatSessionId(session.chatSessionId)) {
-        setError('Chat session ID is unavailable; refresh sessions before opening output');
-        return;
-      }
-      if (api?.openChat) {
-        await api.openChat(session.chatSessionId, session.hostId);
-      } else {
-        onOpenOutput(session.key, session);
-      }
-    } else {
-      onOpenOutput(session.key, session);
+  async function openOutput(run: ScheduledRun) {
+    if (!run.sessionKey || openingOutput.current) return;
+    openingOutput.current = true;
+    setBusy(true); setError('');
+    try { await onOpenOutput(run.sessionKey, run.hostId); }
+    catch (cause) { setError(String(cause)); }
+    finally {
+      openingOutput.current = false;
+      setBusy(false);
     }
   }
   async function retry(run: ScheduledRun) {
@@ -78,7 +72,7 @@ export function ScheduledJobsDialog({ settings, sessions, onSave, onClose, onOpe
     catch (cause) { setError(String(cause)); }
     finally { setBusy(false); }
   }
-  return <Modal title="Scheduled jobs" onClose={onClose} wide>
+  return <Modal title="Scheduled jobs" onClose={close} wide>
     <div className="dialog-heading"><div><h2>Scheduled jobs</h2><p>Recurring remote agent runs with inbox results and retained output links.</p></div><button className="icon-button" aria-label="Close scheduled jobs" disabled={busy} onClick={onClose}>×</button></div>
     <div className="settings-body scheduled-jobs-body">
       <p className="field-note">Jobs run while AgentC2 is open; cron expressions use UTC. Standard presets use structured chat, and custom presets use terminal mode. A confirmed provider turn or process exit finishes the run and raises the existing Attention inbox notification.</p>
@@ -92,7 +86,7 @@ export function ScheduledJobsDialog({ settings, sessions, onSave, onClose, onOpe
       </fieldset> : <p>Add a scheduled job to define its host, preset, prompt, and schedule.</p>}
       {saved ? <p role="status" className="field-note">{saved}</p> : null}
       <section aria-label="Scheduled job history"><div className="inline-actions"><h3>Execution history</h3><button className="button-secondary" disabled={busy} onClick={() => void refresh()}>Refresh history</button></div>
-        {runs.length ? runs.map((run) => <article className={`attention-card ${run.status}`} key={run.id}><div className="attention-card-heading"><strong>{run.jobName}</strong><span className="signal-tag">{run.status}</span></div><p>{settings.hosts.find((host) => host.id === run.hostId)?.name || run.hostId} · {run.provider} · started {new Date(run.startedAt).toLocaleString()}</p><p>Exit status: {run.exitCode === null ? 'unavailable' : run.exitCode} · Duration: {run.durationMs === null ? run.status : `${(run.durationMs / 1000).toFixed(1)}s`}{run.error ? ` · ${run.error}` : ''}</p><div className="inline-actions"><button className="button-secondary" disabled={!run.sessionKey || !sessions.some((session) => session.key === run.sessionKey)} onClick={() => { const session = sessions.find((item) => item.key === run.sessionKey); if (session) void openOutput(session); }}>Open session output</button>{run.retryBlocked ? <button className="button-secondary" disabled={busy} onClick={() => void retry(run)}>Reconcile / retry</button> : null}<code>{run.sessionKey || 'No session output'}</code></div></article>) : <p className="field-note">No scheduled runs yet.</p>}
+        {runs.length ? runs.map((run) => <article className={`attention-card ${run.status}`} key={run.id}><div className="attention-card-heading"><strong>{run.jobName}</strong><span className="signal-tag">{run.status}</span></div><p>{settings.hosts.find((host) => host.id === run.hostId)?.name || run.hostId} · {run.provider} · started {new Date(run.startedAt).toLocaleString()}</p><p>Exit status: {run.exitCode === null ? 'unavailable' : run.exitCode} · Duration: {run.durationMs === null ? run.status : `${(run.durationMs / 1000).toFixed(1)}s`}{run.error ? ` · ${run.error}` : ''}</p><div className="inline-actions"><button className="button-secondary" disabled={busy || !run.sessionKey} onClick={() => void openOutput(run)}>Open session output</button>{run.retryBlocked ? <button className="button-secondary" disabled={busy} onClick={() => void retry(run)}>Reconcile / retry</button> : null}<code>{run.sessionKey || 'No session output'}</code></div></article>) : <p className="field-note">No scheduled runs yet.</p>}
       </section>
       {error ? <p role="alert" className="form-error">{error}</p> : null}
     </div><div className="dialog-actions"><button className="button-primary" disabled={busy} onClick={() => void save()}>{busy ? 'Saving…' : 'Save schedules'}</button><button className="button-secondary" disabled={busy} onClick={onClose}>Close</button></div>

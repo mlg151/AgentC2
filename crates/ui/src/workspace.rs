@@ -201,6 +201,10 @@ impl InventoryRequests {
     }
 
     pub fn retry(self, load: &Function, host: String) {
+        spawn_local(self.request(load, host));
+    }
+
+    pub fn request(self, load: &Function, host: String) -> impl Future<Output = ()> + use<> {
         let generation = self.generation.get_untracked() + 1;
         self.generation.set(generation);
         self.pending.set(true);
@@ -211,7 +215,7 @@ impl InventoryRequests {
             self.inventory.set(Inventory::Loading);
         }
         let load = load.clone();
-        spawn_local(async move {
+        async move {
             let mut result = load_listing(&load, &host).await;
             if self.generation.try_get_untracked() == Some(generation) {
                 self.pending.set(false);
@@ -246,7 +250,7 @@ impl InventoryRequests {
                 }
                 self.inventory.set(result);
             }
-        });
+        }
     }
 }
 

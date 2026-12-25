@@ -55,6 +55,27 @@ impl LiveChat {
             drain: function(object, "drain")?,
         })
     }
+
+    pub(super) async fn scheduled_session(
+        &self,
+        host: &str,
+        name: &str,
+    ) -> Result<LiveSession, String> {
+        let sessions = call_rpc(&self.list, &[JsValue::from_str(host)]).await?;
+        let mut matching = sessions.as_array().into_iter().flatten().filter(|row| {
+            row["hostId"].as_str() == Some(host) && row["managedName"].as_str() == Some(name)
+        });
+        let session = matching
+            .next()
+            .and_then(|row| LiveSession::from_row(row, true))
+            .ok_or("Session output is unavailable on the scheduled host.")?;
+        if matching.next().is_some() {
+            return Err(
+                "Session output is unavailable because the chat identity is ambiguous.".into(),
+            );
+        }
+        Ok(session)
+    }
 }
 
 /// Invoke one wrapper and await it: `Ok(value)` parses the JSON string it
@@ -83,13 +104,28 @@ async fn call_rpc(function: &Function, args: &[JsValue]) -> Result<Value, String
 /// One live session row, gated on the worker's capability verdict for its
 /// provider: anything but `supported` falls back to Terminal.
 #[derive(Clone)]
-struct LiveSession {
+pub(super) struct LiveSession {
     id: String,
     title: String,
     provider: String,
     state: String,
     host_id: String,
     supported: bool,
+}
+
+impl LiveSession {
+    fn from_row(row: &Value, supported: bool) -> Option<Self> {
+        let id = row["id"].as_str().filter(|id| !id.is_empty())?;
+        let title = row["title"].as_str().filter(|title| !title.is_empty());
+        Some(Self {
+            id: id.to_owned(),
+            title: title.unwrap_or(id).to_owned(),
+            provider: row["provider"].as_str().unwrap_or_default().to_owned(),
+            state: row["state"].as_str().unwrap_or_default().to_owned(),
+            host_id: row["hostId"].as_str().unwrap_or("local").to_owned(),
+            supported,
+        })
+    }
 }
 
 /// A question draft: selected options plus the written answer, by question
@@ -540,22 +576,11 @@ fn live_load(state: RwSignal<Live>, rpc: LiveChat) {
                 .map(|rows| {
                     rows.iter()
                         .filter_map(|row| {
-                            let id = row["id"].as_str()?.to_owned();
-                            let provider = row["provider"].as_str().unwrap_or_default().to_owned();
-                            let title = row["title"].as_str().unwrap_or_default();
-                            let supported_flag = supported.get(&provider).copied().unwrap_or(false);
-                            Some(LiveSession {
-                                id: id.clone(),
-                                title: if title.is_empty() {
-                                    id
-                                } else {
-                                    title.to_owned()
-                                },
-                                provider,
-                                state: row["state"].as_str().unwrap_or_default().to_owned(),
-                                host_id: row["hostId"].as_str().unwrap_or("local").to_owned(),
-                                supported: supported_flag,
-                            })
+                            let provider = row["provider"].as_str().unwrap_or_default();
+                            LiveSession::from_row(
+                                row,
+                                supported.get(provider).copied().unwrap_or(false),
+                            )
                         })
                         .collect()
                 })
@@ -2090,11 +2115,32 @@ fn confirm(message: &str) -> bool {
 /// The live chat panel: capability-gated session list, one open view with
 /// markdown transcript, tool results, pending questions and approvals, model
 /// selection, replay, and the terminal fallback for unsupported providers.
-pub(super) fn live_panel(rpc: LiveChat) -> impl IntoView {
+pub(super) fn live_panel(
+    rpc: LiveChat,
+    scheduled_request: Option<RwSignal<Option<LiveSession>>>,
+) -> impl IntoView {
     let state = RwSignal::new(Live::default());
     let draft = RwSignal::new(String::new());
     state.update(|live| live.draft = Some(draft));
     let model = RwSignal::new(String::new());
+    if let Some(request) = scheduled_request {
+        let rpc = rpc.clone();
+        Effect::new(move |_| {
+            let Some(session) = request.get() else { return };
+            request.set(None);
+            if state.with_untracked(|live| {
+                live.open.as_ref().is_some_and(|open| {
+                    open.host_id == session.host_id
+                        && open.session_id == session.id
+                        && open.error.is_none()
+                })
+            }) {
+                return;
+            }
+            live_close(state, rpc.clone());
+            live_open(state, rpc.clone(), session);
+        });
+    }
     // Question drafts keyed by request id, so a replaced request can never
     // apply stale selections to a new one.
     let drafts = RwSignal::new(BTreeMap::<String, Vec<QuestionDraft>>::new());

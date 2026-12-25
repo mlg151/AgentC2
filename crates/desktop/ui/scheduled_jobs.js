@@ -1,17 +1,13 @@
 import { createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ScheduledJobsDialog } from '../../../src/components/ScheduledJobsDialog.tsx';
-
-const validChatSessionId = id => typeof id === 'string' && id.length > 0;
+import './cleanup.css';
 
 export function installScheduledJobs(invoke) {
   const api = {
     scheduledRuns: () => invoke('scheduled_runs'),
     scheduledRetry: runId => invoke('scheduled_retry', { runId }),
     scheduledReconcile: () => invoke('scheduled_reconcile'),
-    openChat: (sessionId, hostId) => validChatSessionId(sessionId)
-      ? invoke('chat_live_open', { sessionId, hostId })
-      : Promise.reject(new Error('Invalid chat session ID')),
   };
   const button = document.createElement('button');
   button.type = 'button';
@@ -28,35 +24,32 @@ export function installScheduledJobs(invoke) {
       const workspace = await invoke('workspace_snapshot');
       if (!workspace?.writable) throw new Error('Scheduled jobs require a writable workspace.');
       let previous = workspace.settings;
-      const sessions = workspace.hosts.flatMap(host => host.units.map(unit => ({ ...unit, hostId: host.id, hostName: host.name })))
-        .filter(unit => unit.kind === 'managed' && (unit.transport === 'chat' || !unit.transport || unit.transport === 'terminal'));
       const container = document.createElement('div');
+      container.className = 'rust-scheduled-jobs';
       document.body.append(container);
       const root = createRoot(container);
+      const close = () => {
+        root.unmount();
+        container.remove();
+        button.disabled = false;
+      };
       root.render(createElement(ScheduledJobsDialog, {
         api,
         settings: previous,
-        sessions,
         onSave: async settings => {
           previous = await invoke('workspace_save_settings', { previous, settings });
         },
-        onOpenOutput: (key, session) => {
-          if (session?.transport === 'chat') {
-            return validChatSessionId(session.chatSessionId)
-              ? invoke('chat_live_open', { sessionId: session.chatSessionId, hostId: session.hostId })
-              : Promise.reject(new Error('Invalid chat session ID'));
-          }
-          return invoke('terminal_attach', { id: key });
+        onOpenOutput: async (key, hostId) => {
+          const open = window._agentc2_open_scheduled_output;
+          if (typeof open !== 'function') throw new Error('Session output is unavailable in this window.');
+          await open(key, hostId);
+          close();
         },
-        onClose: () => {
-          root.unmount();
-          container.remove();
-        },
+        onClose: close,
       }));
     } catch (cause) {
       error.textContent = String(cause);
       error.hidden = false;
-    } finally {
       button.disabled = false;
     }
   };

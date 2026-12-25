@@ -236,7 +236,7 @@ impl ChatGateway {
 
 /// Opaque handles are routed by the socket that opened them. A host ID from a
 /// subsequent request cannot redirect a handle to another worker.
-pub(super) struct ChatViews {
+pub struct ChatViews {
     client_id: String,
     client_name: String,
     tx: mpsc::UnboundedSender<Push>,

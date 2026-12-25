@@ -616,7 +616,7 @@ pub fn mount_preview(
                             })
                         }}
                         {live.map(|rpc| view! {
-                            <div id="live-chat" hidden=move || !show_chat.get()>{chat::live_panel(rpc)}</div>
+                            <div id="live-chat" hidden=move || !show_chat.get()>{chat::live_panel(rpc, None)}</div>
                         })}
                         {chat.map(|chat| chat_panel(chat, load_history, load_chat_listing, plan_chat_rename))}
                     </aside>

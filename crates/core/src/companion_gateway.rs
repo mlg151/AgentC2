@@ -23,8 +23,8 @@ pub use assets::CompanionAssets;
 pub use chat::{
     CHAT_EVENTS, ChatActivity, ChatBackend, Chats, HANDLED as CHAT_HANDLED, POLL_INTERVAL, Push,
 };
-use chat_hosts::{ChatGateway, ChatRoster, ChatViews};
-pub use chat_hosts::{ChatHosts, ChatRoute};
+use chat_hosts::{ChatGateway, ChatRoster};
+pub use chat_hosts::{ChatHosts, ChatRoute, ChatViews};
 pub use control::{RemoteControl, RevocationRegistry};
 pub use launch::{LaunchAuthorization, PhoneLaunchRequest};
 pub use ledger::PersistedEntry;

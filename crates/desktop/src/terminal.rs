@@ -1698,9 +1698,8 @@ async fn interrupt_session(
         // the chat registry's ownership check and queue, never by a direct
         // submit that bypasses the one-controller rule (the deployed
         // `action()` route).
-        return match bridge {
-            Some(bridge) => bridge
-                .chats()
+        return match bridge.and_then(|bridge| bridge.selected()) {
+            Some(chats) => chats
                 .control(
                     super::chat_bridge::DESKTOP_CLIENT,
                     &chat_session_id,
@@ -1938,9 +1937,8 @@ pub(super) async fn stop_attached(
     .map_err(|error| format!("The session state could not be read: {error}"))?;
     if let Some(chat_session_id) = chat_session_id {
         drop(_history_lock);
-        return match bridge {
-            Some(bridge) => bridge
-                .chats()
+        return match bridge.and_then(|bridge| bridge.selected()) {
+            Some(chats) => chats
                 .control(super::chat_bridge::DESKTOP_CLIENT, &chat_session_id, "stop")
                 .await
                 .map(|_| ())
