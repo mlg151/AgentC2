@@ -473,15 +473,66 @@ private fun Tools(m: CompanionModel) {
     }
     Action("Faults") { m.detail = m.inventory.optJSONArray("faults")?.toString(2) ?: "No faults" }
     val tools = mapOf("Host health" to "health", "History cleanup" to "cleanup:state", "OpOrders" to "oporder:list",
-        "Flash Traffic" to "flash:list", "Scheduled jobs" to "scheduled:runs", "SPECOPS" to "specops:list",
-        "Exercises" to "exercise:list")
+        "Flash Traffic" to "flash:list", "Scheduled jobs" to "scheduled:runs", "SPECOPS" to "specops:list")
     tools.forEach { (label, method) ->
         if (m.supports(method) || method == "health") Action(label) {
             m.call(method) { m.detail = if (it is JSONObject) it.toString(2) else it.toString() }
         } else Text("$label · available on desktop")
     }
+    Exercises(m)
     if (m.detail.isNotBlank()) SelectionContainer { Text(m.detail) }
     Confirm("Forget this device", "Revoke this phone on " + m.address + "?") { m.logout() }
+}
+
+@Composable
+private fun Exercises(m: CompanionModel) {
+    val hosts = m.bootstrap.optJSONObject("settings")?.optJSONArray("hosts").rows().filter { host ->
+        host.optBoolean("enabled", true) && host.optString("id").isNotBlank() && when (host.optString("kind")) {
+            "local" -> m.supports("exercise:local")
+            "ssh" -> m.supports("exercise:ssh")
+            else -> false
+        }
+    }
+    if (!m.supports("exercise:tool") || hosts.isEmpty()) {
+        Text("Exercises · available on desktop")
+        return
+    }
+    var expanded by rememberSaveable(m.address) { mutableStateOf(false) }
+    var revision by remember(m.address) { mutableIntStateOf(0) }
+    var response by remember(m.address) { mutableStateOf<Pair<String, List<JSONObject>>?>(null) }
+    Action("Exercises") {
+        expanded = !expanded
+        revision++
+        response = null
+    }
+    if (!expanded) return
+    Text("Choose an exercise host")
+    Row(Modifier.horizontalScroll(rememberScrollState())) {
+        hosts.forEach { host ->
+            val id = host.optString("id")
+            Action(host.optString("name", id), m.connected) {
+                val request = ++revision
+                response = null
+                m.call("exercise:tool", id, "list", JSONObject()) { result ->
+                    if (request == revision && result is JSONObject) {
+                        response = id to result.optJSONArray("records").rows()
+                    }
+                }
+            }
+        }
+    }
+    response?.let { (id, records) ->
+        if (hosts.none { it.optString("id") == id }) return@let
+        if (records.isEmpty()) Text("No exercises on this host.")
+        records.forEach { exercise ->
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp)) {
+                    Text(exercise.optString("title", "Joint exercise"), style = MaterialTheme.typography.titleMedium)
+                    Text(exercise.optString("state"))
+                }
+            }
+        }
+    }
 }
 
 // InputStream.readNBytes is unavailable on older supported Android releases.

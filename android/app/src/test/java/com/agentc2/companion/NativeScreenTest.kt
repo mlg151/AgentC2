@@ -214,6 +214,41 @@ class NativeScreenTest {
         compose.onNodeWithText("Send SitRep").assertDoesNotExist()
     }
 
+    @Test fun exercisesUseTheAdvertisedMethodAndReadOnlyHostSelection() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.tab = "Tools"
+            model.bootstrap = obj("settings" to obj("hosts" to JSONArray(listOf(
+                obj("id" to "local", "name" to "Desktop", "kind" to "local"),
+                obj("id" to "build", "name" to "Build host", "kind" to "ssh"),
+                obj("id" to "qa", "name" to "QA host", "kind" to "ssh"),
+                obj("id" to "disabled", "name" to "Disabled host", "kind" to "ssh", "enabled" to false),
+            ))), "capabilities" to JSONArray(listOf("exercise:tool", "exercise:ssh")))
+            attachSocket(model)
+        }
+        compose.onNodeWithText("SPECOPS · available on desktop").assertExists()
+        compose.onNode(hasText("Exercises") and hasClickAction()).performScrollTo().performClick()
+        compose.onNode(hasText("Desktop") and hasClickAction()).assertDoesNotExist()
+        compose.onNodeWithText("Disabled host").assertDoesNotExist()
+        compose.onNodeWithText("QA host").performScrollTo().performClick()
+        compose.runOnIdle {
+            val args = wire.sent.single { it.getString("method") == "exercise:tool" }.getJSONArray("args")
+            assertEquals("qa", args.getString(0))
+            assertEquals("list", args.getString(1))
+            assertEquals(0, args.getJSONObject(2).length())
+            wire.reply(model, "exercise:tool", obj("records" to JSONArray().put(
+                obj("title" to "Smoke exercise", "state" to "running")
+            ), "editable" to true))
+        }
+        compose.onNodeWithText("Smoke exercise").performScrollTo().assertIsDisplayed()
+        capture("exercise-host-review")
+        compose.onNodeWithText("Build host").performScrollTo().performClick()
+        compose.runOnIdle { wire.reply(model, "exercise:tool", obj("records" to JSONArray())) }
+        compose.onNodeWithText("No exercises on this host.").assertExists()
+        compose.onNodeWithText("Smoke exercise").assertDoesNotExist()
+    }
+
     @Test fun monitoringStatusTapKeepsTheCurrentObserverOpen() {
         val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
         compose.runOnIdle {
