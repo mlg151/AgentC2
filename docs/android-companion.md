@@ -22,6 +22,8 @@ In an open terminal, choose **Tools → Flash Traffic** to see pending requests 
 
 After taking control of a terminal, choose **Tools → Resize** to fit it to the phone’s current terminal area. Observer views redraw when the controller changes the terminal size.
 
+From the main **Tools** tab, open **Overwatch** for read-only snapshots of live terminals on configured hosts. Choose **Refresh snapshots** for a new capture, or **Observe** to open a terminal on the host shown on its card. Loading snapshots leaves terminal control and size alone.
+
 Open **CENTCOM** to review evidence and the current authority. A notification opens the refreshed review after unlock. A changed or missing target returns to the list. Confirm decisions inside the app. The desktop validates the revision and target before it sends input. Only the exact reviewed set is eligible for a bulk decision.
 
 ## Isolated development previews

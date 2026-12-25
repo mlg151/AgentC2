@@ -23,9 +23,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -480,9 +483,7 @@ private fun Commander(m: CompanionModel) {
 private fun Tools(m: CompanionModel) {
     Text(m.address)
     Action("Hosts & presets") { m.detail = m.bootstrap.optJSONObject("settings")?.toString(2).orEmpty() }
-    if (m.supports("terminal:previews")) Action("Overwatch") {
-        m.call("terminal:previews", JSONArray(m.sessions.map { it.optString("key") }.take(12))) { m.detail = it.toString() }
-    } else Text("Overwatch · available on desktop")
+    Overwatch(m)
     if (m.supports("terminal:search")) {
         var query by rememberSaveable { mutableStateOf("") }
         Field("Search retained history", query) { query = it }
@@ -501,6 +502,77 @@ private fun Tools(m: CompanionModel) {
     Exercises(m)
     if (m.detail.isNotBlank()) SelectionContainer { Text(m.detail) }
     Confirm("Forget this device", "Revoke this phone on " + m.address + "?") { m.logout() }
+}
+
+@Composable
+private fun Overwatch(m: CompanionModel) {
+    if (!m.supports("terminal:previews")) {
+        Text("Overwatch · available on desktop")
+        return
+    }
+    val origin = m.address
+    var expanded by rememberSaveable(origin) { mutableStateOf(false) }
+    Action(if (expanded) "Close Overwatch" else "Overwatch") { expanded = !expanded }
+    if (!expanded) return
+
+    val pages = m.sessions.filter { row ->
+        row.optString("state") == "live" && row.optString("transport") == "terminal" &&
+            !row.optBoolean("stale") && row.optString("key").isNotBlank()
+    }.distinctBy { it.optString("key") }.chunked(12)
+    if (pages.isEmpty()) {
+        Text("No live terminals to preview.")
+        return
+    }
+    var page by rememberSaveable(origin) { mutableIntStateOf(0) }
+    var refresh by remember(origin) { mutableIntStateOf(0) }
+    val current = page.coerceIn(pages.indices)
+    val rows = pages[current]
+    val keys = rows.map { it.optString("key") }
+    val connected = m.connected
+    var snapshots by remember(origin, keys, refresh, connected) { mutableStateOf<Map<String, JSONObject>?>(null) }
+    var error by remember(origin, keys, refresh, connected) { mutableStateOf("") }
+    LaunchedEffect(origin, keys, refresh, connected) {
+        if (connected) m.call("terminal:previews", JSONArray(keys),
+            onError = { error = it }, onNoReply = { error = "No reply for terminal snapshots." }) { result ->
+            snapshots = (result as? JSONArray).rows().associateBy { it.optString("key") }
+        }
+    }
+
+    Action("Refresh snapshots", connected) { refresh++ }
+    if (pages.size > 1) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Action("Previous", current > 0) { page = current - 1 }
+        Action("Next", current < pages.lastIndex) { page = current + 1 }
+    }
+    when {
+        error.isNotEmpty() -> Text(error)
+        !connected -> Text("Reconnect to refresh snapshots.")
+        snapshots == null -> Text("Capturing terminal snapshots…")
+    }
+    rows.forEach { row ->
+        val key = row.optString("key")
+        val snapshot = snapshots?.get(key)
+        val title = row.optString("title", row.optString("id"))
+        val host = row.optString("hostName", row.optString("hostId"))
+        key(key) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(title, style = MaterialTheme.typography.titleMedium)
+                    Text(host)
+                    if (snapshots != null) {
+                        if (snapshot == null || snapshot.optBoolean("error")) Text("Snapshot unavailable")
+                        else SelectionContainer {
+                            Text(snapshot.optString("text"), fontFamily = FontFamily.Monospace,
+                                maxLines = 8, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    OutlinedButton(onClick = { m.open(row) }, enabled = connected && row.optBoolean("canAttach", true),
+                        modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Observe $title on $host" }) {
+                        Text("Observe")
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable

@@ -309,6 +309,45 @@ class NativeScreenTest {
         compose.onNodeWithText("Smoke exercise").assertDoesNotExist()
     }
 
+    @Test fun overwatchShowsHostScopedSnapshotsAndOnlyAttachesOnExplicitSelection() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val build = "build/tmux:api"
+        val qa = "qa/tmux:api"
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.tab = "Tools"
+            model.bootstrap = obj("capabilities" to JSONArray().put("terminal:previews"))
+            model.inventory = obj("sessions" to JSONArray(listOf(
+                obj("key" to build, "id" to "api", "title" to "API", "hostId" to "build", "hostName" to "Build", "state" to "live", "transport" to "terminal"),
+                obj("key" to qa, "id" to "api", "title" to "API", "hostId" to "qa", "hostName" to "QA", "state" to "live", "transport" to "terminal"),
+                obj("key" to "qa/chat:older", "title" to "Old chat", "state" to "live", "transport" to "chat")
+            )))
+            attachSocket(model)
+        }
+        compose.onNodeWithText("Overwatch").performScrollTo().performClick()
+        compose.runOnIdle {
+            val request = wire.sent.single { it.optString("method") == "terminal:previews" }
+            assertEquals(JSONArray(listOf(build, qa)).toString(), request.getJSONArray("args").getJSONArray(0).toString())
+            assertTrue(wire.sent.none { it.optString("method") == "terminal:open" })
+            wire.reply(model, "terminal:previews", JSONArray(listOf(
+                obj("key" to qa, "text" to "QA log", "sampledAt" to 1200, "error" to false),
+                obj("key" to "wrong/tmux:api", "text" to "Wrong host log", "sampledAt" to 1200, "error" to false),
+                obj("key" to build, "text" to "Build log", "sampledAt" to 1100, "error" to false)
+            )))
+        }
+        compose.onNodeWithText("Build log").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("QA log").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Wrong host log").assertDoesNotExist()
+        capture("overwatch-readonly-snapshots")
+        compose.onNodeWithContentDescription("Observe API on QA").performScrollTo().performClick()
+        compose.runOnIdle {
+            val args = wire.sent.single { it.optString("method") == "terminal:open" }.getJSONArray("args")
+            assertEquals("api", args.getString(0))
+            assertEquals("qa", args.getString(3))
+            assertTrue(wire.sent.none { it.optString("method") == "terminal:take" })
+        }
+    }
+
     @Test fun monitoringStatusTapKeepsTheCurrentObserverOpen() {
         val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
         compose.runOnIdle {
