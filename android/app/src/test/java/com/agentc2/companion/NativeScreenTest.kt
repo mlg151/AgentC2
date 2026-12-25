@@ -109,6 +109,45 @@ class NativeScreenTest {
         capture("terminal-resize")
     }
 
+    @Test fun anUnansweredLaunchRequiresReviewAfterThePhoneReconnects() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val original = compose.runOnIdle {
+            model.paired = true
+            model.bootstrap = obj("settings" to obj("hosts" to JSONArray().put(obj("id" to "desk", "name" to "Desk"))))
+            attachSocket(model)
+        }
+        compose.onNodeWithText("New session").performClick()
+        compose.onNodeWithText("terminal").performScrollTo().performClick()
+        compose.onNodeWithText("Start").performScrollTo().performClick()
+        compose.onNodeWithText("Confirm").performClick()
+        compose.waitUntil(5000) { compose.runOnIdle { original.sent.count { it.optString("method") == "create" } == 1 } }
+        val reconnected = compose.runOnIdle {
+            val request = original.sent.single { it.getString("method") == "create" }
+            val launchId = request.getJSONArray("args").getJSONObject(0).getString("launchId")
+            assertEquals(launchId, model.launchReview)
+            model.leaveForeground()
+            val restored = CompanionModel(compose.activity.application)
+            val restoredWire = attachSocket(restored)
+            assertEquals(launchId, restored.launchReview)
+            restored.startLaunch(obj("provider" to "terminal", "hostId" to "desk"))
+            assertTrue(restoredWire.sent.isEmpty())
+            attachSocket(model)
+        }
+        compose.onNodeWithText("Start").assertIsNotEnabled()
+        compose.onNodeWithText("Clear launch review").performScrollTo().assertIsEnabled()
+        assertTrue(reconnected.sent.none { it.optString("method") == "create" })
+        capture("launch-review-required")
+        compose.onNodeWithText("Clear launch review").performClick()
+        compose.onNodeWithText("Confirm").performClick()
+        compose.waitUntil(5000) { compose.runOnIdle { model.launchReview == null } }
+        assertTrue(reconnected.sent.none { it.optString("method") == "create" })
+        compose.onNodeWithText("Start").performScrollTo().performClick()
+        compose.onNodeWithText("Confirm").performClick()
+        compose.waitUntil(5000) { compose.runOnIdle { reconnected.sent.count { it.optString("method") == "create" } == 1 } }
+        compose.runOnIdle { reconnected.reply(model, "create", obj("name" to "hq-fixture")) }
+        compose.waitUntil(5000) { compose.runOnIdle { model.launchReview == null } }
+    }
+
     @Test fun chatQuestionRequiresConfirmationAndPreservesRequestIdentity() {
         val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
         val wire = compose.runOnIdle {

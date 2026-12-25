@@ -142,6 +142,13 @@ private fun Roster(m: CompanionModel) {
         Action(if (m.pins) "All sessions" else "Pinned only") { m.pins = !m.pins }
         Action("New session") { launch = !launch }
     }
+    m.launchReview?.let { launchId ->
+        key(launchId) {
+            if (!m.launchBusy) Text("Check the session roster for the previous launch before starting another.")
+            Confirm("Clear launch review", "Confirm that you reviewed the roster and the previous launch outcome.",
+                m.connected && !m.launchBusy) { m.clearLaunchReview(launchId) }
+        }
+    }
     if (launch) Launch(m)
     val metadata = m.bootstrap.optJSONObject("metadata")
     val sessions = m.sessions.filter { row ->
@@ -218,11 +225,9 @@ private fun Launch(m: CompanionModel, row: JSONObject? = null) {
     val input = obj("title" to title, "presetId" to preset.ifBlank { null }, "hostId" to host, "provider" to provider, "cwd" to cwd, "conversationId" to resume,
         "roeProfile" to if (agent) profile else null, "transport" to if (agent) transport else "terminal")
     Text("$host · $provider · " + if (agent) "$transport · $profile permissions" else "shell")
-    Confirm(if (resume == null) "Start" else "Resume", input.toString(2), m.connected && hosts.any { it.optString("id") == host } && !m.busy && (preset.isEmpty() || chosen != null)) {
-        m.busy = true
-        if (agent && transport == "chat") input.put("launchId", java.util.UUID.randomUUID().toString().replace("-", ""))
-        m.call("create", input) { m.busy = false; m.refresh() }
-    }
+    val canLaunch = m.connected && !m.busy && !m.launchBusy && m.launchReview == null &&
+        hosts.any { it.optString("id") == host } && (preset.isEmpty() || chosen != null)
+    Confirm(if (resume == null) "Start" else "Resume", input.toString(2), canLaunch) { m.startLaunch(input) }
 }
 
 @Composable

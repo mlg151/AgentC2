@@ -12,7 +12,7 @@ For HTTP desktop addresses, connect Tailscale on the phone first. The companion 
 
 ## Phone workflows
 
-Open **Sessions** to filter by name, host, provider, project or pin. Verify the host before taking control. Back and Detach release only the view. Check the command receipt after a disconnect. A draft or an unanswered request does not prove delivery. Review the roster before repeating a launch. **Tools** shows the operations available from the connected desktop. Some workflows still require the desktop.
+Open **Sessions** to filter by name, host, provider, project or pin. Verify the host before taking control. Back and Detach release only the view. Check the command receipt after a disconnect. A draft or an unanswered request does not prove delivery. If Android loses the launch reply, refresh the roster and verify the outcome before choosing **Clear launch review**. The app remembers the review across restarts and sends no additional launch until you confirm a new one. **Tools** shows the operations available from the connected desktop. Some workflows still require the desktop.
 
 When Android recreates the activity after stopping its process, the app restores the selected tab, roster filters and saved drafts. It gives the open session’s draft priority within the saved-state limit. It reopens a session as an observer after the paired desktop confirms the same host and session identity. If the session changed, the app returns to the roster and retains the original draft under its original session.
 

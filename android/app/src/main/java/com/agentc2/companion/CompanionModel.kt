@@ -77,6 +77,14 @@ internal class CompanionModel(
     private val callbacks = mutableMapOf<String, Reply>()
     private val main = Handler(Looper.getMainLooper())
     private val receipts = app.getSharedPreferences("unresolved-chat", Application.MODE_PRIVATE)
+    private val launchReceipts = app.getSharedPreferences("unresolved-launch", Application.MODE_PRIVATE)
+    private val pendingLaunches = mutableStateMapOf<String, String>().apply {
+        launchReceipts.all.forEach { (origin, id) -> if (id is String) put(origin, id) }
+    }
+    private var writingLaunchReview by mutableStateOf(false)
+    private var launchRunning by mutableStateOf(false)
+    val launchBusy get() = writingLaunchReview || launchRunning
+    val launchReview get() = ConnectionPolicy.parse(address)?.origin?.let { pendingLaunches[it] }
     private var receipt by mutableStateOf("")
     private var forgettableReceipt by mutableStateOf("")
     private var submittedDraft: Pair<String, String>? = null
@@ -191,6 +199,7 @@ internal class CompanionModel(
         handle = ""
         forgettableReceipt = ""
         callbacks.clear()
+        launchRunning = false
         busy = false
     }
 
@@ -282,12 +291,67 @@ internal class CompanionModel(
         refreshMonitoring()
     }
 
-    fun call(method: String, vararg args: Any?, onError: ((String) -> Unit)? = null, then: (Any?) -> Unit = {}) {
+    fun startLaunch(input: JSONObject) {
+        val origin = ConnectionPolicy.parse(address)?.origin ?: return
+        if (!connected || busy || launchBusy || pendingLaunches.containsKey(origin)) return
+        val attempt = epoch
+        val launchId = UUID.randomUUID().toString().replace("-", "")
+        val reviewed = JSONObject(input.toString()).put("launchId", launchId)
+        writingLaunchReview = true
+        viewModelScope.launch {
+            if (!saveLaunchReview(origin, launchId)) return@launch
+            if (attempt != epoch || !connected || ConnectionPolicy.parse(address)?.origin != origin) {
+                clearLaunchReview(origin, launchId)
+                return@launch
+            }
+            launchRunning = true
+            call("create", reviewed, onError = { launchRunning = false }, onNoReply = { launchRunning = false }) { result ->
+                launchRunning = false
+                if ((result as? JSONObject)?.optString("name").isNullOrBlank()) {
+                    status = "The desktop did not confirm the launch. Check the session roster."
+                } else {
+                    clearLaunchReview(origin, launchId)
+                }
+                refresh()
+            }
+        }
+    }
+
+    fun clearLaunchReview(launchId: String) {
+        val origin = ConnectionPolicy.parse(address)?.origin ?: return
+        if (!launchBusy) clearLaunchReview(origin, launchId)
+    }
+
+    private fun clearLaunchReview(origin: String, launchId: String) {
+        if (pendingLaunches[origin] != launchId || writingLaunchReview) return
+        writingLaunchReview = true
+        viewModelScope.launch { saveLaunchReview(origin, null) }
+    }
+
+    private suspend fun saveLaunchReview(origin: String, launchId: String?): Boolean {
+        val saved = try {
+            withContext(Dispatchers.IO) { launchReceipts.edit().putString(origin, launchId).commit() }
+        } finally {
+            writingLaunchReview = false
+        }
+        if (!saved) {
+            status = "Could not save the launch review. Check the session roster."
+        } else if (launchId == null) {
+            pendingLaunches.remove(origin)
+        } else {
+            pendingLaunches[origin] = launchId
+        }
+        return saved
+    }
+
+    fun call(method: String, vararg args: Any?, onError: ((String) -> Unit)? = null,
+        onNoReply: (() -> Unit)? = null, then: (Any?) -> Unit = {}) {
         val id = UUID.randomUUID().toString()
         val request = obj("id" to id, "method" to method, "args" to JSONArray(args.toList()))
         if (!connected || socket?.send(request.toString()) != true) {
             busy = false
             status = "Offline. No request sent."
+            onNoReply?.invoke()
             return
         }
         callbacks[id] = Reply(then, onError)
@@ -295,6 +359,7 @@ internal class CompanionModel(
             if (callbacks.remove(id) != null) {
                 busy = false
                 status = "No reply for $method. Check the outcome before trying again."
+                onNoReply?.invoke()
             }
         }, 45000)
     }
