@@ -35,6 +35,7 @@ use super::{
 };
 
 pub(super) mod exercises;
+mod overwatch;
 #[cfg(feature = "development-preview")]
 pub(super) mod previews;
 pub(super) mod sitrep;
@@ -43,11 +44,12 @@ pub use exercises::PhoneExerciseRequest;
 pub use tools::TerminalTool;
 use tools::{FlashCache, RunTerminalTool};
 
-pub(super) const RPCS: [&str; 9] = [
+pub(super) const RPCS: [&str; 10] = [
     "terminal:open",
     "terminal:ready",
     "terminal:state",
     "terminal:history",
+    "terminal:previews",
     "terminal:take",
     "terminal:release",
     "terminal:write",
@@ -982,6 +984,24 @@ impl TerminalViews {
     ) -> bool {
         if let Err(error) = authority.check().map(drop) {
             return send_json_error(socket, Some(&request.id), &error).await;
+        }
+        if request.method == "terminal:previews" {
+            return match terminals.overwatch(&request).await {
+                Ok(rows) => match authority.check().map(drop) {
+                    Ok(()) => {
+                        super::send_json(
+                            socket,
+                            super::Message::Reply {
+                                id: &request.id,
+                                result: Some(rows),
+                            },
+                        )
+                        .await
+                    }
+                    Err(error) => send_json_error(socket, Some(&request.id), &error).await,
+                },
+                Err(error) => send_json_error(socket, Some(&request.id), &error).await,
+            };
         }
         if request.method == "terminal:open" {
             if self.views.len() >= VIEWS_PER_SOCKET {

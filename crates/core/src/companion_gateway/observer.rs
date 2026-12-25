@@ -465,17 +465,27 @@ async fn image_upload_call(source: &ObservedTerminal, png: String) -> Result<Str
         .map_err(|_| "Image upload outcome is unavailable".to_owned())?
 }
 
-fn terminal_previews(source: &ObservedTerminal, request: &Request) -> Result<Value, String> {
+pub(super) fn preview_keys(request: &Request) -> Result<Vec<&str>, String> {
     let [Value::Array(keys)] = request.args.as_slice() else {
         return Err("Choose up to 16 unique units".into());
     };
-    if keys.len() > 16 || keys.iter().any(|key| !key.is_string()) {
+    if keys.len() > 16 {
         return Err("Choose up to 16 unique units".into());
     }
+    let keys = keys
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<Vec<_>>>()
+        .ok_or("Choose up to 16 unique units")?;
     let mut unique = std::collections::HashSet::new();
-    if keys.iter().any(|key| !unique.insert(key.as_str().unwrap())) {
+    if keys.iter().any(|key| !unique.insert(*key)) {
         return Err("Choose up to 16 unique units".into());
     }
+    Ok(keys)
+}
+
+fn terminal_previews(source: &ObservedTerminal, request: &Request) -> Result<Value, String> {
+    let keys = preview_keys(request)?;
     let observed = observed_key(source);
     let display = source.display.borrow();
     let attached = display.status().3.is_none();
@@ -483,9 +493,8 @@ fn terminal_previews(source: &ObservedTerminal, request: &Request) -> Result<Val
     drop(display);
     let sampled_at = now_ms();
     Ok(Value::Array(
-        keys.iter()
-            .map(|value| {
-                let key = value.as_str().unwrap();
+        keys.into_iter()
+            .map(|key| {
                 if key != observed.as_str() {
                     json!({"key": key, "text": "Snapshot unavailable. Check this theater or refresh inventory.", "sampledAt": null, "error": true})
                 } else if !attached {

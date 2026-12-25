@@ -1104,6 +1104,27 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http:
       assert.ok(connected.capabilities.includes('image:upload'));
       const rows = (await rpc('inventory', [])).sessions;
       assert.equal(rows.find((row) => row.id === terminalName && row.hostId === 'local')?.canAttach, true);
+      assert.ok(connected.capabilities.includes('terminal:previews'), 'The production gateway must advertise Overwatch');
+      const terminalKey = `local/tmux:${terminalName}`;
+      const unconfiguredKey = `paused/tmux:${terminalName}`;
+      const remoteKeys = sshTarget ? [`primary/tmux:${terminalName}`] : [];
+      const previewKeys = [unconfiguredKey, terminalKey, ...remoteKeys];
+      const originalSize = tmux('display-message', '-p', '-t', terminalId, '#{window_width}x#{window_height}');
+      const previews = await rpc('terminal:previews', [previewKeys]);
+      assert.deepEqual(previews.map((preview) => preview.key), previewKeys);
+      assert.equal(previews[0].error, true);
+      assert.equal(previews[0].sampledAt, null);
+      assert.equal(previews[1].error, false);
+      assert.match(previews[1].text, /TERMINAL READY/);
+      assert.doesNotMatch(previews[1].text, /SSH TERMINAL READY/);
+      assert.ok(previews[1].sampledAt > 0);
+      if (sshTarget) {
+        assert.equal(previews[2].error, false);
+        assert.match(previews[2].text, /SSH TERMINAL READY/);
+      }
+      assert.match((await reply('terminal:previews', [[terminalKey, terminalKey]])).error, /unique units/);
+      assert.equal(tmux('display-message', '-p', '-t', terminalId, '#{window_width}x#{window_height}'), originalSize);
+      console.log('PASS Overwatch reads host-scoped snapshots without attaching or resizing');
       const open = [terminalName, 90, 25, 'local'];
       assert.ok((await reply('terminal:open', [terminalName, 90, 25, 'paused'])).error);
       const handle = await rpc('terminal:open', open);
@@ -1111,7 +1132,6 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http:
       const ready = await rpc('terminal:ready', [handle]);
       assert.equal(ready.state.controller, null);
       assert.match(ready.text, /TERMINAL READY/);
-      const terminalKey = `local/tmux:${terminalName}`;
       assert.match((await reply('session:rename', [terminalKey, 'Denied'])).error, /Take control/);
       assert.match((await reply('image:upload', [handle, imageData])).error, /Take control/);
       assert.equal((await rpc('terminal:take', [handle])).canControl, true);
