@@ -59,7 +59,7 @@ The [CI run at `638323f`](https://github.com/mlg151/AgentC2/actions/runs/5185006
 
 The required worker upgrade suite also covers a private Python runtime whose old copied executable cannot load its shared library. The candidate repairs the executable link in the existing private environment and retains its installed packages. The deployed fixtures stay frozen. The suite verifies pending commands, approvals, SDK preparation, history and uncertain receipts through the handoff.
 
-The Linux updater test rejected a mismatched payload and installed the rehearsal-signed AppImage from `885307e` over a disposable copy of the checksum-verified v0.5.1 AppImage. It preserved the executable permissions. Repeat this test with the signed artifacts from the proposed merge revision.
+The [signed Linux rehearsal at `2defd67`](https://github.com/mlg151/AgentC2/actions/runs/51855276054/job/160317430939) upgraded and rolled back both the installed DEB and AppImage against the v0.5.1 baseline. The same phone credential, worker, live processes, and cleanup tombstone survived. The local updater test also rejected a mismatched payload and installed the checksum-verified rehearsal AppImage into a disposable copy with its executable permissions intact. Repeat these checks with the signed artifacts from the proposed merge revision.
 
 ### Android and CENTCOM
 

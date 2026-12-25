@@ -54,6 +54,27 @@ class NativePolicyTest {
         assertEquals("Header\nNew\nSecond\nFooter\nAfter", screen.render())
     }
 
+    @Test fun terminalKeepsMarginsAfterInvalidCommandsAndResetsWithExplicitDefaults() {
+        val screen = TerminalScreen(12, 3)
+        screen.write("Header\r\nSecond\r\nFooter\u001b[1;2r")
+        screen.write("\u001b[?1;3r\u001b[2;2r\u001b[1;99r\u001b[2;1H\r\nNew")
+        assertEquals("Second\nNew\nFooter", screen.render())
+        screen.write("\u001b[2;1H\u001bMTop")
+        assertEquals("Topond\nNew\nFooter", screen.render())
+        screen.write("\u001b[0;0r\u001b[3;1H\r\nAfter")
+        assertEquals("Topond\nNew\nFooter\nAfter", screen.render())
+    }
+
+    @Test fun terminalErasesRelativeToTheCursorAndAdvancesToATabStop() {
+        val screen = TerminalScreen(12, 3)
+        screen.write("One\r\nTwo\r\nThree\u001b[2;2H\u001b[1J")
+        assertEquals("\n  o\nThree", screen.render())
+        screen.write("\u001b[3;2H\u001b[K")
+        assertEquals("\n  o\nT", screen.render())
+        screen.write("\u001b[2J\u001b[H\u0000A\tB")
+        assertEquals("A       B", screen.render())
+    }
+
     @Test fun terminalRecoversWhenAControlStringIsCancelledOrFollowedByARedraw() {
         val screen = TerminalScreen(12, 4)
         screen.write("Start\u001b]title")

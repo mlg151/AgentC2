@@ -1,5 +1,7 @@
 package com.agentc2.companion
 
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Looper
 import okhttp3.*
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -13,10 +15,15 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowNetworkCapabilities
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.Socket
+import java.net.SocketAddress
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -50,6 +57,52 @@ class NativeGatewayTest {
         assertThrows(VpnRequired::class.java) { saved.socket(listener, true) }
         assertThrows(VpnRequired::class.java) { saved.logout() }
         assertEquals("agenthq-tailnet=fixture", credentials.read(origin))
+    }
+
+    @Test fun productionHttpGatewayUsesVpnSocketsAndStopsAfterHandover() {
+        MockWebServer().use { server ->
+            val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+            server.start(loopback, 0)
+            val app = RuntimeEnvironment.getApplication()
+            val connectivity = app.getSystemService(ConnectivityManager::class.java)
+            val active = requireNotNull(connectivity.activeNetwork)
+            val vpn = ShadowNetworkCapabilities.newInstance()
+            shadowOf(vpn).addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+            shadowOf(connectivity).setNetworkCapabilities(active, vpn)
+            val created = java.util.concurrent.atomic.AtomicInteger()
+            shadowOf(active).setSocketFactory(object : SocketFactory() {
+                override fun createSocket(): Socket {
+                    created.incrementAndGet()
+                    return object : Socket() {
+                        override fun connect(endpoint: SocketAddress, timeout: Int) {
+                            val destination = endpoint as InetSocketAddress
+                            check(destination.address.hostAddress == "100.64.0.1" && destination.port == server.port)
+                            super.connect(InetSocketAddress(loopback, server.port), timeout)
+                        }
+                    }
+                }
+
+                override fun createSocket(host: String, port: Int): Socket = error("Expected an unconnected VPN socket")
+                override fun createSocket(host: InetAddress, port: Int): Socket = error("Expected an unconnected VPN socket")
+                override fun createSocket(host: String, port: Int, local: InetAddress, localPort: Int): Socket =
+                    error("Expected an unconnected VPN socket")
+                override fun createSocket(host: InetAddress, port: Int, local: InetAddress, localPort: Int): Socket =
+                    error("Expected an unconnected VPN socket")
+            })
+            val origin = "http://100.64.0.1:${server.port}"
+            val invite = Gateway(credentials, ConnectionPolicy.parse("$origin/#pair=fixture")!!, app)
+            server.enqueue(MockResponse().addHeader("Set-Cookie", "agenthq-tailnet=fixture; HttpOnly"))
+            invite.pair()
+            assertEquals("/api/v1/pair", server.takeRequest(5, TimeUnit.SECONDS)?.path)
+            assertEquals(1, created.get())
+            val saved = Gateway(credentials, ConnectionPolicy.parse(origin)!!, app)
+            val wifi = ShadowNetworkCapabilities.newInstance()
+            shadowOf(wifi).addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            shadowOf(connectivity).setNetworkCapabilities(active, wifi)
+            assertThrows(VpnRequired::class.java) { saved.logout() }
+            assertEquals(1, server.requestCount)
+            assertEquals("agenthq-tailnet=fixture", credentials.read(origin))
+        }
     }
 
     @Test fun failedUpgradeDoesNotForgetTheSavedDesktop() {

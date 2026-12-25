@@ -23,6 +23,9 @@ class ConnectionPolicyTest {
         assertFalse(c.contains("http://desktop.tail.ts.net/"))
         assertFalse(c.contains("https://other.tail.ts.net/"))
         assertFalse(c.contains("https://user@desktop.tail.ts.net/"))
+        assertFalse(c.contains("//desktop.tail.ts.net/"))
+        assertFalse(c.contains("file:///companion.html"))
+        assertNull(ConnectionPolicy.parse("//desktop.tail.ts.net/"))
         assertFalse(c.contains("not a URI"))
     }
 
