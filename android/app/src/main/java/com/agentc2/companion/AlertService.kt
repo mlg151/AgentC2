@@ -17,7 +17,12 @@ internal class AlertDelta(previous: Set<String>?, current: Set<String>) {
 private const val MAX_REMEMBERED_ALERTS = 1024
 
 /** This connection has no control channel, request API or session handle. */
-class AlertService : Service() {
+class AlertService internal constructor(
+    private val openAlerts: (AlertService, DeviceCredentials, ConnectionPolicy, WebSocketListener) -> WebSocket
+) : Service() {
+    constructor() : this({ service, keys, policy, listener ->
+        Gateway(keys, policy, service.applicationContext).socket(listener, true)
+    })
     private val handler = Handler(Looper.getMainLooper())
     private val manager by lazy { getSystemService(NotificationManager::class.java) }
     private val keys by lazy { Pairings(this) }
@@ -67,6 +72,7 @@ class AlertService : Service() {
         }
         if (origin != saved) {
             disconnect()
+            if (origin.isNotEmpty()) manager.cancelAll()
             origin = saved
             startForeground(1, status("Connecting to desktop…"))
             connect()
@@ -119,7 +125,7 @@ class AlertService : Service() {
             }
         )
         active = try {
-            Gateway(keys, policy, applicationContext).socket(listener, true)
+            openAlerts(this, keys, policy, listener)
         } catch (_: VpnRequired) {
             retry("Waiting for Tailscale…")
             null

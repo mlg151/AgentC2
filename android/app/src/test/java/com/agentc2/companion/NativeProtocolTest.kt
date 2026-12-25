@@ -4,8 +4,10 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.content.Intent
 import android.app.Service
+import android.os.Looper
 import okhttp3.Request
 import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import okio.ByteString
 import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
@@ -16,7 +18,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.android.controller.ServiceController
 import org.robolectric.annotation.Config
+import java.util.concurrent.TimeUnit
 
 // Exercise the actual request/response callbacks without opening a socket
 // or provisioning a credential on a test machine.
@@ -154,6 +158,110 @@ class NativeProtocolTest {
             } finally {
                 controller.destroy()
             }
+        }
+    }
+
+    @Test fun monitorReconnectsAndClearsThePreviousDesktopsNotificationsWhenSwitching() {
+        val prefs = model.keys.prefs
+        val nextOrigin = "https://other.tail.ts.net:443"
+        val attempts = mutableListOf<Pair<String, WebSocketListener>>()
+        val wire = TestSocket()
+        var cancelled = 0
+        val socket = object : WebSocket by wire {
+            override fun cancel() { cancelled++ }
+        }
+        val service = AlertService { _, _, policy, listener ->
+            attempts.add(policy.origin to listener)
+            socket
+        }
+        val controller = ServiceController.of(service, Intent()).create()
+        val manager = service.getSystemService(NotificationManager::class.java)
+        val main = shadowOf(Looper.getMainLooper())
+        val alert = obj("id" to "same-id", "generation" to "v1", "kind" to "review")
+        fun start(address: String) {
+            prefs.edit().putString("monitor", address).apply()
+            assertEquals(Service.START_STICKY, service.onStartCommand(null, 0, 1))
+        }
+        fun snapshot(listener: WebSocketListener, vararg rows: JSONObject) {
+            listener.onMessage(socket, obj("event" to "alerts:snapshot", "items" to JSONArray(rows.toList())).toString())
+            main.idle()
+        }
+        fun alerts() = manager.activeNotifications.filter { it.id != 1 }
+        try {
+            start(origin)
+            val first = attempts.single().second
+            first.onMessage(socket, "invalid JSON")
+            first.onMessage(socket, obj("event" to "alerts:snapshot").toString())
+            first.onMessage(socket, obj("event" to "inventory:updated", "items" to JSONArray().put(alert)).toString())
+            main.idle()
+            assertFalse(prefs.contains("baseline.$origin"))
+            snapshot(first)
+            snapshot(first, alert)
+            assertEquals(origin, shadowOf(alerts().single().notification.contentIntent).savedIntent.getStringExtra("origin"))
+            first.onFailure(socket, java.io.IOException("lost network"), null)
+            main.idle()
+            main.idleFor(1000, TimeUnit.MILLISECONDS)
+            assertEquals(listOf(origin, origin), attempts.map { it.first })
+            snapshot(attempts.last().second, alert)
+            assertEquals(1, alerts().size)
+
+            start(nextOrigin)
+            assertEquals(nextOrigin, attempts.last().first)
+            assertTrue(cancelled > 0)
+            assertTrue(alerts().isEmpty())
+            snapshot(first, alert)
+            assertTrue(alerts().isEmpty())
+            snapshot(attempts.last().second)
+            snapshot(attempts.last().second, alert)
+            assertEquals(nextOrigin, shadowOf(alerts().single().notification.contentIntent).savedIntent.getStringExtra("origin"))
+
+            prefs.edit().putString("device.$nextOrigin", "fixture").apply()
+            attempts.last().second.onClosing(socket, 4001, "revoked")
+            main.idle()
+            main.idleFor(60, TimeUnit.SECONDS)
+            assertEquals(3, attempts.size)
+            assertFalse(prefs.contains("device.$nextOrigin"))
+            assertFalse(prefs.contains("monitor"))
+            assertTrue(manager.activeNotifications.isEmpty())
+            assertTrue(wire.sent.isEmpty())
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test fun monitorWaitsForVpnAndBackingOffDoesNotCreateAPollingSocket() {
+        val prefs = model.keys.prefs
+        val address = "http://100.64.0.1:43127"
+        val main = shadowOf(Looper.getMainLooper())
+        val wire = TestSocket()
+        var attempts = 0
+        val service = AlertService { _, _, policy, _ ->
+            assertEquals(address, policy.origin)
+            if (++attempts < 3) throw VpnRequired()
+            wire
+        }
+        val controller = ServiceController.of(service, Intent()).create()
+        val manager = service.getSystemService(NotificationManager::class.java)
+        try {
+            prefs.edit().putString("monitor", address).putString("device.$address", "fixture").apply()
+            assertEquals(Service.START_STICKY, service.onStartCommand(null, 0, 1))
+            assertEquals("Waiting for Tailscale…", manager.activeNotifications.single().notification.extras.getCharSequence(Notification.EXTRA_TEXT))
+            main.idleFor(999, TimeUnit.MILLISECONDS)
+            assertEquals(1, attempts)
+            main.idleFor(1, TimeUnit.MILLISECONDS)
+            assertEquals(2, attempts)
+            main.idleFor(1999, TimeUnit.MILLISECONDS)
+            assertEquals(2, attempts)
+            main.idleFor(1, TimeUnit.MILLISECONDS)
+            assertEquals(3, attempts)
+            assertEquals("fixture", prefs.getString("device.$address", null))
+            assertTrue(wire.sent.isEmpty())
+            assertEquals(Service.START_NOT_STICKY, service.onStartCommand(Intent().setAction("stop"), 0, 2))
+            main.idleFor(60, TimeUnit.SECONDS)
+            assertEquals(3, attempts)
+            assertFalse(prefs.contains("monitor"))
+        } finally {
+            controller.destroy()
         }
     }
 
