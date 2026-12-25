@@ -143,9 +143,13 @@ class AlertService : Service() {
         delta.resolved.forEach { manager.cancel(it, 2) }
         val previousSummary = keys.prefs.getStringSet("summary.$origin", emptySet()).orEmpty().intersect(rows.keys)
         val summary = if (delta.raised.size > 1) previousSummary + delta.raised else previousSummary
-        if (summary.isEmpty()) manager.cancel(3)
+        val kinds = summary.map { rows.getValue(it).optString("kind") }.toSet()
+        val summaryChannel = listOf("review", "failure", "input", "completion").firstOrNull { channel ->
+            channel in kinds && manager.getNotificationChannel(channel)?.importance?.let { it > NotificationManager.IMPORTANCE_NONE } == true
+        }
+        if (summaryChannel == null) manager.cancel(3)
         else if (delta.raised.size > 1 || delta.resolved.isNotEmpty()) {
-            manager.notify(3, builder("input").setContentText("Pending updates · " + summary.size)
+            manager.notify(3, builder(summaryChannel).setContentText("Pending updates · " + summary.size)
                 .setContentIntent(tap("summary", "inbox")).setAutoCancel(true).build())
         }
         if (delta.raised.size == 1) {

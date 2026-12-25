@@ -1,6 +1,7 @@
 package com.agentc2.companion
 
 import androidx.compose.ui.test.*
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
 import org.json.JSONArray
@@ -86,6 +87,28 @@ class NativeScreenTest {
         }
         reply("flash:decide", obj())
         compose.onNodeWithText("deny").assertDoesNotExist()
+    }
+
+    @Test fun terminalResizeUsesTheMeasuredPhoneViewport() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.selected = obj("id" to "alpha", "key" to "build/tmux:alpha", "hostId" to "build", "title" to "Terminal fixture")
+            model.handle = "observed-terminal"
+            model.control = true
+            model.transcript = "Terminal ready"
+            attachSocket(model)
+        }
+        compose.onNodeWithText("Tools").performClick()
+        compose.onNodeWithText("Resize").performScrollTo().assertIsEnabled()
+            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.runOnIdle {
+            val resize = wire.sent.single { it.getString("method") == "terminal:resize" }.getJSONArray("args")
+            assertEquals("observed-terminal", resize.getString(0))
+            assertTrue(resize.getInt(1) in 20..400 && resize.getInt(2) in 3..150)
+            assertTrue(resize.getInt(1) != 48 || resize.getInt(2) != 24)
+        }
+        capture("terminal-resize")
     }
 
     @Test fun chatQuestionRequiresConfirmationAndPreservesRequestIdentity() {

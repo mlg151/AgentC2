@@ -61,6 +61,7 @@ internal class CompanionModel(
     }
     private var sequence = 0L
     private var vt = TerminalScreen()
+    private var terminalSize = 80 to 24
     private var gateway: Gateway? = null
     private var socket: WebSocket? = null
     private var epoch = 0
@@ -320,7 +321,16 @@ internal class CompanionModel(
                     transcript = vt.render()
                 } else if (next > sequence) ready()
             }
-            "terminal:state", "chat:state" -> if (handle.isNotEmpty() && value.optString("id") == handle) control = value.optBoolean("canControl")
+            "terminal:state", "chat:state" -> if (handle.isNotEmpty() && value.optString("id") == handle) {
+                control = value.optBoolean("canControl")
+                if (packet.optString("event") == "terminal:state") {
+                    val current = reportedTerminalSize(value)
+                    if (current != terminalSize) {
+                        terminalSize = current
+                        ready()
+                    }
+                }
+            }
             "terminal:exit" -> if (value.optString("id") == handle) { detach(); refresh() }
             "chat:events" -> if (value.optString("id") == handle && handle.isNotEmpty()) page(value)
             else -> {
@@ -429,6 +439,7 @@ internal class CompanionModel(
         receipt = ""
         forgettableReceipt = ""
         sequence = 0
+        terminalSize = 80 to 24
     }
 
     fun open(row: JSONObject) {
@@ -455,10 +466,23 @@ internal class CompanionModel(
             if (chat) page(packet) else {
                 if (packet.optLong("sequence") < sequence) return@call
                 sequence = packet.optLong("sequence")
-                vt = TerminalScreen(state?.optInt("cols")?.coerceIn(20, 400) ?: 80, state?.optInt("rows")?.coerceIn(3, 150) ?: 24)
+                terminalSize = reportedTerminalSize(state)
+                vt = TerminalScreen(terminalSize.first, terminalSize.second)
                 vt.write(packet.optString("text"))
                 transcript = vt.render()
             }
+        }
+    }
+
+    private fun reportedTerminalSize(state: JSONObject?): Pair<Int, Int> {
+        val columns = state?.optInt("cols")?.takeIf { it > 0 }?.coerceIn(20, 400) ?: terminalSize.first
+        val lines = state?.optInt("rows")?.takeIf { it > 0 }?.coerceIn(3, 150) ?: terminalSize.second
+        return columns to lines
+    }
+
+    fun resizeTerminal(columns: Int, lines: Int) {
+        if (connected && control && handle.isNotEmpty() && !chat) {
+            call("terminal:resize", handle, columns.coerceIn(20, 400), lines.coerceIn(3, 150))
         }
     }
 

@@ -20,8 +20,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.*
@@ -255,6 +260,11 @@ private fun Session(m: CompanionModel) {
     var extra by rememberSaveable { mutableStateOf(false) }
     var rename by rememberSaveable { mutableStateOf(row.optString("title")) }
     var model by rememberSaveable { mutableStateOf("") }
+    var terminalViewport by remember { mutableStateOf(IntSize.Zero) }
+    val terminalStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp, lineHeight = 16.sp)
+    val terminalText = rememberTextMeasurer()
+    val cellWidth = terminalText.measure("M", style = terminalStyle).size.width.coerceAtLeast(1)
+    val cellHeight = with(LocalDensity.current) { terminalStyle.lineHeight.roundToPx().coerceAtLeast(1) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val image = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -283,7 +293,9 @@ private fun Session(m: CompanionModel) {
                 Action("Rename") { m.call("session:rename", m.current, rename) { m.refresh() } }
                 if (!m.chat) {
                     Action("History") { m.call("terminal:history", id) { m.detail = (it as? JSONObject)?.optString("text").orEmpty() } }
-                    Action("Resize", m.control) { m.call("terminal:resize", id, 48, 24) }
+                    Action("Resize", m.control && m.connected && id.isNotEmpty() && terminalViewport != IntSize.Zero) {
+                        m.resizeTerminal(terminalViewport.width / cellWidth, terminalViewport.height / cellHeight)
+                    }
                     Action("PNG", m.control && m.supports("image:upload")) { image.launch("image/png") }
                 }
                 Action("Interrupt", m.control) {
@@ -303,9 +315,11 @@ private fun Session(m: CompanionModel) {
         }
         val scroll = rememberScrollState()
         LaunchedEffect(m.transcript) { if (scroll.maxValue - scroll.value < 180) scroll.scrollTo(scroll.maxValue) }
-        SelectionContainer(Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll)) {
-            if (m.chat) Text(remember(m.transcript) { chatText(m.transcript) }) else Text(m.transcript, Modifier.horizontalScroll(rememberScrollState()),
-                fontFamily = FontFamily.Monospace, fontSize = 13.sp, lineHeight = 16.sp, softWrap = false)
+        Box(Modifier.weight(1f).fillMaxWidth().onSizeChanged { terminalViewport = it }) {
+            SelectionContainer(Modifier.fillMaxSize().verticalScroll(scroll)) {
+                if (m.chat) Text(remember(m.transcript) { chatText(m.transcript) }) else Text(m.transcript, Modifier.horizontalScroll(rememberScrollState()),
+                    style = terminalStyle, softWrap = false)
+            }
         }
         if (id.isNotEmpty() && m.unresolved) {
             Action("Check command receipt", m.connected && !m.busy) { m.checkReceipt() }

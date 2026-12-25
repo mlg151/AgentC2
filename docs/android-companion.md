@@ -20,6 +20,8 @@ Open **Attention** and choose **Enable live alerts** to allow notifications and 
 
 In an open terminal, choose **Tools → Flash Traffic** to see pending requests for that exact host and terminal. Take control before deciding. On a managed worktree choose **Send SitRep**, select the destination, and enter the objective and summary. A different host needs an absolute path to its primary checkout. Review the patch, destination and gated permissions before confirming. Run verification commands on the desktop. A changed, incompatible or truncated patch requires further review.
 
+After taking control of a terminal, choose **Tools → Resize** to fit it to the phone’s current terminal area. Observer views redraw when the controller changes the terminal size.
+
 Open **CENTCOM** to review evidence and the current authority. A notification opens the refreshed review after unlock. A changed or missing target returns to the list. Confirm decisions inside the app. The desktop validates the revision and target before it sends input. Only the exact reviewed set is eligible for a bulk decision.
 
 ## Isolated development previews

@@ -186,10 +186,16 @@ class NativeProtocolTest {
             snapshot("input-1", "$kind-2")
             assertTrue(active().isEmpty())
         }
+        manager.getNotificationChannel("input").let {
+            it.importance = NotificationManager.IMPORTANCE_NONE
+            manager.createNotificationChannel(it)
+        }
         snapshot("review-3", "failure-4")
         assertEquals(3, active().single().id)
-        snapshot("review-3")
+        assertEquals("review", active().single().notification.channelId)
+        snapshot("failure-4")
         assertEquals(3, active().single().id)
+        assertEquals("failure", active().single().notification.channelId)
         snapshot()
         assertTrue(active().isEmpty())
         snapshot("completion-5")
@@ -221,6 +227,27 @@ class NativeProtocolTest {
         model.receive(obj("event" to "terminal:exit", "value" to obj("id" to "active")))
         assertFalse(model.control)
         assertEquals("", model.handle)
+    }
+
+    @Test fun terminalGeometryChangesRefreshTheSnapshotForTheCurrentObserver() {
+        val wire = attachSocket(model)
+        model.open(obj("key" to "desk/tmux:alpha", "hostId" to "desk", "id" to "alpha"))
+        wire.reply(model, "terminal:open", "current-terminal")
+        wire.reply(model, "terminal:ready", obj("text" to "Before resize", "sequence" to 3,
+            "state" to obj("cols" to 80, "rows" to 24, "canControl" to false)))
+        fun state(handle: String) = model.receive(obj("event" to "terminal:state", "value" to obj(
+            "id" to handle, "cols" to 40, "rows" to 14, "canControl" to false)))
+        state("unrelated-terminal")
+        assertTrue(wire.sent.isEmpty())
+        state("current-terminal")
+        state("current-terminal")
+        val request = wire.sent.single()
+        assertEquals("terminal:ready", request.getString("method"))
+        assertEquals("current-terminal", request.getJSONArray("args").getString(0))
+        wire.reply(model, "terminal:ready", obj("text" to "After resize", "sequence" to 4,
+            "state" to obj("cols" to 40, "rows" to 14, "canControl" to false)))
+        assertEquals("After resize", model.transcript)
+        assertFalse(model.control)
     }
 
     @Test fun staleOrForeignChatFramesCannotUndoNewerState() {
