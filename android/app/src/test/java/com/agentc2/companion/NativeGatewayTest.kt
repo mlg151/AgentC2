@@ -38,6 +38,20 @@ class NativeGatewayTest {
         error("Expected connection transition did not occur")
     }
 
+    @Test fun productionHttpGatewayKeepsCredentialsOffTheDefaultNetworkWithoutVpn() {
+        val app = RuntimeEnvironment.getApplication()
+        val origin = "http://100.64.0.1:43127"
+        credentials.save(origin, "agenthq-tailnet=fixture")
+        val invited = Gateway(credentials, ConnectionPolicy.parse("$origin/#pair=fixture")!!, app)
+        assertThrows(VpnRequired::class.java) { invited.pair() }
+        val saved = Gateway(credentials, ConnectionPolicy.parse(origin)!!, app)
+        val listener = object : WebSocketListener() {}
+        assertThrows(VpnRequired::class.java) { saved.socket(listener) }
+        assertThrows(VpnRequired::class.java) { saved.socket(listener, true) }
+        assertThrows(VpnRequired::class.java) { saved.logout() }
+        assertEquals("agenthq-tailnet=fixture", credentials.read(origin))
+    }
+
     @Test fun failedUpgradeDoesNotForgetTheSavedDesktop() {
         MockWebServer().use { server ->
             server.start()

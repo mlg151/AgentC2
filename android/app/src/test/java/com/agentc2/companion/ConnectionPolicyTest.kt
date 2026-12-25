@@ -25,4 +25,11 @@ class ConnectionPolicyTest {
         assertFalse(c.contains("https://user@desktop.tail.ts.net/"))
         assertFalse(c.contains("not a URI"))
     }
+
+    @Test fun tailnetOriginsCanonicalizeDnsAndSchemeCaseWithoutChangingTheInvitation() {
+        val policy = ConnectionPolicy.parse("HTTPS://Desktop.Tail.TS.NET/companion.html#pair=AbC123")
+        assertEquals("https://desktop.tail.ts.net:443", policy?.origin)
+        assertEquals("https://desktop.tail.ts.net:443/companion.html#pair=AbC123", policy?.url)
+        assertTrue(policy!!.contains("https://DESKTOP.TAIL.TS.NET/path"))
+    }
 }

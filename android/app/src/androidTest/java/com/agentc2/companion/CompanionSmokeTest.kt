@@ -22,15 +22,17 @@ class CompanionSmokeTest {
                 super.getSharedPreferences("pairing-test-$name", mode)
         }
         val origin = "https://fixture.tail.ts.net:443"
+        val deployedOrigin = "https://Fixture.Tail.ts.net:443"
         val other = "https://other.tail.ts.net:443"
         val first = Pairings(context)
         first.prefs.edit().clear().commit()
         try {
             assertNull(first.read(origin))
-            first.save(origin, "fixture-cookie")
+            first.save(deployedOrigin, "fixture-cookie")
             val restored = Pairings(context)
             assertEquals("fixture-cookie", restored.read(origin))
-            val stored = requireNotNull(restored.prefs.getString("device.$origin", null))
+            assertTrue(restored.hasCredential(origin))
+            val stored = requireNotNull(restored.prefs.getString("device.$deployedOrigin", null))
             assertNotEquals("fixture-cookie", stored)
             restored.prefs.edit().putString("device.$other", stored).commit()
             assertNull(restored.read(other))
@@ -39,6 +41,7 @@ class CompanionSmokeTest {
                 .putString("summary.$origin", "pending").putLong("sync.$origin", 1L).commit()
             restored.forget(origin)
             assertNull(first.read(origin))
+            assertFalse(first.prefs.contains("device.$deployedOrigin"))
             assertEquals("other-cookie", first.read(other))
             for (prefix in listOf("baseline", "summary", "sync")) {
                 assertFalse(first.prefs.contains("$prefix.$origin"))

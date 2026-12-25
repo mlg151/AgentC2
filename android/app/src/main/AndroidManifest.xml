@@ -1,9 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
-    <application android:theme="@android:style/Theme.Material.NoActionBar" android:label="AgentC2 Companion" android:icon="@drawable/ic_companion" android:allowBackup="false" android:usesCleartextTraffic="true" android:supportsRtl="true">
+    <application android:theme="@android:style/Theme.Material.NoActionBar" android:label="AgentC2 Companion" android:icon="@drawable/ic_companion" android:allowBackup="false" android:dataExtractionRules="@xml/backup_rules" android:usesCleartextTraffic="true" android:supportsRtl="true">
         <service android:name=".AlertService" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User-enabled receive-only review and session alerts over an authenticated private socket to their desktop. No cloud relay. Stoppable from the notification." />
         </service>

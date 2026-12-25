@@ -1,6 +1,8 @@
 package com.agentc2.companion
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -9,6 +11,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.Proxy
 import java.security.KeyStore
 import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
@@ -32,6 +35,17 @@ internal class Pairings(context: Context) : DeviceCredentials {
     // Keep the Activity's original address book. Browser cookies have no
     // reliable device/origin binding and must be replaced by a fresh invite.
     val prefs = context.getSharedPreferences("MainActivity", Context.MODE_PRIVATE)
+    private fun addressesFor(origin: String): List<String> = prefs.getStringSet("origins", emptySet()).orEmpty()
+        .filter { ConnectionPolicy.parse(it)?.origin == origin }
+
+    fun knows(origin: String): Boolean = addressesFor(origin).isNotEmpty()
+
+    private fun credentialOrigin(origin: String): String? {
+        if (prefs.contains("device.$origin")) return origin
+        return addressesFor(origin).singleOrNull { prefs.contains("device.$it") }
+    }
+
+    fun hasCredential(origin: String): Boolean = credentialOrigin(origin) != null
     private fun key(): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         val alias = "agentc2.device"
@@ -53,15 +67,19 @@ internal class Pairings(context: Context) : DeviceCredentials {
             .putString("origin", origin).commit())
     }
     override fun read(origin: String): String? = runCatching {
-        val bytes = Base64.decode(prefs.getString("device.$origin", null) ?: return null, Base64.NO_WRAP)
+        val storedOrigin = credentialOrigin(origin) ?: return null
+        val bytes = Base64.decode(prefs.getString("device.$storedOrigin", null) ?: return null, Base64.NO_WRAP)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes, 0, 12))
-        cipher.updateAAD(origin.toByteArray())
+        cipher.updateAAD(storedOrigin.toByteArray())
         String(cipher.doFinal(bytes, 12, bytes.size - 12))
     }.getOrNull()
     override fun forget(origin: String) {
-        prefs.edit().remove("device.$origin").remove("baseline.$origin")
-            .remove("summary.$origin").remove("sync.$origin").apply()
+        val changes = prefs.edit()
+        for (address in addressesFor(origin) + origin) {
+            for (prefix in listOf("device", "baseline", "summary", "sync")) changes.remove("$prefix.$address")
+        }
+        changes.apply()
     }
 }
 
@@ -80,11 +98,18 @@ internal class CompanionSocketListener(
     }
 }
 
-internal class Gateway(
+internal class VpnRequired : IllegalStateException("Connect Tailscale before using an HTTP desktop address.")
+
+internal class Gateway private constructor(
     private val pairings: DeviceCredentials,
     val policy: ConnectionPolicy,
-    private val client: OkHttpClient = sharedClient
+    private val clientForRequest: () -> OkHttpClient
 ) {
+    constructor(pairings: DeviceCredentials, policy: ConnectionPolicy, client: OkHttpClient) :
+        this(pairings, policy, { client })
+    constructor(pairings: DeviceCredentials, policy: ConnectionPolicy, context: Context) :
+        this(pairings, policy, { routedClient(context, policy) })
+
     val origin = policy.origin
     private val wireOrigin = origin.removeSuffix(if (origin.startsWith("https://")) ":443" else ":80")
     private fun request(path: String, credential: String? = null): Request.Builder {
@@ -99,7 +124,7 @@ internal class Gateway(
         }
         val json = obj("token" to token, "name" to "Android Companion")
         val request = request("pair").post(json.toString().toRequestBody("application/json".toMediaType())).build()
-        client.newCall(request).execute().use { response ->
+        clientForRequest().newCall(request).execute().use { response ->
             check(response.isSuccessful) { "Pairing failed. Request a new invitation." }
             val expected = if (origin.startsWith("https://")) "__Host-agenthq=" else "agenthq-tailnet="
             val cookie = response.headers("Set-Cookie").map { it.substringBefore(';') }.single { it.startsWith(expected) }
@@ -109,12 +134,12 @@ internal class Gateway(
     }
     fun socket(listener: WebSocketListener, alerts: Boolean = false): WebSocket {
         val cookie = requireNotNull(pairings.read(origin)) { "Pair this device again." }
-        return client.newWebSocket(request(if (alerts) "alerts" else "socket", cookie).build(), listener)
+        return clientForRequest().newWebSocket(request(if (alerts) "alerts" else "socket", cookie).build(), listener)
     }
     fun logout() {
         val cookie = pairings.read(origin) ?: return
         val post = request("logout", cookie).post("{}".toRequestBody("application/json".toMediaType())).build()
-        client.newCall(post).execute().use {
+        clientForRequest().newCall(post).execute().use {
             check(it.isSuccessful || it.code == 401) { "Desktop unreachable. Revoke this device on the desktop." }
         }
         pairings.forget(origin)
@@ -122,5 +147,21 @@ internal class Gateway(
     companion object {
         private val sharedClient = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
             .retryOnConnectionFailure(false).pingInterval(20, TimeUnit.SECONDS).build()
+
+        private fun routedClient(context: Context, policy: ConnectionPolicy): OkHttpClient {
+            if (policy.origin.startsWith("https://")) return sharedClient
+            val connectivity = context.getSystemService(ConnectivityManager::class.java)
+            val network = connectivity.activeNetwork ?: throw VpnRequired()
+            if (connectivity.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true) {
+                throw VpnRequired()
+            }
+            return sharedClient.newBuilder()
+                .proxy(Proxy.NO_PROXY)
+                .socketFactory(network.socketFactory)
+                .dns(object : Dns {
+                    override fun lookup(hostname: String) = network.getAllByName(hostname).toList()
+                })
+                .build()
+        }
     }
 }

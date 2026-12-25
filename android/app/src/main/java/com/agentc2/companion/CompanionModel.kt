@@ -23,8 +23,8 @@ internal class CompanionModel(
     savedState: SavedStateHandle? = null,
     private val gatewayFor: (DeviceCredentials, ConnectionPolicy) -> Gateway
 ) : AndroidViewModel(app) {
-    constructor(app: Application) : this(app, null, { keys, policy -> Gateway(keys, policy) })
-    constructor(app: Application, savedState: SavedStateHandle) : this(app, savedState, { keys, policy -> Gateway(keys, policy) })
+    constructor(app: Application) : this(app, null, { keys, policy -> Gateway(keys, policy, app) })
+    constructor(app: Application, savedState: SavedStateHandle) : this(app, savedState, { keys, policy -> Gateway(keys, policy, app) })
 
     private val restoredScreen = savedState?.get<Bundle>("companion-screen")
     private var restoredSession = restoredScreen?.getBundle("session")
@@ -51,7 +51,9 @@ internal class CompanionModel(
     var busy by mutableStateOf(false)
     var alert by mutableStateOf("")
     private var monitoredOrigin by mutableStateOf(keys.prefs.getString("monitor", null))
-    val monitoring get() = monitoredOrigin?.let { it == ConnectionPolicy.parse(address)?.origin } == true
+    val monitoring get() = ConnectionPolicy.parse(address)?.origin?.let { origin ->
+        monitoredOrigin?.let { ConnectionPolicy.parse(it)?.origin } == origin
+    } == true
     val drafts = mutableStateMapOf<String, String>().apply {
         restoredScreen?.getBundle("drafts")?.let { savedDrafts ->
             savedDrafts.keySet().forEach { key -> savedDrafts.getString(key)?.let { put(key, it) } }
@@ -144,6 +146,8 @@ internal class CompanionModel(
                 if (foreground) openControl(next)
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (offline: VpnRequired) {
+                if (attempt == epoch) status = offline.message.orEmpty()
             } catch (_: Exception) {
                 if (attempt == epoch) status = "Check Tailscale and the desktop. A fresh pairing link may be needed."
             }
@@ -164,6 +168,9 @@ internal class CompanionModel(
         )
         try {
             socket = next.socket(listener)
+        } catch (offline: VpnRequired) {
+            lost(next, false)
+            if (foreground) status = offline.message.orEmpty()
         } catch (_: Exception) {
             lost(next, false)
         }
@@ -200,7 +207,7 @@ internal class CompanionModel(
     private fun forgetDesktop(origin: String) {
         gateway = null
         keys.forget(origin)
-        if (keys.prefs.getString("monitor", null) == origin) monitor(false)
+        if (keys.prefs.getString("monitor", null)?.let { ConnectionPolicy.parse(it)?.origin } == origin) monitor(false)
         clearDesktop()
         drafts.keys.removeAll { it.startsWith("$origin/") }
         status = "Device disconnected. Pair again from Remote access."
@@ -231,7 +238,7 @@ internal class CompanionModel(
             openControl(current)
         } else {
             val saved = ConnectionPolicy.parse(address)?.origin ?: return
-            if (keys.prefs.contains("device.$saved")) connect(saved)
+            if (keys.hasCredential(saved)) connect(saved)
         }
     }
 
@@ -380,9 +387,9 @@ internal class CompanionModel(
     }
 
     fun route(intent: Intent) {
-        val target = intent.getStringExtra("origin") ?: return
+        val target = intent.getStringExtra("origin")?.let { ConnectionPolicy.parse(it)?.origin } ?: return
         // Notification intents never supply a new pairing, grant or command.
-        if (target !in keys.prefs.getStringSet("origins", emptySet()).orEmpty()) return
+        if (!keys.knows(target)) return
         val current = gateway?.origin ?: ConnectionPolicy.parse(address)?.origin
         val switching = target != current
         val pendingAlert = intent.getStringExtra("alert").orEmpty()
@@ -392,7 +399,7 @@ internal class CompanionModel(
             }
             return
         }
-        if (switching && !keys.prefs.contains("device.$target")) {
+        if (switching && !keys.hasCredential(target)) {
             status = "Pair with the desktop that sent this alert."
             return
         }

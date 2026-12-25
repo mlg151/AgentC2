@@ -8,6 +8,8 @@ Verify the APK checksum and signing certificate against the release evidence. A 
 
 Saved desktop addresses survive the transition. A fresh link is required when the old browser cookie cannot be verified as a native device credential. **Forget this device** requests server logout. If the desktop is unavailable, revoke the phone in **Remote access**.
 
+For HTTP desktop addresses, connect Tailscale on the phone first. The companion binds HTTP pairing, control and alert connections to the active Android VPN. It pauses those connections if the VPN drops. Pair the new device separately after a device-to-device transfer.
+
 ## Phone workflows
 
 Open **Sessions** to filter by name, host, provider, project or pin. Verify the host before taking control. Back and Detach release only the view. Check the command receipt after a disconnect. A draft or an unanswered request does not prove delivery. Review the roster before repeating a launch. **Tools** shows the operations available from the connected desktop. Some workflows still require the desktop.

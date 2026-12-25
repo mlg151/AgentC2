@@ -55,7 +55,7 @@ class AlertService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val saved = keys.prefs.getString("monitor", null)
+        val saved = keys.prefs.getString("monitor", null)?.let { ConnectionPolicy.parse(it)?.origin }
         if (intent?.action == "stop" || saved.isNullOrBlank() || !manager.areNotificationsEnabled()) {
             // The system may have accepted a foreground start before the user
             // turned monitoring off or revoked notification permission.
@@ -111,14 +111,26 @@ class AlertService : Service() {
                         keys.forget(origin)
                         end()
                     } else {
-                        manager.notify(1, status("Disconnected · retrying"))
-                        handler.postDelayed({ connect() }, backoff)
-                        backoff = (backoff * 2).coerceAtMost(60000L)
+                        retry("Disconnected · retrying")
                     }
                 }
             }
         )
-        active = runCatching { Gateway(keys, policy).socket(listener, true) }.getOrElse { end(); null }
+        active = try {
+            Gateway(keys, policy, applicationContext).socket(listener, true)
+        } catch (_: VpnRequired) {
+            retry("Waiting for Tailscale…")
+            null
+        } catch (_: Exception) {
+            end()
+            null
+        }
+    }
+
+    private fun retry(text: String) {
+        manager.notify(1, status(text))
+        handler.postDelayed({ connect() }, backoff)
+        backoff = (backoff * 2).coerceAtMost(60000L)
     }
 
     internal fun sync(snapshot: JSONObject) {
