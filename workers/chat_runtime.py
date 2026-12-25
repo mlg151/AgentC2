@@ -10,6 +10,7 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import tempfile
 import urllib.request
 import venv
 
@@ -35,8 +36,25 @@ def runtime_python(root):
         fcntl.flock(lock, fcntl.LOCK_EX)
         private_directory(location)
         executable = location / "bin" / "python"
-        if not (location / "pyvenv.cfg").is_file() or not executable.exists():
-            venv.EnvBuilder(with_pip=False).create(location)
+        if not (location / "pyvenv.cfg").is_file() or not executable.parent.is_dir():
+            venv.EnvBuilder(with_pip=False, symlinks=True).create(location)
+        # A copied interpreter can lose access to shared libraries next to its
+        # original executable. Keep any installed packages and repair only the
+        # entry point when an existing copy cannot start.
+        repair = not executable.is_file()
+        if not repair and not executable.is_symlink():
+            try:
+                check = subprocess.run([executable, "-I", "-c", "import sqlite3"],
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, timeout=10)
+                repair = check.returncode != 0
+            except OSError:
+                repair = True
+        if repair:
+            with tempfile.TemporaryDirectory(prefix=".python-link-", dir=location) as temporary:
+                link = Path(temporary) / "python"
+                link.symlink_to(sys._base_executable)
+                os.replace(link, executable)
         return str(executable)
 
 

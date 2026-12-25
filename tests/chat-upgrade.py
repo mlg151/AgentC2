@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT / "workers"))
 from chat_journal import Journal
 from chat_remote import CHAT_WORKER_FILES, chat_remote
 from chat_protocol import CONTRACT
+from chat_runtime import runtime_python
 
 
 def load(name, path):
@@ -74,6 +75,25 @@ class JournalUpgradeTests(unittest.TestCase):
                 self.assertEqual(journal.history(active), expected["active"]["history"])
             finally:
                 journal.close()
+
+
+class RuntimeUpgradeTests(unittest.TestCase):
+    def test_existing_private_runtime_repairs_an_unusable_copied_python(self):
+        with tempfile.TemporaryDirectory(prefix="a2-runtime-upgrade-") as directory:
+            executable = Path(runtime_python(directory))
+            runtime = executable.parent.parent
+            installed = runtime / "existing-sdk-marker"
+            installed.write_text("keep", encoding="utf-8")
+            # Old environments could have a copied binary whose shared Python
+            # library is only discoverable from the original installation.
+            executable.unlink()
+            executable.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
+            executable.chmod(0o700)
+            self.assertEqual(Path(runtime_python(directory)), executable)
+            check = subprocess.run([executable, "-I", "-c", "import sqlite3, sys; print(sys.prefix)"],
+                                   text=True, capture_output=True, check=True, timeout=10)
+            self.assertEqual(Path(check.stdout.strip()), runtime)
+            self.assertEqual(installed.read_text(encoding="utf-8"), "keep")
 
 
 class UpgradeTests(unittest.TestCase):
