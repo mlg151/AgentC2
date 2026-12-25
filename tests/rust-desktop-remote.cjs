@@ -467,6 +467,16 @@ for label, role, action in json.loads(sys.argv[2]):
         assert.equal(page.url(), url);
         assert.match(await page.title(), /AgentC2/);
         await page.getByRole('button', { name: 'Tools', exact: true }).click();
+        await page.getByRole('button', { name: 'Search history', exact: true }).click();
+        const history = page.getByRole('dialog', { name: 'Search session history' });
+        const historyHost = history.getByRole('combobox', { name: 'Host', exact: true });
+        if (await historyHost.count()) await historyHost.selectOption('local');
+        await history.getByLabel('Search retained history').fill('terminal ready');
+        await history.getByRole('button', { name: 'Search', exact: true }).click();
+        await history.getByRole('button', { name: /Local fixture.*TERMINAL READY/ }).first().waitFor();
+        await page.screenshot({ path: path.join(evidence, 'production-phone-history-search.png') });
+        await history.getByRole('button', { name: 'Close history search' }).click();
+        await page.getByRole('button', { name: 'Tools', exact: true }).click();
         await page.getByRole('button', { name: 'OpOrders', exact: true }).click();
         const policies = page.getByRole('dialog', { name: 'OpOrders' });
         await policies.getByRole('button', { name: 'Preview remote changes' }).click();
@@ -1125,6 +1135,18 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http:
       assert.match((await reply('terminal:previews', [[terminalKey, terminalKey]])).error, /unique units/);
       assert.equal(tmux('display-message', '-p', '-t', terminalId, '#{window_width}x#{window_height}'), originalSize);
       console.log('PASS Overwatch reads host-scoped snapshots without attaching or resizing');
+      assert.ok(connected.capabilities.includes('terminal:search'), 'The production gateway must advertise retained history search');
+      const historySearch = await rpc('terminal:search', ['terminal ready', [...previewKeys, terminalKey]]);
+      assert.equal(historySearch.total, previewKeys.length);
+      assert.equal(historySearch.searched, previewKeys.length - 1);
+      assert.deepEqual(historySearch.errors, [unconfiguredKey]);
+      assert.match(historySearch.matches.find(({ key }) => key === terminalKey)?.excerpt ?? '', /^TERMINAL READY/);
+      if (sshTarget) {
+        assert.match(historySearch.matches.find(({ key }) => key === remoteKeys[0])?.excerpt ?? '', /^SSH TERMINAL READY/);
+      }
+      assert.match((await reply('terminal:search', ['ab', [terminalKey]])).error, /3–200 characters/);
+      assert.equal(tmux('display-message', '-p', '-t', terminalId, '#{window_width}x#{window_height}'), originalSize);
+      console.log('PASS paired phone searches retained, host-scoped history without attaching or resizing');
       const open = [terminalName, 90, 25, 'local'];
       assert.ok((await reply('terminal:open', [terminalName, 90, 25, 'paused'])).error);
       const handle = await rpc('terminal:open', open);

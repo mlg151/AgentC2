@@ -37,17 +37,46 @@ impl TerminalHistory {
         identity: &TmuxIdentity,
         home: &Path,
     ) -> io::Result<String> {
-        let guarded = identity.guard(&["capture-pane", "-p", "-J", "-S", "0"]);
+        Self::read_bound(route, identity, home, "0", 64 * 1024, 4096)
+            .await
+            .map(|capture| capture.text)
+    }
+
+    pub(crate) async fn capture_bound_history(
+        route: Route<'_>,
+        identity: &TmuxIdentity,
+        home: &Path,
+    ) -> io::Result<RetainedHistory> {
+        Self::read_bound(
+            route,
+            identity,
+            home,
+            "-50000",
+            MAX_CAPTURE_BYTES,
+            MAX_HISTORY_CHARS,
+        )
+        .await
+    }
+
+    async fn read_bound(
+        route: Route<'_>,
+        identity: &TmuxIdentity,
+        home: &Path,
+        start: &str,
+        bytes_limit: u64,
+        chars_limit: usize,
+    ) -> io::Result<RetainedHistory> {
+        let guarded = identity.guard(&["capture-pane", "-p", "-J", "-S", start]);
         let command = tmux_command(route, home, false, &guarded.each_ref().map(String::as_str))?;
-        let bytes = timeout(Duration::from_secs(4), read_tmux(&command, 64 * 1024))
+        let bytes = timeout(Duration::from_secs(4), read_tmux(&command, bytes_limit))
             .await
             .map_err(|_| {
-                io::Error::new(io::ErrorKind::TimedOut, "Terminal snapshot timed out")
+                io::Error::new(io::ErrorKind::TimedOut, "Terminal output capture timed out")
             })??;
         if bytes.is_empty() {
             return Err(io::Error::other("Terminal changed before capture"));
         }
-        Ok(tail(&decode_capture(bytes)?, 4096).text)
+        Ok(tail(&decode_capture(bytes)?, chars_limit))
     }
 
     pub(crate) fn bound(

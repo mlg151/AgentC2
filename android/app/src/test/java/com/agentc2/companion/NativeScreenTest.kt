@@ -348,6 +348,45 @@ class NativeScreenTest {
         }
     }
 
+    @Test fun historySearchShowsOnlyMatchesFromRequestedTerminals() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val qa = "qa/tmux:api"
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.tab = "Tools"
+            model.bootstrap = obj("capabilities" to JSONArray().put("terminal:search"))
+            model.inventory = obj("sessions" to JSONArray(listOf(
+                obj("key" to "build/tmux:api", "state" to "live", "transport" to "terminal", "canAttach" to false),
+                obj("key" to qa, "id" to "api", "title" to "API", "hostId" to "qa", "hostName" to "QA", "state" to "live", "transport" to "terminal", "canAttach" to true),
+                obj("key" to "qa/chat:older", "state" to "live", "transport" to "chat", "canAttach" to true)
+            )))
+            attachSocket(model)
+        }
+        compose.onNodeWithText("Search").performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithText("Search retained history").performScrollTo().performTextInput("timeout")
+        compose.onNodeWithText("Search").performScrollTo().performClick()
+        compose.runOnIdle {
+            val args = wire.sent.single { it.optString("method") == "terminal:search" }.getJSONArray("args")
+            assertEquals("timeout", args.getString(0))
+            assertEquals(JSONArray().put(qa).toString(), args.getJSONArray(1).toString())
+            wire.reply(model, "terminal:search", obj("searched" to 1, "truncated" to true, "matches" to JSONArray(listOf(
+                obj("key" to qa, "line" to 15, "excerpt" to "request timeout"),
+                obj("key" to "wrong/tmux:api", "line" to 16, "excerpt" to "wrong host")
+            ))))
+            assertTrue(wire.sent.none { it.optString("method") == "terminal:open" })
+        }
+        compose.onNodeWithText("request timeout").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("wrong host").assertDoesNotExist()
+        compose.onNodeWithText("1 match · 1 terminal searched").assertExists()
+        capture("history-search-host-scoped")
+        compose.onNodeWithContentDescription("Observe API on QA").performScrollTo().performClick()
+        compose.runOnIdle {
+            val args = wire.sent.single { it.optString("method") == "terminal:open" }.getJSONArray("args")
+            assertEquals("qa", args.getString(3))
+            assertTrue(wire.sent.none { it.optString("method") == "terminal:take" })
+        }
+    }
+
     @Test fun monitoringStatusTapKeepsTheCurrentObserverOpen() {
         val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
         compose.runOnIdle {

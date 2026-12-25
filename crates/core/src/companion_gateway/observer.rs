@@ -551,7 +551,7 @@ fn history_excerpt(line: &str, start: usize, end: usize, query_len: usize) -> St
     line[prefix..suffix].to_owned()
 }
 
-fn history_matches(text: &str, query: &str, key: &str) -> (Vec<Value>, bool) {
+pub(super) fn history_matches(text: &str, query: &str, key: &str) -> (Vec<Value>, bool) {
     let query_len = query.encode_utf16().count();
     let query = lowercase(query);
     let mut matches = Vec::new();
@@ -578,7 +578,7 @@ fn history_matches(text: &str, query: &str, key: &str) -> (Vec<Value>, bool) {
     (matches, truncated)
 }
 
-async fn terminal_search(source: &ObservedTerminal, request: &Request) -> Result<Value, String> {
+pub(super) fn history_search_args(request: &Request) -> Result<(&str, Vec<&str>), String> {
     let invalid = || "History search needs 3–200 characters and up to 200 unit keys".to_owned();
     let (Some(Value::String(query)), Some(Value::Array(values))) =
         (request.args.first(), request.args.get(1))
@@ -594,27 +594,30 @@ async fn terminal_search(source: &ObservedTerminal, request: &Request) -> Result
         return Err(invalid());
     }
     let mut seen = std::collections::HashSet::new();
-    let mut keys = Vec::new();
-    for value in values {
-        let key = value.as_str().unwrap().to_owned();
-        if seen.insert(key.clone()) {
-            keys.push(key);
-        }
-    }
+    let keys = values
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|key| seen.insert(*key))
+        .collect();
+    Ok((query, keys))
+}
+
+async fn terminal_search(source: &ObservedTerminal, request: &Request) -> Result<Value, String> {
+    let (query, keys) = history_search_args(request)?;
     let observed = observed_key(source);
     let attached = source.display.borrow().status().3.is_none();
-    let requested = keys.contains(&observed);
-    let mut errors: Vec<String> = keys
+    let requested = keys.contains(&observed.as_str());
+    let mut errors: Vec<&str> = keys
         .iter()
-        .filter(|key| key.as_str() != observed.as_str())
-        .cloned()
+        .copied()
+        .filter(|key| *key != observed)
         .collect();
     let mut matches = Vec::new();
     let mut searched = 0;
     let mut truncated = keys.len() > 1;
     if requested {
         if !attached {
-            errors.push(observed.clone());
+            errors.push(&observed);
         } else {
             searched = 1;
             match source.history.capture().await {
@@ -624,7 +627,7 @@ async fn terminal_search(source: &ObservedTerminal, request: &Request) -> Result
                     matches = found;
                     truncated |= capture.truncated || search_truncated;
                 }
-                Err(_) => errors.push(observed.clone()),
+                Err(_) => errors.push(&observed),
             }
         }
     }

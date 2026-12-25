@@ -484,13 +484,7 @@ private fun Tools(m: CompanionModel) {
     Text(m.address)
     Action("Hosts & presets") { m.detail = m.bootstrap.optJSONObject("settings")?.toString(2).orEmpty() }
     Overwatch(m)
-    if (m.supports("terminal:search")) {
-        var query by rememberSaveable { mutableStateOf("") }
-        Field("Search retained history", query) { query = it }
-        Action("Search", query.isNotBlank()) {
-            m.call("terminal:search", query, JSONArray(m.sessions.map { it.optString("key") }.take(12))) { m.detail = it.toString() }
-        }
-    }
+    HistorySearch(m)
     Action("Faults") { m.detail = m.inventory.optJSONArray("faults")?.toString(2) ?: "No faults" }
     val tools = mapOf("Host health" to "health", "History cleanup" to "cleanup:state", "OpOrders" to "oporder:list",
         "Flash Traffic" to "flash:list", "Scheduled jobs" to "scheduled:runs", "SPECOPS" to "specops:list")
@@ -502,6 +496,81 @@ private fun Tools(m: CompanionModel) {
     Exercises(m)
     if (m.detail.isNotBlank()) SelectionContainer { Text(m.detail) }
     Confirm("Forget this device", "Revoke this phone on " + m.address + "?") { m.logout() }
+}
+
+@Composable
+private fun HistorySearch(m: CompanionModel) {
+    if (!m.supports("terminal:search")) {
+        Text("History search · available on desktop")
+        return
+    }
+    val origin = m.address
+    val connected = m.connected
+    val terminals = m.sessions.filter { row ->
+        row.optString("transport") == "terminal" && row.optBoolean("canAttach") &&
+            !row.optBoolean("stale") && row.optString("key").isNotBlank()
+    }.distinctBy { it.optString("key") }.take(200).associateBy { it.optString("key") }
+    val keys = terminals.keys.toList()
+    var query by rememberSaveable(origin) { mutableStateOf("") }
+    var response by remember(origin, connected, keys) { mutableStateOf<JSONObject?>(null) }
+    var error by remember(origin, connected, keys) { mutableStateOf("") }
+    var searching by remember(origin, connected, keys) { mutableStateOf(false) }
+    var revision by remember(origin, connected, keys) { mutableIntStateOf(0) }
+    Field("Search retained history", query) {
+        query = it
+        revision++
+        response = null
+        error = ""
+        searching = false
+    }
+    Action(if (searching) "Searching…" else "Search",
+        connected && !searching && keys.isNotEmpty() && query.trim().length in 3..200) {
+        val submitted = ++revision
+        response = null
+        error = ""
+        searching = true
+        fun fail(message: String) {
+            if (submitted == revision) {
+                error = message
+                searching = false
+            }
+        }
+        m.call("terminal:search", query.trim(), JSONArray(keys), onError = ::fail,
+            onNoReply = { fail("No reply for history search.") }) { result ->
+            if (submitted == revision) {
+                response = result as? JSONObject
+                if (response == null) error = "Could not read history search results."
+                searching = false
+            }
+        }
+    }
+    if (error.isNotEmpty()) Text(error)
+    response?.let { result ->
+        val matches = result.optJSONArray("matches").rows().filter { it.optString("key") in terminals }
+        val searched = result.optInt("searched")
+        val matchLabel = if (matches.size == 1) "1 match" else "${matches.size} matches"
+        val searchLabel = if (searched == 1) "1 terminal searched" else "$searched terminals searched"
+        Text("$matchLabel · $searchLabel")
+        if (result.optBoolean("truncated")) Text("Results are limited.")
+        if ((result.optJSONArray("errors")?.length() ?: 0) > 0) {
+            Text("Some terminal histories were unavailable.")
+        }
+        matches.forEach { match ->
+            val row = terminals.getValue(match.optString("key"))
+            val title = row.optString("title", row.optString("id"))
+            val host = row.optString("hostName", row.optString("hostId"))
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("$title · $host · line ${match.optInt("line")}", style = MaterialTheme.typography.titleSmall)
+                    SelectionContainer { Text(match.optString("excerpt"), fontFamily = FontFamily.Monospace) }
+                    OutlinedButton(onClick = { m.open(row) }, enabled = connected,
+                        modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Observe $title on $host" }) {
+                        Text("Observe")
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable

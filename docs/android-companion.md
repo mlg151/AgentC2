@@ -24,6 +24,8 @@ After taking control of a terminal, choose **Tools → Resize** to fit it to the
 
 From the main **Tools** tab, open **Overwatch** for read-only snapshots of live terminals on configured hosts. Choose **Refresh snapshots** for a new capture, or **Observe** to open a terminal on the host shown on its card. Loading snapshots leaves terminal control and size alone.
 
+Use **Search retained history** in **Tools** to find text in up to eight live terminals. Each match shows its host and line number. Choose **Observe** to open that terminal without taking control.
+
 Open **CENTCOM** to review evidence and the current authority. A notification opens the refreshed review after unlock. A changed or missing target returns to the list. Confirm decisions inside the app. The desktop validates the revision and target before it sends input. Only the exact reviewed set is eligible for a bulk decision.
 
 ## Isolated development previews
