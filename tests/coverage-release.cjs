@@ -69,6 +69,15 @@ try {
   assert.equal(fs.existsSync(path.join(directory, 'latest.json')), false);
   fs.writeFileSync(macZip, zipBytes);
 
+  const stagedDirectory = path.join(directory, 'build-cache');
+  fs.mkdirSync(stagedDirectory);
+  assert.match(run('prepare-release', rustArgs).stderr, /Release asset is not a regular file: build-cache/);
+  fs.rmdirSync(stagedDirectory);
+  const rehearsalKey = path.join(directory, 'REHEARSAL_UPDATER_KEY.pub');
+  fs.writeFileSync(rehearsalKey, 'fixture rehearsal public key');
+  assert.match(run('prepare-release', rustArgs).stderr, /Rehearsal updater keys cannot be published/);
+  fs.unlinkSync(rehearsalKey);
+
   const rustResult = run('prepare-release', rustArgs);
   assert.equal(rustResult.status, 0, rustResult.stderr);
   const feed = JSON.parse(fs.readFileSync(path.join(directory, 'latest.json'), 'utf8'));

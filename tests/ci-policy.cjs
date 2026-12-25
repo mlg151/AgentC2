@@ -72,7 +72,11 @@ const verifySignatures = publishSteps.findIndex((step) => step.run?.includes('ve
 assert.ok(verifySignatures >= 0 && verifySignatures < publishSteps.findIndex((step) => step.run?.includes('publish-release.cjs')));
 const qaDownload = workflow.jobs.release.steps.find((step) => step.with?.pattern === 'Linux-SSH-QA-*');
 assert.equal(qaDownload?.with?.path, 'rust-runtime-evidence/Linux-SSH-QA');
-assert.ok(workflow.jobs.release.steps.find((step) => step.name === 'Bundle tested native runtime evidence')?.run?.includes('test -d rust-runtime-evidence/Linux-SSH-QA'));
+const evidenceGate = workflow.jobs.release.steps.find((step) => step.name === 'Bundle tested native runtime evidence')?.run;
+assert.ok(evidenceGate?.includes('test -d rust-runtime-evidence/Linux-SSH-QA'));
+for (const name of ['Rust-Linux-Candidate-x64', 'Rust-Mac-Candidate-x64', 'Rust-Mac-Candidate-arm64', 'Rust-Mac-Universal', 'Rust-Mac-Universal-QA-x64']) {
+  assert.ok(evidenceGate?.includes(name), `Release evidence must include ${name}`);
+}
 assert.equal(workflow.jobs.desktop.strategy['fail-fast'], false);
 assert.deepEqual(workflow.jobs.desktop.strategy.matrix.include.map((entry) => entry.platform), ['win', 'linux']);
 assert.deepEqual(workflow.jobs['rust-platforms'].strategy.matrix.runner, ['windows-2022']);

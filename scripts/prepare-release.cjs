@@ -7,6 +7,10 @@ const { prepareRustUpdateManifests } = require('./rust-update-manifests.cjs');
 
 const version = checkVersion();
 const directory = path.resolve(process.argv[2] || 'release-assets');
+for (const asset of fs.readdirSync(directory, { withFileTypes: true })) {
+  assert.ok(asset.isFile(), `Release asset is not a regular file: ${asset.name}`);
+  assert.notEqual(asset.name, 'REHEARSAL_UPDATER_KEY.pub', 'Rehearsal updater keys cannot be published');
+}
 const required = [
   `AgentC2-${version}-android.apk`,
   `AgentC2-${version}-android-signing.txt`,

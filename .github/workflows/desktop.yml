@@ -1261,6 +1261,12 @@ jobs:
             test -d "rust-runtime-evidence/Rust-Packages-$target"
           done
           test -d rust-runtime-evidence/Rust-Packaged-QA-win-x64
+          test -d rust-runtime-evidence/Rust-Linux-Candidate-x64
+          test -s rust-runtime-evidence/Rust-Mac-Candidate-x64/SHA256SUMS.txt
+          test -s rust-runtime-evidence/Rust-Mac-Candidate-arm64/SHA256SUMS.txt
+          test -s rust-runtime-evidence/Rust-Mac-Universal/SHA256SUMS.txt
+          test -s rust-runtime-evidence/Rust-Mac-Candidate-QA-arm64/universal-launch.txt
+          test -s rust-runtime-evidence/Rust-Mac-Universal-QA-x64/universal-launch.txt
           for shard in linux-ssh linux-chat linux-ui preview-terminal preview-workspace preview-companion; do
             test -d rust-runtime-evidence/Linux-SSH-QA/Linux-SSH-QA-"$shard"
           done
