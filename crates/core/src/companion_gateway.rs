@@ -2430,6 +2430,34 @@ async fn connection_session(
                 }
             }
             Ok(request)
+                if matches!(
+                    request.method.as_str(),
+                    "scheduled:runs" | "scheduled:retry" | "scheduled:reconcile"
+                ) =>
+            {
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let outcome = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                    _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                    result = scheduled_outcome(&request, workspace, ledger, authority) => result,
+                };
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => false,
+                    _ = stopped.changed() => false,
+                    _ = &mut deadline => false,
+                    sent = send_outcome(&mut socket, &request.id, outcome) => sent,
+                }
+            }
+            Ok(request)
                 if !(production.is_none()
                     || attention.is_some()
                         && matches!(request.method.as_str(), "acknowledge" | "attention:ack")
@@ -2639,110 +2667,6 @@ async fn connection_session(
                         false
                     }
                     sent = handle_chat_request(&mut socket, &request, chats, chat_views, &client_id) => sent,
-                }
-            }
-            Ok(request) if request.method == "scheduled:runs" => {
-                let result = match (workspace, request.args.as_slice()) {
-                    (Some(store), []) => store
-                        .document()
-                        .map(|document| {
-                            document
-                                .get("scheduledState")
-                                .and_then(|state| state.get("runs"))
-                                .cloned()
-                                .unwrap_or_else(|| json!([]))
-                        })
-                        .map(Some)
-                        .map_err(|error| error.to_string()),
-                    (None, _) => Err("Scheduled job history requires a writable workspace".into()),
-                    _ => Err("Invalid scheduled job history request".into()),
-                };
-                match result {
-                    Ok(result) => {
-                        let reply: Message<'_, Value> = Message::Reply {
-                            id: &request.id,
-                            result,
-                        };
-                        send_json(&mut socket, reply).await
-                    }
-                    Err(error) => send_json_error(&mut socket, Some(&request.id), &error).await,
-                }
-            }
-            Ok(request)
-                if matches!(
-                    request.method.as_str(),
-                    "scheduled:retry" | "scheduled:reconcile"
-                ) =>
-            {
-                let outcome = tokio::select! {
-                    biased;
-                    _ = revocation.changed() => {
-                        close_revoked(&mut socket).await;
-                        None
-                    }
-                    _ = stopped.changed() => {
-                        close_disabled(&mut socket).await;
-                        None
-                    }
-                    _ = &mut deadline => {
-                        close_expired(&mut socket).await;
-                        None
-                    }
-                    outcome = ledger.once(&device_id, &request, || async {
-                        let Some(workspace) = workspace else {
-                            return Err("Scheduled operations require a writable workspace".into());
-                        };
-                        let reconcile = request.method == "scheduled:reconcile";
-                        let run_id = if reconcile {
-                            if !request.args.is_empty() {
-                                return Err("Scheduled reconcile takes no arguments".into());
-                            }
-                            None
-                        } else {
-                            let [run_id] = request.args.as_slice() else {
-                                return Err("Scheduled retry requires one run id".into());
-                            };
-                            let Some(run_id) = run_id.as_str() else {
-                                return Err("Scheduled retry requires one run id".into());
-                            };
-                            Some(run_id.to_owned())
-                        };
-                        let workspace = Arc::clone(workspace);
-                        tokio::task::spawn_blocking(move || {
-                            let engine = ScheduledJobsEngine::default();
-                            if let Some(run_id) = run_id {
-                                engine
-                                    .request_retry(&workspace, &run_id)
-                                    .map_err(|error| error.to_string())?;
-                            } else {
-                                engine
-                                    .reconcile(&workspace)
-                                    .map_err(|error| error.to_string())?;
-                            }
-                            let document = workspace.document().map_err(|error| error.to_string())?;
-                            Ok::<Value, String>(document
-                                .get("scheduledState")
-                                .and_then(|state| state.get("runs"))
-                                .cloned()
-                                .unwrap_or_else(|| json!([])))
-                        })
-                        .await
-                        .map_err(|_| "Could not update scheduled jobs".to_owned())?
-                        .map(Some)
-                    }) => Some(outcome),
-                };
-                match outcome {
-                    None => false,
-                    Some(Err(error)) => {
-                        send_json_error(&mut socket, Some(&request.id), &error).await
-                    }
-                    Some(Ok(result)) => {
-                        let reply: Message<'_, Value> = Message::Reply {
-                            id: &request.id,
-                            result,
-                        };
-                        send_json(&mut socket, reply).await
-                    }
                 }
             }
             Ok(request) if request.method == "settings:save" => {
@@ -3306,6 +3230,63 @@ impl DeviceAuthority {
         }
         Ok(None)
     }
+}
+
+async fn scheduled_outcome(
+    request: &Request,
+    workspace: Option<&Arc<WorkspaceStore>>,
+    ledger: &Arc<RequestLedger>,
+    authority: DeviceAuthority,
+) -> Result<Option<Value>, String> {
+    drop(authority.check()?);
+    let workspace =
+        Arc::clone(workspace.ok_or("Scheduled operations require a writable workspace")?);
+    let run_id = match (request.method.as_str(), request.args.as_slice()) {
+        ("scheduled:runs", []) => {
+            let document = workspace.document().map_err(|error| error.to_string())?;
+            return Ok(Some(scheduled_runs(&document)));
+        }
+        ("scheduled:reconcile", []) => None,
+        ("scheduled:retry", [Value::String(run_id)]) => Some(run_id.clone()),
+        ("scheduled:runs", _) => return Err("Invalid scheduled job history request".into()),
+        ("scheduled:reconcile", _) => return Err("Scheduled reconcile takes no arguments".into()),
+        _ => return Err("Scheduled retry requires one run id".into()),
+    };
+    let request = request.clone();
+    let ledger = Arc::clone(ledger);
+    let device = authority.device_id.clone();
+    // Finish recording an admitted request even if the socket closes while
+    // the blocking workspace operation is in progress.
+    tokio::spawn(async move {
+        ledger
+            .once(&device, &request, || async {
+                tokio::task::spawn_blocking(move || {
+                    let _authorized = authority.check()?;
+                    let engine = ScheduledJobsEngine::default();
+                    if let Some(run_id) = run_id {
+                        engine.request_retry(&workspace, &run_id)
+                    } else {
+                        engine.reconcile(&workspace).map(drop)
+                    }
+                    .map_err(|error| error.to_string())?;
+                    let document = workspace.document().map_err(|error| error.to_string())?;
+                    Ok(Some(scheduled_runs(&document)))
+                })
+                .await
+                .map_err(|_| "Could not update scheduled jobs".to_owned())?
+            })
+            .await
+    })
+    .await
+    .map_err(|_| "Could not update scheduled jobs".to_owned())?
+}
+
+fn scheduled_runs(document: &Value) -> Value {
+    document
+        .get("scheduledState")
+        .and_then(|state| state.get("runs"))
+        .cloned()
+        .unwrap_or_else(|| json!([]))
 }
 
 type CreateReply = oneshot::Receiver<(String, Result<Option<Value>, String>)>;

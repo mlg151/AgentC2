@@ -852,6 +852,7 @@ fn observation_errors_are_per_run_and_do_not_block_other_completions() {
         assert_eq!(state.items.len(), 1);
         assert_eq!(state.items[0].id, first_id);
         assert_eq!(state.items[0].signature, "scheduled:two");
+        assert_eq!(state.items[0].session, completed.session_key.unwrap());
         assert_eq!(state.items[0].kind, "completed");
     }
 }
@@ -921,4 +922,20 @@ fn explicit_retry_reuses_launch_identity_after_settings_are_corrected() {
         requested[0].1.launch_id.as_deref(),
         Some(launch_id.as_str())
     );
+    let failed_before_dispatch = DispatchError::pre_dispatch("Workspace is unavailable");
+    engine
+        .finish_launch(
+            &store,
+            "run-1",
+            Some(&failed_before_dispatch),
+            None,
+            parse_iso_ms("2026-01-01T01:01:00.000Z").unwrap(),
+        )
+        .unwrap();
+    let document = store.document().unwrap();
+    let run = &document["scheduledState"]["runs"][0];
+    assert_eq!(run["status"], "uncertain");
+    assert_eq!(run["retryBlocked"], true);
+    assert_eq!(run["launchId"], launch_id);
+    engine.request_retry(&store, "run-1").unwrap();
 }

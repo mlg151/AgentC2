@@ -126,6 +126,11 @@ async function scheduledJobs(page) {
   await page.screenshot({ path: path.join(directory, 'scheduled-jobs-narrow.png') });
   const dimensions = await page.evaluate(() => ({ viewport: innerWidth, scroll: document.documentElement.scrollWidth, dialog: document.querySelector('.create-dialog')?.scrollWidth || 0 }));
   assert.ok(dimensions.scroll <= dimensions.viewport, `Scheduled jobs overflow the narrow viewport: ${JSON.stringify(dimensions)}`);
+  await page.getByRole('button', { name: 'Remove job', exact: true }).click();
+  await page.getByRole('button', { name: 'Save schedules', exact: true }).click();
+  await page.getByRole('status').filter({ hasText: 'Schedules saved' }).waitFor();
+  assert.deepEqual(saved.scheduledJobs, []);
+  await page.screenshot({ path: path.join(directory, 'scheduled-jobs-empty.png') });
   await close(page);
   await page.setViewportSize({ width: 1440, height: 1000 });
 }

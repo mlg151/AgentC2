@@ -150,7 +150,7 @@ function element(tag) {
       await scenarioFlush();
       assert.equal(hasPartialForward(), false, `${label}: the first chunk must not forward a partial URL`);
       releaseScenarioSecond({ events: [output(2, second)], ready: true });
-      for (let i = 0; i < 20 && !scenarioCalls.some(({ command }) => command === 'terminal_open_dev_url'); i += 1) {
+      for (let i = 0; i < 20 && !scenarioCalls.some(({ command }) => command === 'terminal_dev_url'); i += 1) {
         await scenarioFlush();
       }
       await scenarioFlush();
@@ -159,7 +159,7 @@ function element(tag) {
       assert.deepEqual(scenarioCalls.filter(({ command }) => command === 'terminal_dev_url').map(({ args }) => args.url),
         [completeUrl], `${label}: autoForward must tunnel only the complete URL`);
       assert.deepEqual(scenarioCalls.filter(({ command }) => command === 'terminal_open_dev_url').map(({ args }) => args.url),
-        [completeUrl], `${label}: autoForward must open only the complete URL`);
+        [], `${label}: opening the browser requires an explicit action`);
     } finally {
       releaseScenarioSecond({ events: [], ready: true });
       scenarioController.abort();
@@ -282,7 +282,7 @@ function element(tag) {
     assert.deepEqual(partialCalls, [], 'neither tunnel command may receive the snapshot-edge partial URL');
 
     snapshotContext.__terminalFeed('http://localhost:5173/now\n');
-    for (let i = 0; i < 20 && !snapshotCalls.some(({ command }) => command === 'terminal_open_dev_url'); i += 1) {
+    for (let i = 0; i < 20 && !snapshotCalls.some(({ command }) => command === 'terminal_dev_url'); i += 1) {
       await flush();
     }
     await flush();
@@ -290,7 +290,7 @@ function element(tag) {
     assert.deepEqual(snapshotCalls.filter(({ command }) => command === 'terminal_dev_url').map(({ args }) => args.url),
       [completeUrl], 'a later complete URL must still be tunnelled');
     assert.deepEqual(snapshotCalls.filter(({ command }) => command === 'terminal_open_dev_url').map(({ args }) => args.url),
-      [completeUrl], 'a later complete URL must still be opened');
+      [], 'streamed output must never open the system browser');
   } finally {
     snapshotController.abort();
     await snapshotRun.catch(() => {});

@@ -174,6 +174,25 @@ class NativeScreenTest {
         compose.onNodeWithText("Send SitRep").assertDoesNotExist()
     }
 
+    @Test fun monitoringStatusTapKeepsTheCurrentObserverOpen() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        compose.runOnIdle {
+            val origin = "https://desk.tail.ts.net:443"
+            model.address = origin
+            model.keys.prefs.edit().putStringSet("origins", setOf(origin)).apply()
+            model.paired = true
+            model.tab = "Sessions"
+            model.selected = obj("key" to "desk/tmux:alpha", "title" to "Alpha")
+            model.handle = "observer"
+            val wire = attachSocket(model)
+            model.route(android.content.Intent().putExtra("origin", origin).putExtra("alert", ""))
+            assertEquals("desk/tmux:alpha", model.current)
+            assertEquals("observer", model.handle)
+            assertEquals("Sessions", model.tab)
+            assertTrue(wire.sent.none { it.optString("method") == "terminal:close" })
+        }
+    }
+
     @Test fun notificationChoosesThePendingAutomationAndRejectsChangedGenerations() {
         val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
         val state = obj("revision" to "revision-a", "config" to obj("authority" to "gated"),

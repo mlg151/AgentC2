@@ -536,13 +536,14 @@ pub fn managed_name_for_launch(launch_id: &str) -> String {
 pub fn record_attention(log: &AttentionLog, runs: &[ScheduledRun]) -> io::Result<()> {
     log.transaction(|state| {
         for run in runs {
-            let session = run
-                .session_key
-                .as_deref()
-                .and_then(|key| key.split_once('/').map(|(_, name)| name))
-                .map(|name| name.strip_prefix("tmux:").unwrap_or(name).to_string())
-                .or_else(|| run.launch_id.as_deref().map(managed_name_for_launch))
-                .unwrap_or_else(|| run.id.clone());
+            let session = run.session_key.clone().unwrap_or_else(|| {
+                let name = run
+                    .launch_id
+                    .as_deref()
+                    .map(managed_name_for_launch)
+                    .unwrap_or_else(|| run.id.clone());
+                format!("{}/tmux:{name}", run.host_id)
+            });
             let signature = format!("scheduled:{}", run.id);
             let status = match run.status {
                 ScheduledRunStatus::Completed => "completed",
@@ -996,7 +997,9 @@ impl ScheduledJobsEngine {
                     continue;
                 }
                 if let Some(err) = error {
-                    let uncertain = err.is_uncertain();
+                    // A pre-dispatch failure on a retry cannot resolve the
+                    // outcome of the earlier attempt.
+                    let uncertain = err.is_uncertain() || run.retry_blocked == Some(true);
                     run.status = if uncertain {
                         ScheduledRunStatus::Uncertain
                     } else {

@@ -245,10 +245,15 @@ internal class CompanionModel(app: Application) : AndroidViewModel(app) {
         val target = intent.getStringExtra("origin") ?: return
         // Notification intents never supply a new pairing, grant or command.
         if (target !in keys.prefs.getStringSet("origins", emptySet()).orEmpty() || target != address) return
+        val pendingAlert = intent.getStringExtra("alert").orEmpty()
+        if (pendingAlert.isEmpty()) {
+            if (connected) refresh() else connect(target)
+            return
+        }
         detach()
         review = ""
         reviewSection = "Command Deck"
-        alert = intent.getStringExtra("alert").orEmpty()
+        alert = pendingAlert
         tab = if (intent.getStringExtra("kind") == "review") "CENTCOM" else "Attention"
         if (connected) refresh() else connect(target)
     }

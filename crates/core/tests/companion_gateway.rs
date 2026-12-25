@@ -1986,6 +1986,39 @@ async fn production_remote_methods_configure_pair_and_revoke() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (_workspace_dir, workspace) = cleanup_fixture_store();
+    let settings = workspace.document().unwrap()["settings"].clone();
+    let host = settings["hosts"][0]["id"].clone();
+    let preset = settings["presets"][0]["id"].clone();
+    let launch_id = "d".repeat(32);
+    let target = format!("{}/tmux:hq-0123456789ab", host.as_str().unwrap());
+    let run = json!({
+        "id": "run-1", "jobId": "job-1", "jobName": "Nightly", "hostId": host,
+        "provider": "codex", "sessionKey": target, "status": "uncertain", "exitCode": null,
+        "startedAt": "2026-01-01T00:00:00.000Z", "finishedAt": null,
+        "durationMs": null, "error": "private fixture detail", "launchId": launch_id, "retryBlocked": true
+    });
+    workspace
+        .commit_transaction(|document| {
+            document["settings"]["scheduledJobs"] = json!([{
+                "id": "job-1", "name": "Nightly", "hostId": host, "presetId": preset,
+                "prompt": "Run tests", "enabled": true,
+                "schedule": { "type": "interval", "minutes": 60 }
+            }]);
+            document["scheduledState"] = json!({ "nextRuns": {}, "runs": [run.clone()] });
+            Ok(())
+        })
+        .unwrap();
+    #[cfg(unix)]
+    let attention_dir = private_attention_dir();
+    #[cfg(unix)]
+    let attention = {
+        use agentc2_core::{attention_log::AttentionLog, scheduled_jobs::record_attention};
+        let log = Arc::new(AttentionLog::open(attention_dir.path()).unwrap());
+        record_attention(&log, &[serde_json::from_value(run.clone()).unwrap()]).unwrap();
+        Some(log)
+    };
+    #[cfg(not(unix))]
+    let attention = None;
     let mut production_bootstrap = bootstrap();
     production_bootstrap.capabilities = vec!["cleanup:execute".into()]; // Cannot widen dispatch via bootstrap.
     let task = tokio::spawn(serve(
@@ -1999,7 +2032,7 @@ async fn production_remote_methods_configure_pair_and_revoke() {
         None,
         None,
         None,
-        None,
+        attention,
         Some(control),
     ));
     let server = Fixture { addr, cookie, task };
@@ -2026,6 +2059,35 @@ async fn production_remote_methods_configure_pair_and_revoke() {
         ])
     );
 
+    for method in ["scheduled:runs", "scheduled:reconcile"] {
+        let id = method.split_once(':').unwrap().1;
+        let reply = rpc(&mut socket, json!({"id": id, "method": method, "args": []})).await;
+        assert_eq!(reply["result"], json!([run.clone()]), "{method}: {reply}");
+    }
+    let retry = json!({"id":"retry","method":"scheduled:retry","args":["run-1"]});
+    let reply = rpc(&mut socket, retry.clone()).await;
+    assert_eq!(reply["result"][0]["retryRequested"], true);
+    assert_eq!(reply["result"][0]["launchId"], launch_id);
+    assert_eq!(rpc(&mut socket, retry).await, reply);
+
+    #[cfg(unix)]
+    {
+        let mut request = format!("ws://{}/api/v1/alerts", server.addr)
+            .into_client_request()
+            .unwrap();
+        let headers = request.headers_mut();
+        headers.insert("host", HOST.parse().unwrap());
+        headers.insert("origin", ORIGIN.parse().unwrap());
+        headers.insert("cookie", server.cookie.parse().unwrap());
+        let (mut stream, _) = connect_async(request).await.unwrap();
+        let snapshot = message(&mut stream).await;
+        assert_eq!(snapshot["event"], "alerts:snapshot");
+        assert_eq!(snapshot["items"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["items"][0]["target"], target);
+        assert_eq!(snapshot["items"][0]["kind"], "failure");
+        assert!(!snapshot.to_string().contains("private fixture detail"));
+    }
+
     let inventory = rpc(
         &mut socket,
         json!({"id":"inventory-read","method":"inventory","args":[]}),
@@ -2034,7 +2096,6 @@ async fn production_remote_methods_configure_pair_and_revoke() {
     assert!(inventory["result"]["sessions"].is_array());
     let before = std::fs::read(&store_path).unwrap();
     for (index, (method, args)) in [
-        ("acknowledge", json!(["all"])),
         ("cleanup:preview", json!([{"kind":"all"}])),
         ("cleanup:execute", json!(["fixture", []])),
         ("cleanup:state", json!([])),

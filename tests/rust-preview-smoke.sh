@@ -550,9 +550,9 @@ if [[ ${AGENTC2_PREVIEW_CHECK_WORKSPACE:-0} == 1 ]]; then
   sleep 0.2
   wait_rendered 'Cached sessions shown: 1' "$evidence/workspace-searched.png" '285x705+0+110'
   [[ $(<"$evidence/rendered.txt") == *'Local fixture'* && $(<"$evidence/rendered.txt") != *'Primary fixture'* ]]
-  read -r pin_x pin_y < <(preview_ocr "$evidence/workspace-searched.png" "" tsv |
-    awk '$1 == 5 && $12 == "Pinned" && !found++ { print int($7 + $9 / 2), int($8 + $10 / 2) }')
-  xdotool mousemove --window "$window" "$pin_x" "$pin_y" click 1
+  # Search still has focus. Tab reaches the native checkbox even when OCR
+  # combines its label with the checkbox glyph.
+  xdotool key Tab space
   wait_rendered 'No matching cached sessions' "$evidence/workspace-no-matches.png" '285x705+0+110'
   # The pinned checkbox has focus; Shift+Tab returns to the search field without
   # relying on its old, now-scrolled coordinates.

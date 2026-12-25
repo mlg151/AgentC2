@@ -278,7 +278,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
       };
       button.type = 'button';
       button.textContent = `Tunnel :${port}`;
-      button.onclick = async () => {
+      const forward = async focus => {
         if (button.disabled) return;
         button.disabled = true;
         field.hidden = true;
@@ -288,7 +288,7 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
           if (signal.aborted) return;
           field.hidden = false;
           openButton.hidden = false;
-          field.focus();
+          if (focus) field.focus();
           button.textContent = `Tunnel :${port}`;
           setStatus('Development URL ready. Open the selected link in your browser.');
         } catch (error) {
@@ -296,14 +296,10 @@ async function openTerminal(container, setStatus, setCanAttach, setCanDetach, si
           button.textContent = `Retry :${port}`;
         } finally { button.disabled = false; }
       };
+      button.onclick = () => forward(true);
       if (!tools.isConnected) container.before(tools);
       tools.append(button, field, openButton);
-      if (autoForward === true) {
-        void (async () => {
-          await button.onclick();
-          if (!signal.aborted && !openButton.hidden) await openButton.onclick();
-        })().catch(() => {});
-      }
+      if (autoForward === true) void forward(false);
     }
     publishUrls();
   }

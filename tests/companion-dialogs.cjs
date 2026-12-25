@@ -317,6 +317,8 @@ async function schedules() {
   await view.click('Refresh history');
   await view.click('Remove job');
   assert.match(view.body(), /Add a scheduled job to define/);
+  await view.click('Save schedules');
+  assert.deepEqual(saved[2].scheduledJobs, []);
   view.close();
 
   const chat = { ...session, transport: 'chat', chatSessionId: 'chat-1' };
@@ -370,11 +372,16 @@ async function schedules() {
   assert.equal(saved.at(-1).scheduledJobs[0].presetId, '');
   interrupted.close();
 
-  const unavailable = dialog('ScheduledJobsDialog', { ...props, settings, onSave: async () => { throw Error('Conflict'); } }, {},
-    { modules: { '../companion/identifier': { randomIdentifier: () => 'new' } } });
+  const unavailable = dialog('ScheduledJobsDialog', {
+    ...props, settings: { ...settings, hosts: settings.hosts.map((host) => ({ ...host, enabled: false })) },
+    onSave: async () => { throw Error('Conflict'); },
+  }, {}, { modules: { '../companion/identifier': { randomIdentifier: () => 'new' } } });
   await unavailable.flush();
   assert.match(unavailable.body(), /desktop app to read/);
   await unavailable.click('Add scheduled job');
+  assert.match(unavailable.body(), /· disabled/);
+  unavailable.change('Job name', '');
+  assert.equal(unavailable.text(unavailable.find((node) => node.type === 'legend')), 'New scheduled job');
   await unavailable.click('Save schedules');
   assert.match(unavailable.body(), /Conflict/);
   unavailable.close();

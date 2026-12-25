@@ -293,6 +293,43 @@ async function reconnect(label) { const previous = current; await mount({ connec
     await page.getByText(bText, { exact: true }).waitFor({ state: 'hidden' });
     assert.equal(await page.getByText(bText, { exact: true }).count(), 0, 'host change must clear the old queue');
 
+    // Resolve one duplicate row without replaying either retained prompt.
+    const duplicateHost = 'duplicate-queue-host';
+    const duplicateKey = `agentc2.prompt-queue.v1.${duplicateHost}.${sessionId}`;
+    session.state = 'running';
+    session.activeTurnId = 'queue-turn';
+    await page.evaluate((key) => {
+      const commandId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+      localStorage.setItem(key, JSON.stringify(['Original prompt', 'Duplicate prompt'].map((text) => ({ commandId, text, status: 'queued' }))));
+    }, duplicateKey);
+    await mount({ sessionId, hostId: duplicateHost });
+    await page.getByText('Resolve duplicate IDs', { exact: true }).waitFor();
+    const duplicateCancel = page.getByRole('button', { name: 'Cancel queued prompt 2', exact: true });
+    const beforeDuplicates = commands().length;
+    page.once('dialog', (dialog) => dialog.dismiss());
+    await duplicateCancel.click();
+    await page.getByText('Duplicate prompt', { exact: true }).waitFor();
+    page.once('dialog', (dialog) => dialog.accept());
+    await duplicateCancel.click();
+    await page.getByText('Duplicate prompt', { exact: true }).waitFor({ state: 'hidden' });
+    await page.locator('li[data-status="review"]').filter({ hasText: 'Original prompt' }).waitFor();
+    page.once('dialog', (dialog) => dialog.accept());
+    await page.getByRole('button', { name: 'Cancel queued prompt 1', exact: true }).click();
+    await page.getByText('Original prompt', { exact: true }).waitFor({ state: 'hidden' });
+
+    await page.getByRole('button', { name: 'Detach', exact: true }).click();
+    await page.getByRole('status').filter({ hasText: /^Detached$/ }).waitFor();
+    assert.equal(await draft.getAttribute('placeholder'), 'Attach this chat to continue');
+    assert.equal(await draft.isDisabled(), true);
+    await page.getByRole('button', { name: 'Attach chat', exact: true }).click();
+    await page.getByText('You control this chat', { exact: true }).waitFor();
+    session.state = 'unknown';
+    session.activeTurnId = null;
+    await publish('Inspect uncertain session');
+    await page.getByPlaceholder('Inspect the uncertain session before resuming').waitFor();
+    assert.equal(await draft.isDisabled(), true);
+    assert.equal(commands().length, beforeDuplicates);
+
     await page.screenshot({ path: path.join(directory, 'chat-command-uncertainty.png') });
     await page.evaluate(() => window.qaUnmountChat()); await page.getByText('Chat fixture unmounted', { exact: true }).waitFor();
     assert.deepEqual(errors, []);

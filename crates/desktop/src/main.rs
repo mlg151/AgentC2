@@ -2691,7 +2691,7 @@ mod tests {
 
     #[cfg(feature = "preview-test")]
     #[test]
-    fn checkpoint_ipc_commands_are_registered_and_allowed() {
+    fn worktree_and_preview_ipc_commands_are_registered_and_allowed() {
         use tauri::{
             ipc::{CallbackFn, InvokeBody},
             test,
@@ -2722,6 +2722,7 @@ mod tests {
             "worktree_checkpoints",
             "worktree_checkpoint_create",
             "worktree_checkpoint_restore",
+            "worktree_hunk",
         ] {
             let request = InvokeRequest {
                 cmd: cmd.into(),
@@ -2740,6 +2741,26 @@ mod tests {
                 "{cmd}"
             );
         }
+        let response = test::get_ipc_response(
+            &main,
+            InvokeRequest {
+                cmd: "terminal_open_dev_url".into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: local.parse().unwrap(),
+                body: InvokeBody::Json(
+                    json!({"name":"fixture","attachment":"stale","url":"invalid"}),
+                ),
+                headers: Default::default(),
+                invoke_key: test::INVOKE_KEY.into(),
+            },
+        );
+        assert_eq!(
+            response.unwrap_err(),
+            agentc2_core::dev_url::DevUrl::parse("invalid")
+                .err()
+                .unwrap()
+        );
     }
 
     #[cfg(feature = "preview-test")]
