@@ -894,9 +894,16 @@ async function main() {
   fs.mkdirSync(output, { recursive: true });
   const browser = await chromium.launch({ executablePath: process.env.AGENTC2_PREVIEW_CHROMIUM || undefined });
   try {
+    const origin = 'http://localhost';
+    const startup = await browser.newPage({ javaScriptEnabled: false });
+    await startup.route(`${origin}/`, route => route.fulfill({ path: path.join(root, 'index.html'), contentType: 'text/html' }));
+    await startup.goto(origin);
+    assert.equal(await startup.title(), 'AgentC2');
+    await startup.getByRole('status').getByText('Starting AgentC2…').waitFor();
+    await startup.screenshot({ path: path.join(output, 'startup.png') });
+    await startup.close();
     const page = await browser.newPage({ viewport: { width: 1120, height: 1140 } });
     // Route every request in-process; localhost gives the native shell Web Crypto.
-    const origin = 'http://localhost';
     await page.route('**/*', async (route) => {
       const url = new URL(route.request().url());
       if (url.origin !== origin) return route.abort();

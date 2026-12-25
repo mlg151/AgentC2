@@ -936,7 +936,9 @@ jobs:
           stage=$(mktemp -d "$RUNNER_TEMP/universal.XXXXXX")
           ditto "$app" "$stage/AgentC2.app"
           ln -s /Applications "$stage/Applications"
-          dmg="$RUNNER_TEMP/rust-tested-packages/AgentC2-$version-mac-universal.dmg"
+          universal="$RUNNER_TEMP/rust-universal"
+          mkdir -p "$universal"
+          dmg="$universal/AgentC2-$version-mac-universal.dmg"
           image=(-srcfolder "$stage" -volname AgentC2 -format UDZO -o "$dmg")
           if ! output=$(hdiutil create "${image[@]}" 2>&1); then
             echo "$output" >&2
@@ -945,7 +947,21 @@ jobs:
             hdiutil create -ov "${image[@]}"
           fi
           hdiutil verify "$dmg"
-          if [[ "$SIGNED_PACKAGE" == true ]]; then cp "$dmg" "$RUNNER_TEMP/rust-release/"; fi
+          bash .github/scripts/test-rust-macos.sh "target/$BUNDLE_PROFILE/bundle" --candidate --universal "$dmg"
+          report="AgentC2-$version-mac-universal-signing.txt"
+          cp test-results/rust-macos/universal-signing.txt "$universal/$report"
+          (cd "$universal" && shasum -a 256 "${dmg##*/}" "$report" > SHA256SUMS.txt)
+          if [[ "$SIGNED_PACKAGE" == true ]]; then
+            cp "$dmg" "$universal/$report" "$RUNNER_TEMP/rust-release/"
+          fi
+      - name: Retain the verified universal DMG and signing evidence
+        if: matrix.arch == 'arm64' && inputs.macos_package_run == ''
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Rust-Mac-Universal
+          path: ${{ runner.temp }}/rust-universal/
+          if-no-files-found: error
+          retention-days: 14
       - name: Upload tested macOS release inputs
         if: env.SIGNED_PACKAGE == 'true'
         uses: actions/upload-artifact@v7.0.2
@@ -967,6 +983,41 @@ jobs:
         uses: actions/upload-artifact@v7.0.2
         with:
           name: Rust-Mac-Candidate-QA-${{ matrix.arch }}
+          path: test-results/rust-macos/
+          retention-days: 14
+
+  rust-macos-universal-intel:
+    name: Rust macOS universal DMG (Intel)
+    needs: [rust-macos-candidate]
+    if: (inputs.macos_architecture == '' || inputs.macos_architecture == 'disabled') && inputs.macos_package_run == ''
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: .nvmrc
+          architecture: x64
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: Rust-Mac-Universal
+          path: ${{ runner.temp }}/rust-universal
+      - name: Run the same universal DMG on native Intel
+        run: |
+          [[ $(uname -m) == x86_64 ]]
+          if ! command -v tmux; then bash .github/scripts/setup-intel-macos-tmux.sh; fi
+          version=$(node -p 'require("./package.json").version')
+          universal="$RUNNER_TEMP/rust-universal"
+          (cd "$universal" && shasum -a 256 -c SHA256SUMS.txt)
+          bash .github/scripts/test-rust-macos.sh target --candidate --universal "$universal/AgentC2-$version-mac-universal.dmg"
+      - name: Retain Intel universal DMG runtime evidence
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: Rust-Mac-Universal-QA-x64
           path: test-results/rust-macos/
           retention-days: 14
 
@@ -1154,7 +1205,7 @@ jobs:
     name: Quality gate
     timeout-minutes: 5
     if: always()
-    needs: [release-plan, desktop, linux-ssh, linux-suites, linux-preview, linux-cleanup, coverage, rust-platforms, rust-packaged-native, rust-linux-candidate, rust-macos-candidate, android, companion-coverage]
+    needs: [release-plan, desktop, linux-ssh, linux-suites, linux-preview, linux-cleanup, coverage, rust-platforms, rust-packaged-native, rust-linux-candidate, rust-macos-candidate, rust-macos-universal-intel, android, companion-coverage]
     runs-on: [self-hosted, Linux, X64, agentc2]
     steps:
       - uses: actions/checkout@v7.0.1

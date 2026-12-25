@@ -1,6 +1,6 @@
 function check(needs, { rust = false, partial = false } = {}) {
   const required = ['release-plan', 'desktop', 'linux-ssh', 'linux-suites', 'linux-preview', 'linux-cleanup', 'coverage', 'rust-platforms', 'rust-packaged-native', 'android', 'companion-coverage'];
-  const candidateJobs = ['rust-linux-candidate', 'rust-macos-candidate'];
+  const candidateJobs = ['rust-linux-candidate', 'rust-macos-candidate', 'rust-macos-universal-intel'];
   if (rust) {
     if (partial) throw Error('The Rust release gate requires fresh candidates for every desktop target');
     required.push(...candidateJobs);

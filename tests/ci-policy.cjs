@@ -13,11 +13,13 @@ for (const name of Object.keys(success)) {
 }
 const linux = 'rust-linux-candidate';
 const mac = 'rust-macos-candidate';
-const rustSuccess = { ...success, [linux]: { result: 'success' }, [mac]: { result: 'success' } };
+const universalMac = 'rust-macos-universal-intel';
+const rustSuccess = { ...success, [linux]: { result: 'success' }, [mac]: { result: 'success' }, [universalMac]: { result: 'success' } };
 assert.doesNotThrow(() => check(rustSuccess, { rust: true }));
 assert.doesNotThrow(() => check({ ...success, [linux]: { result: 'skipped' }, [mac]: { result: 'skipped' } }));
 assert.throws(() => check(success, { rust: true }), /rust-linux-candidate: missing/);
 assert.throws(() => check({ ...rustSuccess, [mac]: { result: 'skipped' } }, { rust: true }), /rust-macos-candidate: skipped/);
+assert.throws(() => check({ ...rustSuccess, [universalMac]: { result: 'skipped' } }, { rust: true }), /rust-macos-universal-intel: skipped/);
 assert.throws(() => check(rustSuccess, { rust: true, partial: true }), /every desktop target/);
 assert.throws(() => check({ ...rustSuccess, [linux]: { result: 'failure' } }), /rust-linux-candidate: failure/);
 const runGate = ({ needs, rust, partial }) => spawnSync(process.execPath, [path.resolve(__dirname, '../scripts/quality-gate.cjs')], {
@@ -48,6 +50,14 @@ console.log('PASS gate rejects non-success and missing dependencies; inventory r
 const workflow = require('js-yaml').load(fs.readFileSync(path.join(__dirname, '../.github/workflows/desktop.yml'), 'utf8'));
 assert.equal(workflow.jobs['quality-gate'].if, 'always()');
 assert.deepEqual([...workflow.jobs['quality-gate'].needs].sort(), Object.keys(rustSuccess).sort());
+const intelUniversal = workflow.jobs[universalMac];
+assert.deepEqual(intelUniversal.needs, [mac]);
+assert.equal(intelUniversal['runs-on'], 'macos-15-intel');
+assert.ok(intelUniversal.steps.some(step => step.with?.name === 'Rust-Mac-Universal'));
+assert.ok(intelUniversal.steps.some(step => step.run?.includes('--universal')));
+const armUniversal = workflow.jobs[mac].steps.find(step => step.name === 'Build and verify the universal DMG');
+assert.match(armUniversal.run, /test-rust-macos\.sh.*--universal/);
+assert.match(armUniversal.run, /shasum -a 256.*>.*SHA256SUMS\.txt/);
 assert.deepEqual(workflow.jobs.release.needs, ['quality-gate', 'release-plan']);
 assert.match(workflow.jobs.release.if, /github.event_name == 'push'.*rust_release/);
 const rustSigningJobs = ['rust-packaged-native', 'rust-linux-candidate', 'rust-macos-candidate'];

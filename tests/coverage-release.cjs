@@ -45,6 +45,9 @@ try {
   assert.match(run('prepare-release', rustArgs).stderr, /mac-universal.dmg/);
   const universal = 'AgentC2-' + version + '-mac-universal.dmg';
   fs.writeFileSync(path.join(directory, universal), 'universal macOS');
+  const universalReport = `AgentC2-${version}-mac-universal-signing.txt`;
+  assert.match(run('prepare-release', rustArgs).stderr, /mac-universal-signing.txt/);
+  fs.writeFileSync(path.join(directory, universalReport), 'verified ad hoc signature and both slices');
   assert.match(run('prepare-release', rustArgs).stderr, /\.sig/);
   const fixtureSignature = (target) => Buffer.from(`test signature placeholder ${target}`).toString('base64');
   for (const [target, asset] of Object.entries(targets)) {
@@ -79,7 +82,7 @@ try {
   }
   assert.deepEqual(fs.readdirSync(directory).filter(name => /^latest.*\.ya?ml$/.test(name)), []);
   const checksums = fs.readFileSync(path.join(directory, 'SHA256SUMS.txt'), 'utf8');
-  for (const asset of Object.values(targets)) {
+  for (const asset of [...Object.values(targets), universal, universalReport]) {
     const digest = crypto.createHash('sha256').update(fs.readFileSync(path.join(directory, asset))).digest('hex');
     assert.ok(checksums.includes(digest + '  ' + asset + '\n'));
   }

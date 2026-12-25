@@ -5,6 +5,9 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs');
 const vm = require('node:vm');
+const startup = fs.readFileSync(path.join(__dirname, '../crates/desktop/ui/index.html'), 'utf8');
+assert.match(startup, /<title>AgentC2<\/title>/);
+assert.match(startup, /id="startup">Starting AgentC2…<\/p>/);
 
 function loadPreview(invoke = async () => { throw new Error('offline'); }) {
   const file = path.join(__dirname, '../crates/desktop/ui/terminal.js');

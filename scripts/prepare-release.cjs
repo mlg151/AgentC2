@@ -17,6 +17,7 @@ const required = [
 ];
 const macFiles = [
   `AgentC2-${version}-mac-universal.dmg`,
+  `AgentC2-${version}-mac-universal-signing.txt`,
   ...['x64', 'arm64'].flatMap((arch) => ['dmg', 'zip'].map((extension) => `AgentC2-${version}-mac-${arch}.${extension}`)),
   ...['mac-x64', 'mac-arm64'].map((target) => `AgentC2-${version}-${target}-signing.txt`),
 ];
