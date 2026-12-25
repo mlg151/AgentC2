@@ -145,6 +145,7 @@ struct Open {
     // The session view the last page carried: state, capabilities, the active
     // turn, and whether the worker can still stop it.
     session: Value,
+    model_input: ArcRwSignal<Option<String>>,
     // The transcript, reconciled by item identity and cursor the way the
     // deployed reader does — never a per-page reduce-and-append.
     timeline: Timeline,
@@ -167,6 +168,26 @@ struct Open {
     // The last submit whose outcome is uncertain: the same command ID can be
     // retried (the journal deduplicates) but never a new one.
     uncertain: Option<Value>,
+}
+
+impl Open {
+    fn can_edit(&self) -> bool {
+        self.can_control
+            && self.connection == "connected"
+            && !self.handle.is_empty()
+            && !self.busy
+            && self.uncertain.is_none()
+            && self.settling.is_empty()
+            && self.pending.is_empty()
+    }
+
+    fn can_change_model(&self) -> bool {
+        self.can_edit() && self.session["state"] == "idle"
+    }
+
+    fn can_prune(&self) -> bool {
+        self.can_edit() && matches!(self.session["state"].as_str(), Some("stopped" | "failed"))
+    }
 }
 
 fn queue_storage() -> Option<js_sys::Object> {
@@ -459,6 +480,13 @@ fn apply_page(open: &mut Open, page: &Value) {
     open.has_earlier = open.has_earlier || page["hasMore"].as_bool().unwrap_or(false);
     open.truncated = page["truncated"].as_bool().unwrap_or(open.truncated);
     if let Some(session) = page["session"].as_object() {
+        if let Some(applied_model) = session.get("model").and_then(Value::as_str)
+            && open
+                .model_input
+                .with_untracked(|draft| draft.as_deref() == Some(applied_model))
+        {
+            open.model_input.set(None);
+        }
         open.session = Value::Object(session.clone());
         if let Some(title) = session.get("title").and_then(Value::as_str) {
             open.title = title.to_owned();
@@ -633,6 +661,12 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
             }
             let open = live.open.as_mut()?;
             if open.busy || (open.receipt_busy.contains_key(&command_id) && !control) {
+                return None;
+            }
+            if command["operation"] == "model"
+                && (!open.can_change_model()
+                    || open.session["model"] == command["payload"]["model"])
+            {
                 return None;
             }
             let same_uncertain = open.uncertain.as_ref().is_some_and(|uncertain| {
@@ -843,10 +877,17 @@ fn maybe_dispatch_queue(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
 /// Open one session: take a handle, read its first page, and start the push
 /// drain that keeps the transcript live.
 fn live_open(state: RwSignal<Live>, rpc: LiveChat, session: LiveSession) {
+    if state.with_untracked(|live| {
+        live.open.as_ref().is_some_and(|open| {
+            open.host_id == session.host_id && open.session_id == session.id && open.error.is_none()
+        })
+    }) {
+        return;
+    }
+    if state.with_untracked(|live| live.open.is_some()) {
+        live_close(state, rpc.clone());
+    }
     state.update(|live| {
-        if live.open.is_some() {
-            return;
-        }
         if let Some(draft) = live.draft {
             draft.set(
                 live.composers
@@ -860,6 +901,7 @@ fn live_open(state: RwSignal<Live>, rpc: LiveChat, session: LiveSession) {
             session_id: session.id.clone(),
             title: session.title.clone(),
             session: json!({}),
+            model_input: ArcRwSignal::new(None),
             timeline: Timeline::default(),
             has_earlier: false,
             truncated: false,
@@ -1112,7 +1154,7 @@ fn live_close(state: RwSignal<Live>, rpc: LiveChat) {
         }
         live.open = None;
     });
-    let Some(handle) = handle else {
+    let Some(handle) = handle.filter(|handle| !handle.is_empty()) else {
         return;
     };
     let close = rpc.close.clone();
@@ -1422,15 +1464,19 @@ fn live_deny(state: RwSignal<Live>, rpc: LiveChat, generation: u64, request: &Va
 
 /// Remove the managed transcript, owner-only, after the deployed confirmation.
 fn live_prune(state: RwSignal<Live>, rpc: LiveChat, generation: u64) {
-    let handle = state.with_untracked(|live| live.open.as_ref().map(|open| open.handle.clone()));
+    let handle = state
+        .try_update(|live| {
+            let open = live.open.as_mut()?;
+            if live.generation != generation || !open.can_prune() {
+                return None;
+            }
+            open.busy = true;
+            Some(open.handle.clone())
+        })
+        .flatten();
     let Some(handle) = handle else {
         return;
     };
-    state.update(|live| {
-        if let Some(open) = live.open.as_mut() {
-            open.busy = true;
-        }
-    });
     let prune = rpc.prune.clone();
     spawn_local(async move {
         let result = call_rpc(&prune, &[JsValue::from_str(&handle)]).await;
@@ -1459,14 +1505,16 @@ fn live_transcript(
     rpc: LiveChat,
     open: Open,
     draft: RwSignal<String>,
-    model: RwSignal<String>,
     drafts: RwSignal<BTreeMap<String, Vec<QuestionDraft>>>,
 ) -> impl IntoView {
     let generation = state.with_untracked(|live| live.generation);
+    let can_change_model = open.can_change_model();
+    let can_prune = open.can_prune();
     let Open {
         session_id,
         title,
         session,
+        model_input,
         timeline,
         has_earlier: _,
         truncated,
@@ -1821,7 +1869,12 @@ fn live_transcript(
         }.into_any());
     }
     let composer_ref = NodeRef::<html::Textarea>::new();
-    let model_ref = NodeRef::<html::Input>::new();
+    let submitted_model = model_input.clone();
+    let current_model = session["model"].as_str().unwrap_or_default().to_owned();
+    let shown_model = {
+        let draft = model_input.clone();
+        move || draft.get().unwrap_or_else(|| current_model.clone())
+    };
     let rpc_send = rpc.clone();
     let composer_idle = session_state == "idle";
     let queue_blocked = !queue.is_empty();
@@ -1985,7 +2038,7 @@ fn live_transcript(
                 <button type="button" disabled=!renameable on:click=move |_| {
                     live_rename(state, rename_rpc.clone(), generation, &title_for_rename);
                 }>"Rename chat"</button>
-                <button type="button" disabled=busy on:click=move |_| {
+                <button type="button" disabled=!can_prune on:click=move |_| {
                     if !confirm("Remove the managed transcript and tool/request content from this Host? Native provider history is separate and stays available.") {
                         return;
                     }
@@ -2053,22 +2106,17 @@ fn live_transcript(
             </form>
             <form on:submit=move |event| {
                 event.prevent_default();
-                let value = model_ref
-                    .get_untracked()
-                    .map(|field| field.value())
-                    .unwrap_or_default();
-                let trimmed = value.trim().to_string();
-                if trimmed.is_empty() || trimmed == model.get_untracked() {
-                    return;
+                if let Some(value) = submitted_model.get_untracked().filter(|value| !value.trim().is_empty()) {
+                    live_model(state, rpc_model.clone(), generation, value.trim());
                 }
-                model.set(trimmed.clone());
-                live_model(state, rpc_model.clone(), generation, &trimmed);
             }>
                 <label>"Model"
-                    <input type="text" maxlength="200" node_ref=model_ref
+                    <input type="text" maxlength="200" disabled=!can_change_model
+                        prop:value=shown_model
+                        on:input=move |event| model_input.set(Some(event_target_value(&event)))
                         placeholder="Provider default" />
                 </label>
-                <button type="submit" disabled=busy>"Apply model"</button>
+                <button type="submit" disabled=!can_change_model>"Apply model"</button>
             </form>
         </section>
     }
@@ -2122,22 +2170,11 @@ pub(super) fn live_panel(
     let state = RwSignal::new(Live::default());
     let draft = RwSignal::new(String::new());
     state.update(|live| live.draft = Some(draft));
-    let model = RwSignal::new(String::new());
     if let Some(request) = scheduled_request {
         let rpc = rpc.clone();
         Effect::new(move |_| {
             let Some(session) = request.get() else { return };
             request.set(None);
-            if state.with_untracked(|live| {
-                live.open.as_ref().is_some_and(|open| {
-                    open.host_id == session.host_id
-                        && open.session_id == session.id
-                        && open.error.is_none()
-                })
-            }) {
-                return;
-            }
-            live_close(state, rpc.clone());
             live_open(state, rpc.clone(), session);
         });
     }
@@ -2213,7 +2250,7 @@ pub(super) fn live_panel(
                 view! { <ul>{rows}</ul> }.into_any()
             })}
             {let rpc_open = rpc.clone(); move || state.with(|live| live.open.clone()).map(|open| {
-                live_transcript(state, rpc_open.clone(), open, draft, model, drafts)
+                live_transcript(state, rpc_open.clone(), open, draft, drafts)
             })}
         </section>
     }

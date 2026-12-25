@@ -675,6 +675,8 @@ async function checkSituationRoom(page, origin, output) {
   const scheduledTranscript = page.getByRole('region', { name: 'Structured agent chat' });
   await scheduledTranscript.getByRole('heading', { name: 'Live chat: Nightly chat transcript' }).waitFor();
   await scheduledTranscript.getByText('The nightly build passed.', { exact: true }).waitFor();
+  assert.ok(await scheduledTranscript.getByRole('button', { name: 'Prune transcript' }).isDisabled(), 'an observer could request transcript deletion');
+  assert.ok(await scheduledTranscript.getByRole('button', { name: 'Apply model' }).isDisabled(), 'an observer could request a model change');
   assert.deepEqual(await page.evaluate(() => window.room.scheduledChatOpens), [
     { hostId: 'ssh', sessionId: 'chat-00000000000000000000000000000003' },
   ]);
@@ -861,6 +863,7 @@ async function main() {
       };
       const history = { key: 'local/claude:fixture-history', id: 'fixture-history', kind: 'conversation', provider: 'claude', title: 'Fixture conversation' };
       const chat = { id: 'chat-00000000000000000000000000000001', provider: 'codex', title: 'Fixture live chat', state: 'idle', managedName: 'hq-000000000001' };
+      const secondChat = { ...chat, id: 'chat-00000000000000000000000000000004', title: 'Second fixture chat', managedName: 'hq-000000000004' };
       let tailscale = Promise.withResolvers();
       let held;
       window.__test = {
@@ -871,6 +874,12 @@ async function main() {
         holdNext: () => { held = Promise.withResolvers(); window.__test.held = false; return true; },
         releaseStale: () => held.resolve({ ...status, port: 65533, writeBlocked: 'stale dialog' }),
         conflict: () => Object.assign(status, { running: false, writeBlocked: 'Remote access settings changed on disk; restart required.' }),
+        stopSecondChat: () => {
+          secondChat.state = 'stopped';
+          window.__test.chatEvents = [{ event: 'chat:events', value: {
+            id: 'second-live-handle', session: secondChat, state: { canControl: true }, events: [],
+          } }];
+        },
       };
       window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
         switch (command) {
@@ -913,15 +922,27 @@ async function main() {
             Object.assign(settings, args.settings);
             return structuredClone(settings);
           case 'chat_live_capabilities': return [{ provider: 'codex', status: 'supported' }];
-          case 'chat_live_list': return [chat];
-          case 'chat_live_open': return { handle: 'fixture-live-handle' };
-          case 'chat_live_ready': return { session: chat, state: { canControl: true }, events: [] };
+          case 'chat_live_list': return [chat, secondChat];
+          case 'chat_live_open': return { handle: args.sessionId === chat.id ? 'fixture-live-handle' : 'second-live-handle' };
+          case 'chat_live_ready': return { session: args.handle === 'fixture-live-handle' ? chat : secondChat, state: { canControl: true }, events: [] };
+          case 'chat_live_submit': {
+            (window.__test.chatSubmits ??= []).push(args);
+            const { commandId, sessionId } = args.command;
+            return { commandId, sessionId, state: 'completed' };
+          }
           case 'chat_live_rename':
             window.__test.chatRename = args;
             chat.title = args.title;
             return { title: chat.title };
-          case 'chat_live_drain': return [];
-          case 'chat_live_close': return { closed: true };
+          case 'chat_live_drain': return window.__test.chatEvents?.splice(0) ?? [];
+          case 'chat_live_prune': {
+            window.__test.chatPrune = args;
+            return { session: secondChat, state: { canControl: true }, events: [] };
+          }
+          case 'chat_live_close': {
+            (window.__test.chatCloses ??= []).push(args.handle);
+            return { closed: true };
+          }
           case 'terminal_snapshot': return { status: 'disabled' };
           case 'terminal_inventory': return [];
           case 'sitrep_tool':
@@ -1029,6 +1050,27 @@ async function main() {
       handle: 'fixture-live-handle', title: 'Renamed fixture chat',
     });
     await chat.screenshot({ path: path.join(output, 'live-chat-renamed.png') });
+    assert.ok(await chat.getByRole('button', { name: 'Prune transcript' }).isDisabled(), 'a running chat must be stopped before its transcript can be pruned');
+    const applyModel = chat.getByRole('button', { name: 'Apply model' });
+    await chat.getByRole('textbox', { name: 'Model', exact: true }).fill('fixture-model');
+    await applyModel.click();
+    await page.waitForFunction(() => window.__test.chatSubmits?.length === 1);
+    await page.getByRole('button', { name: 'Second fixture chat', exact: true }).click();
+    await chat.getByRole('heading', { name: 'Live chat: Second fixture chat' }).waitFor();
+    await page.waitForFunction(() => window.__test.chatCloses?.[0] === 'fixture-live-handle');
+    await chat.getByRole('textbox', { name: 'Model', exact: true }).fill('fixture-model');
+    await applyModel.click();
+    await page.waitForFunction(() => window.__test.chatSubmits?.length === 2);
+    assert.deepEqual(await page.evaluate(() => window.__test.chatSubmits.map(({ handle, command }) => [handle, command.operation, command.payload.model])), [
+      ['fixture-live-handle', 'model', 'fixture-model'], ['second-live-handle', 'model', 'fixture-model'],
+    ]);
+    await page.evaluate(() => window.__test.stopSecondChat());
+    const prune = chat.getByRole('button', { name: 'Prune transcript' });
+    await page.waitForFunction(() => !window.__test.chatEvents.length);
+    assert.ok(await applyModel.isDisabled());
+    page.once('dialog', confirm => confirm.accept());
+    await prune.click();
+    assert.deepEqual(await page.evaluate(() => window.__test.chatPrune), { handle: 'second-live-handle' });
     await chat.getByRole('button', { name: 'Close', exact: true }).click();
     const open = page.getByRole('button', { name: 'Remote access', exact: true });
     try { await open.click({ timeout: 5000 }); }
