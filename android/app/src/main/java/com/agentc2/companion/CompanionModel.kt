@@ -2,10 +2,12 @@ package com.agentc2.companion
 
 import android.app.Application
 import android.content.Intent
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.runtime.*
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.*
 import okhttp3.*
@@ -14,20 +16,26 @@ import org.json.JSONObject
 import java.util.UUID
 import kotlin.random.Random
 
+private val sessionIdentityFields = listOf("key", "hostId", "id", "transport", "chatSessionId")
+
 internal class CompanionModel(
     app: Application,
+    savedState: SavedStateHandle? = null,
     private val gatewayFor: (DeviceCredentials, ConnectionPolicy) -> Gateway
 ) : AndroidViewModel(app) {
-    constructor(app: Application) : this(app, { keys, policy -> Gateway(keys, policy) })
+    constructor(app: Application) : this(app, null, { keys, policy -> Gateway(keys, policy) })
+    constructor(app: Application, savedState: SavedStateHandle) : this(app, savedState, { keys, policy -> Gateway(keys, policy) })
 
+    private val restoredScreen = savedState?.get<Bundle>("companion-screen")
+    private var restoredSession = restoredScreen?.getBundle("session")
     val keys = Pairings(app)
     var address by mutableStateOf(keys.prefs.getString("origin", "").orEmpty())
     var paired by mutableStateOf(false)
     var connected by mutableStateOf(false)
     var status by mutableStateOf("")
-    var tab by mutableStateOf("Sessions")
-    var query by mutableStateOf("")
-    var pins by mutableStateOf(false)
+    var tab by mutableStateOf(restoredScreen?.getString("tab") ?: "Sessions")
+    var query by mutableStateOf(restoredScreen?.getString("query").orEmpty())
+    var pins by mutableStateOf(restoredScreen?.getBoolean("pins") == true)
     var bootstrap by mutableStateOf(JSONObject())
     var inventory by mutableStateOf(JSONObject())
     var commander by mutableStateOf(JSONObject())
@@ -44,7 +52,11 @@ internal class CompanionModel(
     var alert by mutableStateOf("")
     private var monitoredOrigin by mutableStateOf(keys.prefs.getString("monitor", null))
     val monitoring get() = monitoredOrigin?.let { it == ConnectionPolicy.parse(address)?.origin } == true
-    val drafts = mutableStateMapOf<String, String>()
+    val drafts = mutableStateMapOf<String, String>().apply {
+        restoredScreen?.getBundle("drafts")?.let { savedDrafts ->
+            savedDrafts.keySet().forEach { key -> savedDrafts.getString(key)?.let { put(key, it) } }
+        }
+    }
     private var sequence = 0L
     private var vt = TerminalScreen()
     private var gateway: Gateway? = null
@@ -81,6 +93,36 @@ internal class CompanionModel(
     fun supports(method: String) = bootstrap.optJSONArray("capabilities")?.let { list ->
         (0 until list.length()).any { list.optString(it) == method }
     } ?: false
+
+    init {
+        savedState?.setSavedStateProvider("companion-screen", ::saveScreen)
+    }
+
+    private fun saveScreen(): Bundle = Bundle().apply {
+        putString("tab", tab)
+        putString("query", query.take(512))
+        putBoolean("pins", pins)
+        putBundle("session", selected?.let { row ->
+            Bundle().apply {
+                putString("origin", ConnectionPolicy.parse(address)?.origin)
+                for (field in sessionIdentityFields) {
+                    putString(field, row.optString(field))
+                }
+            }
+        } ?: restoredSession)
+        putBundle("drafts", Bundle().apply {
+            // Saved instance state travels in an Android Bundle. Preserve the
+            // open draft first and cap the total across sessions.
+            var remaining = 225_000
+            for ((key, value) in drafts.entries.sortedBy { it.key != draftKey }) {
+                val size = key.length + value.length
+                if (value.isNotEmpty() && size <= remaining) {
+                    putString(key, value)
+                    remaining -= size
+                }
+            }
+        })
+    }
 
     fun connect(input: String = address) {
         val policy = ConnectionPolicy.parse(input) ?: run { status = "Use a private Tailscale address or pairing link."; return }
@@ -291,9 +333,20 @@ internal class CompanionModel(
         val currentRefresh = ++refreshing
         call("state") { if (currentRefresh == refreshing && it is JSONObject) bootstrap = it }
         call("inventory") { result ->
-            if (currentRefresh != refreshing) return@call
-            if (result is JSONObject) inventory = result
-            if (selected != null && handle.isEmpty()) {
+            if (currentRefresh != refreshing || result !is JSONObject) return@call
+            inventory = result
+            val remembered = restoredSession
+            if (remembered != null) {
+                restoredSession = null
+                val origin = ConnectionPolicy.parse(address)?.origin
+                if (origin != null && origin == remembered.getString("origin") && alert.isEmpty()) {
+                    val row = sessions.singleOrNull { candidate ->
+                        !candidate.optBoolean("stale") && sessionIdentityFields
+                            .all { field -> candidate.optString(field) == remembered.getString(field) }
+                    }
+                    if (row != null) open(row) else status = "The session changed while offline."
+                }
+            } else if (selected != null && handle.isEmpty()) {
                 val fresh = sessions.find { it.optString("key") == current }
                 if (fresh != null && fresh.optString("chatSessionId") == selected?.optString("chatSessionId")) open(fresh)
                 else { detach(); status = "The session changed while offline." }
@@ -355,6 +408,7 @@ internal class CompanionModel(
 
     fun detach() {
         view++
+        restoredSession = null
         if (handle.isNotEmpty() && connected) call(if (chat) "chat:close" else "terminal:close", handle)
         handle = ""
         selected = null
