@@ -31,4 +31,41 @@ class NativePolicyTest {
         vt.write("\u001b[?1049l\r\u001b[2Kdone")
         assertEquals("b\ndone", vt.render().trim())
     }
+
+    @Test fun terminalScrollsInsideMarginsWithoutLosingTheHeaderOrFooter() {
+        val screen = TerminalScreen(12, 4)
+        screen.write("Header\r\nFirst\r\nSecond\r\nFooter")
+        screen.write("\u001b[2;3r\u001b[3;1H\r\nThird")
+        assertEquals("Header\nSecond\nThird\nFooter", screen.render())
+        screen.write("\u001b[2;1H\u001bMNew")
+        assertEquals("Header\nNew\nSecond\nFooter", screen.render())
+        screen.write("\u001b[r\u001b[4;1H\r\nAfter")
+        assertEquals("Header\nNew\nSecond\nFooter\nAfter", screen.render())
+    }
+
+    @Test fun terminalRecoversWhenAControlStringIsCancelledOrFollowedByARedraw() {
+        val screen = TerminalScreen(12, 4)
+        screen.write("Start\u001b]title")
+        screen.write(" private\u0018 visible")
+        assertEquals("Start visibl\ne", screen.render())
+        screen.write("\u001bPdata\u001b")
+        screen.write("[2J\u001b[HRedraw\u001b]other\u001b")
+        screen.write("\\ ready")
+        assertEquals("Redraw ready", screen.render())
+        screen.write("\r\n\u001b[3;\u001afinal")
+        assertEquals("Redraw ready\nfinal", screen.render())
+    }
+
+    @Test fun terminalRetainsAstralCharactersAndBoundsCombiningMarksInOneCell() {
+        val screen = TerminalScreen(4, 2)
+        screen.write("😀" + "\u0301".repeat(2000) + "a")
+        assertEquals("😀" + "\u0301".repeat(15) + "a", screen.render())
+    }
+
+    @Test fun terminalIgnoresAnOversizedControlSequenceAndKeepsDrawing() {
+        val screen = TerminalScreen(12, 4)
+        screen.write("Ready\u001b[2;" + "0".repeat(200))
+        screen.write("J for input")
+        assertEquals("Ready for in\nput", screen.render())
+    }
 }

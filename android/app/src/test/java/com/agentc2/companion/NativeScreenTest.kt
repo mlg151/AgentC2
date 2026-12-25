@@ -1,7 +1,6 @@
 package com.agentc2.companion
 
 import androidx.compose.ui.test.*
-import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
 import org.json.JSONArray
@@ -100,8 +99,7 @@ class NativeScreenTest {
             attachSocket(model)
         }
         compose.onNodeWithText("Tools").performClick()
-        compose.onNodeWithText("Resize").performScrollTo().assertIsEnabled()
-            .performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNodeWithText("Resize").performScrollTo().assertIsEnabled().performClick()
         compose.runOnIdle {
             val resize = wire.sent.single { it.getString("method") == "terminal:resize" }.getJSONArray("args")
             assertEquals("observed-terminal", resize.getString(0))
