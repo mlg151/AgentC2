@@ -304,6 +304,44 @@ async function reconnect(label) { const previous = current; await mount({ connec
     await page.getByText(bText, { exact: true }).waitFor({ state: 'hidden' });
     assert.equal(await page.getByText(bText, { exact: true }).count(), 0, 'host change must clear the old queue');
 
+    // A queue write can fail after the Host has replied to a real dispatch.
+    // Keep the action fenced and reconcile the original ID after storage recovers.
+    const persistenceHost = 'receipt-persistence-host';
+    const persistenceKey = `agentc2.prompt-queue.v1.${persistenceHost}.${sessionId}`;
+    session.state = 'running';
+    session.activeTurnId = 'queue-turn';
+    await mount({ hostId: persistenceHost, sessionId });
+    await page.getByRole('status').filter({ hasText: /^running$/ }).waitFor();
+    const queuedText = 'Queue this while the provider is running';
+    await draft.fill(queuedText);
+    await page.getByRole('button', { name: 'Queue', exact: true }).click();
+    await page.getByText(queuedText, { exact: true }).waitFor();
+    assert.equal(await draft.inputValue(), '');
+    let completeDispatch;
+    handlers.set('submit', async (_id, command) => new Promise(resolve => { completeDispatch = () => resolve(receipt(command.commandId)); }));
+    session.state = 'idle';
+    session.activeTurnId = null;
+    await publish('Ready to dispatch persisted prompt');
+    await until(() => typeof completeDispatch === 'function', 'Queued prompt did not dispatch');
+    const dispatchId = commands().at(-1)[2].commandId;
+    await page.evaluate((key) => {
+      const original = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (name, value) {
+        if (name === key) throw new Error('Queue storage unavailable');
+        return original.call(this, name, value);
+      };
+      window.restoreQueueStorage = () => { Storage.prototype.setItem = original; };
+    }, persistenceKey);
+    completeDispatch();
+    const persistenceAlert = page.getByRole('alert').filter({ hasText: 'the action outcome remains uncertain' });
+    await persistenceAlert.getByRole('button', { name: 'Check action status' }).waitFor();
+    assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key))[0].status, persistenceKey), 'dispatching');
+    await page.evaluate(() => window.restoreQueueStorage());
+    handlers.set('receipt', async (_id, commandId) => { assert.equal(commandId, dispatchId); return receipt(commandId); });
+    await persistenceAlert.getByRole('button', { name: 'Check action status' }).click();
+    await page.getByText(queuedText, { exact: true }).waitFor({ state: 'hidden' });
+    assert.equal(commands().filter((call) => call[2].commandId === dispatchId).length, 1);
+
     // Resolve one duplicate row without replaying either retained prompt.
     const duplicateHost = 'duplicate-queue-host';
     const duplicateKey = `agentc2.prompt-queue.v1.${duplicateHost}.${sessionId}`;

@@ -106,8 +106,19 @@ async function scheduledJobs(page) {
   await page.getByRole('button', { name: 'Save schedules', exact: true }).click();
   await page.getByRole('status').filter({ hasText: 'Schedules saved' }).waitFor();
   assert.deepEqual(saved.scheduledJobs[0].schedule, { type: 'interval', minutes: 30 });
-  await page.getByRole('button', { name: 'Open session output', exact: true }).click();
+  let releaseOutput;
+  handlers.set('openOutput', async () => new Promise(resolve => { releaseOutput = resolve; }));
+  const opensBefore = calls.filter(([name]) => name === 'openOutput').length;
+  const outputButton = page.getByRole('button', { name: 'Open session output', exact: true });
+  await outputButton.evaluate(button => { button.click(); button.click(); });
+  await until(() => typeof releaseOutput === 'function', 'Scheduled output did not start opening');
+  assert.equal(calls.filter(([name]) => name === 'openOutput').length, opensBefore + 1);
   assert.deepEqual(last('openOutput'), ['openOutput', key, 'alpha']);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.getByRole('dialog', { name: 'Scheduled jobs' }).isVisible(), true);
+  releaseOutput();
+  await outputButton.waitFor();
+  handlers.set('openOutput', async () => { throw Error('Scheduled output is unavailable'); });
   const chatRun = { ...run, id: 'run-chat', sessionKey: chatKey, hostId: 'beta', status: 'uncertain', retryBlocked: true };
   handlers.set('scheduledRuns', async () => [chatRun]);
   handlers.set('scheduledRetry', async () => [chatRun]);
@@ -117,6 +128,7 @@ async function scheduledJobs(page) {
   assert.deepEqual(last('scheduledRetry'), ['scheduledRetry', 'run-chat']);
   await page.getByRole('button', { name: 'Open session output', exact: true }).click();
   assert.deepEqual(last('openOutput'), ['openOutput', chatKey, 'beta']);
+  await page.getByRole('alert').filter({ hasText: 'Scheduled output is unavailable' }).waitFor();
   await page.screenshot({ path: path.join(directory, 'scheduled-jobs.png') });
   await page.setViewportSize({ width: 960, height: 800 });
   await page.screenshot({ path: path.join(directory, 'scheduled-jobs-narrow.png') });

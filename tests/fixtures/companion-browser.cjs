@@ -32,6 +32,7 @@ async function routePhone(context, service) {
       acknowledge: async id => { service.acknowledge(id); return service.inventory(); },
       create: input => service.create(input, false),
       'session:rename': service.renameSession,
+      'chat:open': service.chats?.open, 'chat:ready': service.chats?.ready, 'chat:close': service.chats?.close,
       'terminal:open': () => service.terminals.open(socket),
       'terminal:ready': service.terminals.ready, 'terminal:close': service.terminals.close,
       'terminal:resize': () => null, 'terminal:previews': service.terminalPreviews,

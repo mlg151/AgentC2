@@ -24,6 +24,24 @@ const path = require('node:path');
   service.terminals.open = async (client) => { service.terminals.handles.set('fixture-handle', { client }); return 'fixture-handle'; };
   service.terminals.ready = async () => ({ text: 'Read-only phone fixture', sequence: 0, state: { id: 'fixture-handle', cols: 100, rows: 30, canControl: false, controller: { id: 'desktop', name: 'Desktop' }, exitCode: null, connection: 'connected' } });
   service.terminals.close = async () => { service.terminals.handles.delete('fixture-handle'); };
+  const chatId = 'chat-00000000000000000000000000000044';
+  const chatHandle = 'fixture-chat-view';
+  const chatCalls = [];
+  service.chats.open = async (sessionId, hostId) => {
+    chatCalls.push(['open', sessionId, hostId]);
+    return chatHandle;
+  };
+  service.chats.ready = async (handle) => {
+    assert.equal(handle, chatHandle);
+    return {
+      id: handle, cursor: 1, latestCursor: 1, retainedFrom: 1, hasMore: false, truncated: false,
+      pendingRequests: [], pendingCommands: [],
+      session: { id: chatId, state: 'idle', provider: 'codex', capabilities: { interrupt: true } },
+      state: { id: handle, sessionId: chatId, canControl: false, controller: { id: 'desktop', name: 'Desktop' }, connection: 'connected' },
+      events: [{ protocolVersion: 1, sessionId: chatId, itemId: 'opening-message', sequence: 1, timestamp: '2026-01-01T00:00:00Z', provider: 'codex', turnId: null, type: 'message.completed', data: { role: 'assistant', text: 'Read-only structured chat on Beta.' } }],
+    };
+  };
+  service.chats.close = async (handle) => { chatCalls.push(['close', handle]); };
   service.exercises = { list: async () => [], capabilities: async () => ({ codex: true, claude: true, antigravity: true }) };
   service.devUrls = async () => [{ url: 'http://localhost:5173', port: 5173, status: 'available', hostId: 'default', localUrl: null, error: null }];
   service.worktrees = async () => [];
@@ -133,6 +151,22 @@ const path = require('node:path');
     assert.equal(store.data.workspace.metadata[sessions[0].key].project, 'Phone project');
     assert.equal(store.data.workspace.metadata[sessions[0].key].notes, 'Phone handoff');
     assert.equal(store.data.workspace.selectedKey, null, 'Phone changes must preserve desktop selection');
+
+    await page.getByRole('button', { name: 'Sessions', exact: true }).click();
+    sessions.push(unit('hq-444444444444', 'Beta live chat', {
+      key: 'beta/tmux:hq-444444444444', hostId: 'beta', hostName: 'Beta host',
+      transport: 'chat', chatSessionId: chatId, canAttach: true,
+    }));
+    events.emit('inventory:updated', await service.inventory());
+    await rows.filter({ hasText: 'Beta live chat' }).click();
+    const chat = page.getByLabel('Structured agent chat');
+    await chat.getByText('Read-only structured chat on Beta.', { exact: true }).waitFor();
+    assert.deepEqual(chatCalls, [['open', chatId, 'beta']]);
+    assert.equal(await chat.getByRole('textbox', { name: 'Message to agent' }).isDisabled(), true);
+    await page.screenshot({ path: path.join(screenshots, 'phone-live-chat-observer.png'), fullPage: true });
+    await page.getByRole('button', { name: 'Sessions', exact: true }).click();
+    await rows.filter({ hasText: 'Beta live chat' }).waitFor();
+    assert.deepEqual(chatCalls, [['open', chatId, 'beta'], ['close', chatHandle]]);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true); assert.deepEqual(errors, []);
     console.log('PASS phone workflow navigation, private HTTP host/preset/OpOrder IDs, notes/project synchronization, and responsive layout');
   } finally { if (stopCoverage) await stopCoverage(); await browser?.close(); }
