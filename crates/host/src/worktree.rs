@@ -18,7 +18,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::{
         ffi::OsStrExt,
-        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     },
     path::{Component, Path, PathBuf},
     process::Stdio,
@@ -33,7 +33,11 @@ use std::{
 use chrono::{DateTime, SecondsFormat, Utc};
 
 use rustix::{
-    fs::{FlockOperation, Mode, OFlags, flock, open, openat},
+    fs::{
+        AtFlags, FileType, FlockOperation, Mode, OFlags, fchmod, flock, mkdirat, open, openat,
+        renameat, statat, unlinkat,
+    },
+    io::Errno,
     process::getuid,
 };
 use serde_json::{Value, json};
@@ -64,6 +68,10 @@ const HUNK_APPLY_LIMIT: usize = 10_000;
 const CHECKPOINT_SUBJECT: &str = "AgentC2 checkpoint: ";
 const CHECKPOINT_INDEX_MARKER: &str = "AgentC2-Index-Blob: ";
 const CHECKPOINT_INDEX_LIMIT: usize = 64 * 1024 * 1024;
+const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -367,16 +375,19 @@ fn git_env(
 /// not trim or UTF-8-convert stdout, and it fails rather than truncating a
 /// snapshot that exceeds the bounded representation limit.
 fn git_bytes(program: Program<'_>, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
+    git_bytes_with_input(program, args, timeout, None, CHECKPOINT_INDEX_LIMIT)
+}
+
+fn git_bytes_with_input(
+    program: Program<'_>,
+    args: &[&str],
+    timeout: Duration,
+    input: Option<&[u8]>,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
     let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
-    match run_capped(
-        program,
-        &args,
-        None,
-        timeout,
-        CHECKPOINT_INDEX_LIMIT,
-        STDERR_LIMIT,
-    )
-    .map_err(|error| format!("Git operation failed: {error}"))?
+    match run_capped(program, &args, input, timeout, limit, STDERR_LIMIT)
+        .map_err(|error| format!("Git operation failed: {error}"))?
     {
         Outcome::Done {
             code: 0, stdout, ..
@@ -431,6 +442,88 @@ fn reject_symlink_components(path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn open_directory(path: &Path, create: bool) -> rustix::io::Result<fs::File> {
+    let mut components = path.components().peekable();
+    let start = if components.peek() == Some(&Component::RootDir) {
+        components.next();
+        "/"
+    } else {
+        "."
+    };
+    let mut current = open(start, DIRECTORY_FLAGS, Mode::empty())?;
+    for component in components {
+        let name = match component {
+            Component::Normal(name) => name,
+            Component::CurDir => continue,
+            _ => return Err(Errno::INVAL),
+        };
+        current = match openat(&current, name, DIRECTORY_FLAGS, Mode::empty()) {
+            Err(Errno::NOENT) if create => {
+                match mkdirat(&current, name, Mode::from_bits_truncate(0o700)) {
+                    Ok(()) | Err(Errno::EXIST) => (),
+                    Err(error) => return Err(error),
+                }
+                openat(&current, name, DIRECTORY_FLAGS, Mode::empty())?
+            }
+            result => result?,
+        };
+    }
+    Ok(fs::File::from(current))
+}
+
+fn secure_storage_directory(path: &Path, kind: &str) -> Result<fs::File, String> {
+    let directory = open_directory(path, true)
+        .map_err(|error| format!("Worktree {kind} directory is unsafe or unavailable: {error}"))?;
+    fchmod(&directory, Mode::from_bits_truncate(0o700))
+        .map_err(|error| format!("Worktree {kind} directory could not be secured: {error}"))?;
+    Ok(directory)
+}
+
+fn create_private_file_at(directory: &fs::File, name: &OsStr) -> rustix::io::Result<fs::File> {
+    openat(
+        directory,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )
+    .map(fs::File::from)
+}
+
+fn read_checkpoint_index(directory: &fs::File) -> Result<Vec<u8>, String> {
+    let file = openat(
+        directory,
+        "index",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map(fs::File::from)
+    .map_err(|error| format!("Checkpoint index is unavailable: {error}"))?;
+    let metadata = || -> Result<fs::Metadata, String> {
+        let metadata = file.metadata().map_err(|error| error.to_string())?;
+        if !metadata.is_file()
+            || metadata.nlink() != 1
+            || metadata.len() > CHECKPOINT_INDEX_LIMIT as u64
+        {
+            return Err("Checkpoint index is unsafe or too large".into());
+        }
+        Ok(metadata)
+    };
+    let before = metadata()?;
+    let mut bytes = Vec::new();
+    (&file)
+        .take(CHECKPOINT_INDEX_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Checkpoint index could not be read: {error}"))?;
+    let after = metadata()?;
+    if bytes.len() as u64 != before.len()
+        || before.len() != after.len()
+        || before.modified().ok() != after.modified().ok()
+    {
+        return Err("Checkpoint index changed during the read; retry the checkpoint".into());
+    }
+    Ok(bytes)
 }
 
 fn checkpoint_path_collision(tracked: &std::collections::BTreeSet<&[u8]>, entry: &[u8]) -> bool {
@@ -813,12 +906,7 @@ impl Service {
             .to_path_buf();
         let common = service.checkpoint_common_directory(path)?;
         let locks = service.root.join("locks");
-        reject_symlink_components(&locks)
-            .map_err(|error| format!("Worktree lock directory is unsafe: {error}"))?;
-        fs::create_dir_all(&locks)
-            .map_err(|error| format!("Worktree lock directory is unavailable: {error}"))?;
-        reject_symlink_components(&locks)
-            .map_err(|error| format!("Worktree lock directory is unsafe: {error}"))?;
+        secure_storage_directory(&locks, "lock")?;
         let sandbox = service
             .sandbox
             .as_ref()
@@ -851,35 +939,29 @@ impl Service {
             .and_then(Value::as_str)
             .ok_or("Invalid worktree operation ID")?;
         let path = wt::record_path(&self.root, operation_id)?;
-        let directory = path
-            .parent()
-            .ok_or("Invalid worktree operation ID".to_owned())?
-            .to_path_buf();
-        fs::create_dir_all(&directory)
-            .map_err(|error| format!("Worktree record directory could not be created: {error}"))?;
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
-            .map_err(|error| format!("Worktree record directory could not be secured: {error}"))?;
-        let temporary = directory.join(format!(
+        let directory = secure_storage_directory(
+            path.parent().ok_or("Invalid worktree record path")?,
+            "record",
+        )?;
+        let name = path.file_name().ok_or("Invalid worktree record path")?;
+        let temporary = format!(
             ".record-{}-{}",
             std::process::id(),
             TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+        );
+        let mut file = create_private_file_at(&directory, OsStr::new(&temporary))
+            .map_err(|error| error.to_string())?;
         let result = (|| -> Result<(), String> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)
-                .map_err(|error| error.to_string())?;
             file.write_all(&wt::save_bytes(record))
                 .map_err(|error| error.to_string())?;
             file.sync_all().map_err(|error| error.to_string())?;
-            fs::rename(&temporary, &path).map_err(|error| error.to_string())?;
+            renameat(&directory, &temporary, &directory, name)
+                .map_err(|error| error.to_string())?;
             Ok(())
         })();
         if result.is_err() {
             // The deployed `finally` unlinks the temporary when it survives.
-            let _ = fs::remove_file(&temporary);
+            let _ = unlinkat(&directory, &temporary, AtFlags::empty());
         }
         result
     }
@@ -889,8 +971,19 @@ impl Service {
     /// changed.
     pub fn load_record(&self, operation_id: &str) -> Result<Option<Value>, String> {
         let path = wt::record_path(&self.root, operation_id)?;
-        let file = match open(
-            &path,
+        let directory =
+            match open_directory(path.parent().ok_or("Invalid worktree record path")?, false) {
+                Ok(directory) => directory,
+                Err(Errno::NOENT) => return Ok(None),
+                Err(error) => {
+                    return Err(format!(
+                        "Worktree record directory is unsafe or unavailable: {error}"
+                    ));
+                }
+            };
+        let file = match openat(
+            &directory,
+            path.file_name().ok_or("Invalid worktree record path")?,
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         ) {
@@ -1275,30 +1368,25 @@ impl Service {
         work: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
         let locks = self.root.join("locks");
-        fs::create_dir_all(&locks)
-            .map_err(|error| format!("Worktree lock directory could not be created: {error}"))?;
-        fs::set_permissions(&locks, fs::Permissions::from_mode(0o700))
-            .map_err(|error| format!("Worktree lock directory could not be secured: {error}"))?;
-        if locks
-            .symlink_metadata()
-            .map(|metadata| metadata.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            return Err("Worktree lock directory is unsafe".to_owned());
-        }
+        let directory = secure_storage_directory(&locks, "lock")?;
         // O_NOFOLLOW rejects a symlinked lock file exactly as the deployed
         // os.open does; any other open error propagates. CLOEXEC is
         // mandatory: a child spawned inside work() (tmux in particular,
         // whose server outlives the call) would otherwise inherit the fd
         // and hold the flock open after this frame returns, deadlocking
         // the next acquire on the same operation.
-        let lock = open(
-            locks.join(format!("{operation_id}.lock")),
-            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        let lock = openat(
+            &directory,
+            format!("{operation_id}.lock"),
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::from_bits_truncate(0o600),
         )
         .map_err(|error| format!("Worktree lock could not be opened: {error}"))?;
         let lock = fs::File::from(lock);
+        let metadata = lock.metadata().map_err(|error| error.to_string())?;
+        if !metadata.is_file() || metadata.nlink() != 1 || metadata.uid() != getuid().as_raw() {
+            return Err("Worktree lock is unsafe".into());
+        }
         flock(&lock, FlockOperation::LockExclusive)
             .map_err(|error| format!("Worktree lock could not be acquired: {error}"))?;
         work()
@@ -2262,25 +2350,27 @@ impl Service {
             .map_err(|error| format!("Worktree Git common directory is unavailable: {error}"))
     }
 
-    fn checkpoint_index_supported(&self, path: &str) -> Result<(), String> {
-        self.checkpoint_index_supported_at(path, None)
+    fn confirm_checkpoint_directory(&self, path: &str, directory: &fs::File) -> Result<(), String> {
+        let current_admin = self.checkpoint_git_directory(path, false)?;
+        let current = open_directory(&current_admin, false)
+            .and_then(|current| rustix::fs::fstat(&current))
+            .map_err(|error| format!("Checkpoint index directory is unavailable: {error}"))?;
+        let original = rustix::fs::fstat(directory).map_err(|error| error.to_string())?;
+        if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino) {
+            return Err(
+                "Checkpoint index directory changed; retry after reviewing the worktree".into(),
+            );
+        }
+        Ok(())
     }
 
-    fn checkpoint_index_supported_at(
-        &self,
-        path: &str,
-        index: Option<&Path>,
-    ) -> Result<(), String> {
-        let index_env = index.map(|index| [(OsStr::new("GIT_INDEX_FILE"), index.as_os_str())]);
-        let env = match index_env.as_ref() {
-            Some(env) => &env[..],
-            None => &[],
-        };
+    fn checkpoint_index_supported_at(&self, path: &str, index: &Path) -> Result<(), String> {
+        let env = [(OsStr::new("GIT_INDEX_FILE"), index.as_os_str())];
         let debug = git_env(
             self.git_program(),
             &["-C", path, "ls-files", "--debug"],
             LONG_TIMEOUT,
-            env,
+            &env,
         )?;
         let mut unsupported = Vec::new();
         for line in debug.lines() {
@@ -2303,7 +2393,7 @@ impl Service {
             self.git_program(),
             &["-C", path, "ls-files", "--stage", "-z"],
             LONG_TIMEOUT,
-            env,
+            &env,
         )?;
         for entry in entries.split('\0').filter(|entry| !entry.is_empty()) {
             let metadata = entry
@@ -2345,24 +2435,19 @@ impl Service {
         let admin = index
             .parent()
             .ok_or("Checkpoint index directory is unavailable")?;
-        let temporary = admin.join(format!(
-            "agentc2-checkpoint-validate-{}",
-            Self::checkpoint_id()?
-        ));
+        let directory = open_directory(admin, false)
+            .map_err(|error| format!("Checkpoint index directory is unavailable: {error}"))?;
+        let name = format!("agentc2-checkpoint-validate-{}", Self::checkpoint_id()?);
+        let temporary = admin.join(&name);
+        let mut file = create_private_file_at(&directory, OsStr::new(&name)).map_err(|error| {
+            format!("Checkpoint index validation could not be created: {error}")
+        })?;
         let result = (|| -> Result<(), String> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)
-                .map_err(|error| {
-                    format!("Checkpoint index validation could not be created: {error}")
-                })?;
             file.write_all(&bytes).map_err(|error| {
                 format!("Checkpoint index snapshot could not be validated: {error}")
             })?;
             drop(file);
-            self.checkpoint_index_supported_at(path, Some(&temporary))
+            self.checkpoint_index_supported_at(path, &temporary)
                 .map_err(|error| {
                     format!("Checkpoint index snapshot is unsupported; no changes made: {error}")
                 })?;
@@ -2378,7 +2463,7 @@ impl Service {
                 format!("Checkpoint index snapshot is unsupported; no changes made: {error}")
             })
         })();
-        let _ = fs::remove_file(&temporary);
+        let _ = unlinkat(&directory, &name, AtFlags::empty());
         result?;
         Ok(bytes)
     }
@@ -2568,44 +2653,48 @@ impl Service {
         let admin = index
             .parent()
             .ok_or("Checkpoint index directory is unavailable")?;
-        let lock = admin.join("index.lock");
+        let directory = open_directory(admin, false)
+            .map_err(|error| format!("Checkpoint index directory is unavailable: {error}"))?;
         // Validate the exact object again immediately before creating the
         // live index lock. A malformed or legacy blob must never replace the
         // live index, even if a checkpoint was crafted outside this service.
         let bytes = self.checkpoint_index_bytes(path, blob)?;
-        let mut lock_created = false;
+        let mut file = create_private_file_at(&directory, OsStr::new("index.lock"))
+            .map_err(|error| format!("Checkpoint index lock could not be created: {error}"))?;
         let result = (|| -> Result<(), String> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&lock)
-                .map_err(|error| format!("Checkpoint index lock could not be created: {error}"))?;
-            lock_created = true;
             file.write_all(&bytes)
                 .and_then(|()| file.sync_all())
                 .map_err(|error| {
                     format!("Checkpoint index snapshot could not be written: {error}")
                 })?;
-            drop(file);
             // The rename replaces the live index, so validate the checkout and
             // session again immediately before this destructive step.
             self.revalidate_checkpoint(payload, expected)?;
-            if let Ok(metadata) = fs::symlink_metadata(&index)
-                && (metadata.file_type().is_symlink() || !metadata.is_file())
-            {
-                return Err("Checkpoint index path is unsafe".to_owned());
+            self.confirm_checkpoint_directory(path, &directory)?;
+            match statat(&directory, "index", AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat)
+                    if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                        && stat.st_nlink == 1 =>
+                {
+                    ()
+                }
+                Err(Errno::NOENT) => (),
+                _ => return Err("Checkpoint index path is unsafe".to_owned()),
             }
-            fs::rename(&lock, &index)
+            let staged = statat(&directory, "index.lock", AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|error| format!("Checkpoint index lock changed: {error}"))?;
+            let written = rustix::fs::fstat(&file).map_err(|error| error.to_string())?;
+            if (staged.st_dev, staged.st_ino, staged.st_nlink)
+                != (written.st_dev, written.st_ino, 1)
+            {
+                return Err("Checkpoint index lock changed; restore aborted".into());
+            }
+            renameat(&directory, "index.lock", &directory, "index")
                 .map_err(|error| format!("Checkpoint index could not be restored: {error}"))?;
-            // The rename moved this lock onto the index. Clearing the flag
-            // keeps cleanup from unlinking a lock another Git process may
-            // have acquired at that pathname in the meantime.
-            lock_created = false;
             Ok(())
         })();
-        if lock_created {
-            let _ = fs::remove_file(&lock);
+        if result.is_err() {
+            let _ = unlinkat(&directory, "index.lock", AtFlags::empty());
         }
         result
     }
@@ -2732,25 +2821,21 @@ impl Service {
             .get("operationId")
             .and_then(Value::as_str)
             .ok_or("Invalid worktree operation ID")?;
-        self.checkpoint_index_supported(path)?;
+        let index = self.checkpoint_git_path(path, "index")?;
+        let admin = index
+            .parent()
+            .ok_or("Checkpoint index directory is unavailable")?;
+        let directory = open_directory(admin, false)
+            .map_err(|error| format!("Checkpoint index directory is unavailable: {error}"))?;
         let head = git(
             self.git_program(),
             &["-C", path, "rev-parse", "HEAD"],
             LONG_TIMEOUT,
         )?;
-        let index = self.checkpoint_git_path(path, "index")?;
-        let metadata = fs::symlink_metadata(&index)
-            .map_err(|error| format!("Checkpoint index is unavailable: {error}"))?;
-        if !metadata.is_file() || metadata.len() as usize > CHECKPOINT_INDEX_LIMIT {
-            return Err("Checkpoint index is unsafe or too large".to_owned());
-        }
-        let index_bytes = fs::read(&index)
-            .map_err(|error| format!("Checkpoint index could not be read: {error}"))?;
-        let admin = index
-            .parent()
-            .ok_or("Checkpoint index directory is unavailable")?;
+        let index_bytes = read_checkpoint_index(&directory)?;
         let id = Self::checkpoint_id()?;
-        let temporary = admin.join(format!("agentc2-checkpoint-{id}"));
+        let temporary_name = format!("agentc2-checkpoint-{id}");
+        let temporary = admin.join(&temporary_name);
         let reference = Self::checkpoint_ref(record, &id)?;
         self.checkpoint_git_path(path, &reference)?;
         // A commit message is not a Git reachability root. Keep the exact
@@ -2758,35 +2843,30 @@ impl Service {
         // prune the snapshot needed by restore.
         let index_reference = format!("refs/agentc2/checkpoint-index/{operation_id}/{id}");
         self.checkpoint_git_path(path, &index_reference)?;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)
+        let mut file = create_private_file_at(&directory, OsStr::new(&temporary_name))
             .map_err(|error| format!("Checkpoint index could not be created: {error}"))?;
-        file.write_all(&index_bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|error| format!("Checkpoint index could not be copied: {error}"))?;
-        drop(file);
         let result = (|| -> Result<Value, String> {
+            file.write_all(&index_bytes)
+                .and_then(|()| file.sync_all())
+                .map_err(|error| format!("Checkpoint index could not be copied: {error}"))?;
+            drop(file);
+            self.confirm_checkpoint_directory(path, &directory)?;
+            self.checkpoint_index_supported_at(path, &temporary)?;
             let index_env = [(OsStr::new("GIT_INDEX_FILE"), temporary.as_os_str())];
-            let temporary_text = temporary
-                .to_str()
-                .ok_or("Checkpoint index path is not valid UTF-8")?;
-            // Hash before write-tree: Git may add cache-tree extensions to the
-            // temporary index, and the saved blob must be the exact original.
-            let index_blob = git(
+            // Persist the exact bytes read from the verified descriptor.
+            let index_blob = git_bytes_with_input(
                 self.git_program(),
-                &[
-                    "-C",
-                    path,
-                    "hash-object",
-                    "-w",
-                    "--no-filters",
-                    temporary_text,
-                ],
+                &["-C", path, "hash-object", "-w", "--no-filters", "--stdin"],
                 LONG_TIMEOUT,
+                Some(&index_bytes),
+                128,
             )?;
+            let index_blob = std::str::from_utf8(&index_blob)
+                .map_err(|_| "Invalid checkpoint index object ID")?
+                .trim();
+            if !valid_tree(index_blob) {
+                return Err("Invalid checkpoint index object ID".into());
+            }
             let index_tree = git_env(
                 self.git_program(),
                 &["-C", path, "write-tree"],
@@ -2878,7 +2958,7 @@ impl Service {
                     "update-ref",
                     "--no-deref",
                     index_reference.as_str(),
-                    index_blob.as_str(),
+                    index_blob,
                 ],
                 LONG_TIMEOUT,
             )?;
@@ -2902,7 +2982,7 @@ impl Service {
                 "commit": commit,
             }))
         })();
-        let _ = fs::remove_file(&temporary);
+        let _ = unlinkat(&directory, &temporary_name, AtFlags::empty());
         result
     }
 

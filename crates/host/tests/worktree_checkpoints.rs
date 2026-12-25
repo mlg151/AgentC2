@@ -907,6 +907,28 @@ fn empty_safety_checkpoint_rolls_back_failed_restore() {
 }
 
 #[test]
+fn checkpoint_requires_a_single_link_to_the_git_index() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    let fixture = Fixture::new();
+    let index = git(
+        &fixture.real_git,
+        &fixture.worktree,
+        &["rev-parse", "--git-path", "index"],
+    );
+    std::fs::hard_link(&index, fixture._root.path().join("another-index-link")).unwrap();
+
+    let error = fixture
+        .service
+        .create_checkpoint(&fixture.request)
+        .unwrap_err();
+    assert!(error.contains("index is unsafe"), "{error}");
+    assert_eq!(
+        fixture.service.checkpoints(&fixture.request).unwrap(),
+        json!([])
+    );
+}
+
+#[test]
 fn checkpoint_index_blob_is_gc_reachable_and_restorable() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let fixture = Fixture::new();

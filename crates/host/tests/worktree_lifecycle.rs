@@ -1104,6 +1104,8 @@ fn archive_rejects_record_redirected_to_unowned_worktree() {
 
 #[test]
 fn unsafe_records_and_locks_are_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+
     let fixture = Fixture::new();
     // A symlinked record is unsafe.
     let records = fixture.service.root().join("records");
@@ -1133,9 +1135,39 @@ fn unsafe_records_and_locks_are_rejected() {
     // A symlinked locks directory is unsafe.
     let locks_target = fixture.root.path().join("locks-elsewhere");
     std::fs::create_dir(&locks_target).unwrap();
+    std::fs::set_permissions(&locks_target, std::fs::Permissions::from_mode(0o750)).unwrap();
     std::os::unix::fs::symlink(&locks_target, fixture.service.root().join("locks")).unwrap();
     let error = fixture.service.prepare(&fixture.payload(44)).unwrap_err();
     assert!(error.contains("lock directory is unsafe"), "{error}");
+    assert_eq!(
+        std::fs::metadata(&locks_target)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o750
+    );
+    assert_eq!(std::fs::read_dir(locks_target).unwrap().count(), 0);
+}
+
+#[test]
+fn record_storage_requires_a_real_records_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let records = fixture.service.root().join("records");
+    let target = fixture.root.path().join("other-directory");
+    std::fs::create_dir_all(fixture.service.root()).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o750)).unwrap();
+    std::os::unix::fs::symlink(&target, &records).unwrap();
+    let record = json!({"operationId": format!("{:032x}", 45u32)});
+    assert!(fixture.service.save_record(&record).is_err());
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o750
+    );
+    assert_eq!(std::fs::read_dir(target).unwrap().count(), 0);
 }
 
 #[test]
