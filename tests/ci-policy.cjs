@@ -143,6 +143,8 @@ assert.ok(preview.steps.some(step => step.uses?.startsWith('actions/download-art
 assert.ok(preview.steps.some(step => step.run?.includes('sha256sum -c SHA256SUMS.txt')));
 assert.ok(preview.steps.some(step => step.run?.includes('check-rust-packaged.sh --ci') && step['timeout-minutes'] < preview['timeout-minutes']));
 assert.ok(preview.steps.some(step => step.run?.includes('rust-desktop-remote-ui.cjs') && step['timeout-minutes'] <= 5));
+assert.ok(inventory.suites.some(suite => suite.file === 'tests/rust-preview-pane.e2e.cjs' && suite.group === 'linux-preview-ui'));
+assert.ok(preview.steps.some(step => step.if === "matrix.shard == 'companion'" && step.run === 'node scripts/run-tests.cjs linux-preview-ui'));
 assert.equal(preview.env.AGENTC2_PREVIEW_MATRIX_RUNS, '2');
 assert.equal(preview.env.AGENTC2_PACKAGED_SSH_HOST, 'agentc2-package-ci');
 console.log('PASS workflow connects the complete native matrix and isolated jobs to the release gate');

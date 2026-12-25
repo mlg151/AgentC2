@@ -8,7 +8,7 @@ function validate(base = root, data = inventory) {
   const files = fs.readdirSync(path.join(base, 'tests'), { recursive: true })
     .map((file) => `tests/${file.replaceAll('\\', '/')}`)
     .filter((file) => /\.([cm]?[jt]sx?|py|sh|ps1)$/.test(file) && !/^tests\/(fixtures|helpers)\//.test(file));
-  const groups = new Set(['core', 'linux-python', 'linux-web', 'linux-chat', 'cleanup']);
+  const groups = new Set(['core', 'linux-python', 'linux-web', 'linux-chat', 'linux-preview-ui', 'cleanup']);
   const ids = new Set();
   const commands = new Set();
   const registered = new Set([...Object.keys(data.nested), ...Object.keys(data.optional)]);

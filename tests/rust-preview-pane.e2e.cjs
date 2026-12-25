@@ -7,7 +7,7 @@ const { chromium } = require('playwright-core');
 
 (async () => {
   const root = path.resolve('crates/desktop/frontend-dist');
-  const output = path.resolve(process.env.AGENTC2_PREVIEW_EVIDENCE_DIR || 'test-results/rust-preview-pane');
+  const output = path.resolve(process.env.AGENTC2_PREVIEW_EVIDENCE_DIR || process.env.AGENTC2_SUITE_ARTIFACTS || 'test-results/rust-preview-pane');
   fs.mkdirSync(output, { recursive: true });
   const browser = await chromium.launch({
     executablePath: process.env.AGENTC2_PREVIEW_CHROMIUM || undefined,
