@@ -40,7 +40,7 @@ window.qaMount = (name, props = {}) => {
   const Component = components[name];
   // The public fixture mount is a commit boundary for the next DOM action.
   // Without it, requestSubmit can still target the previously enabled form.
-  flushSync(() => root.render(<Component key={crypto.randomUUID()} onClose={close} onSave={(settings) => window.invokeBridge('saveSettings', settings)} onExternalSettings={(settings) => window.invokeBridge('externalSettings', settings)} onOpenOutput={(key) => window.invokeBridge('openOutput', key)} onSpecops={props.specops === false ? undefined : () => window.invokeBridge('specops')} {...props} />));
+  flushSync(() => root.render(<Component key={crypto.randomUUID()} onClose={close} onSave={(settings) => window.invokeBridge('saveSettings', settings)} onExternalSettings={(settings) => window.invokeBridge('externalSettings', settings)} onOpenOutput={(key, hostId) => window.invokeBridge('openOutput', key, hostId)} onSpecops={props.specops === false ? undefined : () => window.invokeBridge('specops')} {...props} />));
 };
 window.qaEmit = (name, detail) => window.dispatchEvent(new CustomEvent(name, { detail }));
 window.qaUnmount = () => root.render(<p>Dialog unmounted</p>);
