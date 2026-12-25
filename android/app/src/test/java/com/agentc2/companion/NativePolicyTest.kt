@@ -8,6 +8,17 @@ import org.robolectric.RobolectricTestRunner
 @RunWith(RobolectricTestRunner::class)
 @org.robolectric.annotation.Config(sdk = [29, 33, 35])
 class NativePolicyTest {
+    @Test fun markdownCodeBlocksKeepOtherFenceCharactersAndShorterRuns() {
+        val backticks = "`".repeat(4)
+        val shortFence = "`".repeat(3)
+        val text = "$backticks kotlin\n# inside\n$shortFence\n~~~\n$backticks\n# outside"
+        val formatted = chatText(text)
+        assertEquals("# inside\n$shortFence\n~~~\noutside\n", formatted.text)
+        assertEquals(4, formatted.spanStyles.size)
+        assertEquals(androidx.compose.ui.text.font.FontFamily.Monospace, formatted.spanStyles[2].item.fontFamily)
+        assertEquals(androidx.compose.ui.text.font.FontWeight.Bold, formatted.spanStyles[3].item.fontWeight)
+    }
+
     @Test fun activityUsesNoEmbeddedPage() {
         assertTrue(androidx.activity.ComponentActivity::class.java.isAssignableFrom(MainActivity::class.java))
     }

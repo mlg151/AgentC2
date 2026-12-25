@@ -21,13 +21,30 @@ import androidx.compose.ui.unit.dp
 import org.json.JSONArray
 import org.json.JSONObject
 
+private val codeFence = Regex(" {0,3}(`{3,}|~{3,})(.*)")
+
 /** Render common block Markdown as native text. Never interpret HTML or launch embedded links. */
 internal fun chatText(text: String) = buildAnnotatedString {
-    var fenced = false
+    var openFence: String? = null
     text.lineSequence().forEach { line ->
+        val fence = codeFence.matchEntire(line)?.destructured
+        val active = openFence
+        if (active != null) {
+            if (fence != null && fence.component1().startsWith(active) && fence.component2().isBlank()) {
+                openFence = null
+            } else {
+                withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { appendLine(line) }
+            }
+            return@forEach
+        }
+        if (fence != null) {
+            val (marker, info) = fence
+            if (marker.first() == '~' || '`' !in info) {
+                openFence = marker
+                return@forEach
+            }
+        }
         when {
-            line.startsWith("~~~") || line.startsWith("\u0060\u0060\u0060") -> fenced = !fenced
-            fenced -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace)) { appendLine(line) }
             line.startsWith("#") && line.trimStart('#').startsWith(" ") ->
                 withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { appendLine(line.trimStart('#', ' ')) }
             line.startsWith("- ") -> appendLine("• " + line.drop(2))
