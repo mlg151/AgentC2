@@ -107,6 +107,17 @@ async function reconnect(label) { const previous = current; await mount({ connec
       polls[1].resolve(receipt(polls[1].commandId)); await send.waitFor();
     }
 
+    // A readback may turn an acknowledged send into an uncertain action.
+    // The original text must stay out of the composer after acknowledgment.
+    handlers.set('submit', async (_id, command) => receipt(command.commandId, 'accepted'));
+    handlers.set('receipt', async (_id, commandId) => receipt(commandId, 'unknown'));
+    await draft.fill('Do not restore an uncertain poll'); await send.click();
+    await page.getByRole('status').filter({ hasText: 'A previous action has an uncertain outcome.' }).waitFor();
+    assert.equal(await draft.inputValue(), '');
+    handlers.set('receipt', async (_id, commandId) => receipt(commandId, 'completed'));
+    await page.getByRole('button', { name: 'Check action status', exact: true }).click();
+    await page.getByRole('status').filter({ hasText: 'A previous action has an uncertain outcome.' }).waitFor({ state: 'hidden' });
+
     // A directly unknown submit is terminal for automatic polling and retries.
     handlers.set('submit', async (_id, command) => receipt(command.commandId, 'unknown'));
     const receiptsBefore = calls.filter((call) => call[0] === 'receipt').length;
@@ -316,6 +327,21 @@ async function reconnect(label) { const previous = current; await mount({ connec
     page.once('dialog', (dialog) => dialog.accept());
     await page.getByRole('button', { name: 'Cancel queued prompt 1', exact: true }).click();
     await page.getByText('Original prompt', { exact: true }).waitFor({ state: 'hidden' });
+
+    const otherTab = await context.newPage();
+    await otherTab.goto(new URL('/package.json', page.url()).href);
+    await otherTab.evaluate((key) => localStorage.setItem(key, JSON.stringify([
+      { commandId: '11111111-1111-4111-8111-111111111111', text: 'Awaiting review in another tab', status: 'review' },
+      { commandId: '22222222-2222-4222-8222-222222222222', text: 'Queued behind review in another tab', status: 'queued' },
+    ])), duplicateKey);
+    await page.getByText('Queued behind review in another tab', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Move queued prompt 2 up' }).isDisabled(), true);
+    await page.locator('.chat-queue').screenshot({ path: path.join(directory, 'chat-queue-review-barrier.png') });
+    await otherTab.evaluate((key) => localStorage.setItem(key, '[{"text":"Missing command identity"}]'), duplicateKey);
+    await page.getByRole('alert').filter({ hasText: 'The saved prompt queue could not be read.' }).waitFor();
+    await otherTab.evaluate((key) => localStorage.removeItem(key), duplicateKey);
+    await page.getByText('Queued behind review in another tab', { exact: true }).waitFor({ state: 'hidden' });
+    await otherTab.close();
 
     await page.getByRole('button', { name: 'Detach', exact: true }).click();
     await page.getByRole('status').filter({ hasText: /^Detached$/ }).waitFor();

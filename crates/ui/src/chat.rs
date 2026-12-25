@@ -199,6 +199,7 @@ fn queue_storage() -> Option<js_sys::Object> {
 }
 
 fn queue_key(host_id: &str, session_id: &str) -> String {
+    // The managed session suffix is `chat-` followed by 32 hex digits.
     format!("agentc2.prompt-queue.v1.{host_id}.{session_id}")
 }
 
@@ -238,32 +239,15 @@ fn load_queue(host_id: &str, session_id: &str) -> Vec<Value> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|entry| {
-            let command_id = entry["commandId"].as_str()?;
-            if !chat_live::valid_command_id(command_id) {
-                return None;
+        .filter(|entry| chat_live::valid_queue_entry(entry))
+        .map(|entry| {
+            let mut entry = entry.clone();
+            if entry["status"] == "dispatching" {
+                entry["status"] = json!("review");
             }
-            let text = entry["text"].as_str()?;
-            if !chat_live::valid_prompt_text(text) {
-                return None;
-            }
-            let status = entry["status"].as_str()?;
-            if !matches!(status, "queued" | "dispatching" | "review") {
-                return None;
-            }
-            Some(json!({
-                "commandId": command_id,
-                "text": text,
-                "status": if status == "dispatching" { "review" } else { status },
-            }))
+            entry
         })
         .collect::<Vec<_>>()
-}
-
-/// Inspect the persisted JSON, not just the filtered in-memory projection.
-/// A normal save must not erase duplicate evidence written by another view.
-fn raw_queue_has_duplicate_ids(host_id: &str, session_id: &str) -> bool {
-    chat_live::raw_queue_save_blocked(read_queue(host_id, session_id))
 }
 
 fn save_queue(open: &Open, queue: &[Value]) -> bool {
@@ -292,13 +276,19 @@ fn update_queue(
     failure: &str,
     resolve_duplicates: bool,
 ) -> bool {
-    if !resolve_duplicates
+    if (!resolve_duplicates
         && (chat_live::queue_has_duplicate_ids(&open.queue)
-            || chat_live::queue_has_duplicate_ids(&next)
-            || raw_queue_has_duplicate_ids(&open.host_id, &open.session_id))
+            || chat_live::queue_has_duplicate_ids(&next)))
+        || next
+            .iter()
+            .any(|entry| !chat_live::valid_queue_entry(entry))
+        || chat_live::raw_queue_save_blocked(
+            read_queue(&open.host_id, &open.session_id),
+            resolve_duplicates,
+        )
     {
         open.error = Some(
-            "The prompt queue contains duplicate command IDs; explicitly resolve them before saving.".into(),
+            "The saved prompt queue contains duplicate IDs or unreadable entries. Review it before saving.".into(),
         );
         return false;
     }
@@ -726,6 +716,18 @@ fn submit(state: RwSignal<Live>, rpc: LiveChat, generation: u64, command: Value)
             {
                 open.error = Some(
                     "Earlier queued or review prompts must be resolved before this action.".into(),
+                );
+                return None;
+            }
+            if command["operation"] == "send"
+                && chat_live::raw_queue_save_blocked(
+                    read_queue(&open.host_id, &open.session_id),
+                    false,
+                )
+            {
+                open.error = Some(
+                    "The saved prompt queue could not be read safely; review it before sending."
+                        .into(),
                 );
                 return None;
             }
@@ -1607,6 +1609,7 @@ fn live_transcript(
                 }.into_any());
             }
             Some("question.requested") => {
+                let request_id = format!("{generation}/{request_id}");
                 let Some(questions) = request["data"]["questions"].as_array() else {
                     continue;
                 };
@@ -1634,12 +1637,20 @@ fn live_transcript(
                         let option_label = option.clone();
                         let input_ref = NodeRef::<html::Input>::new();
                         let (request_id, multiple) = (request_id.clone(), multiple);
+                        let name = format!("{request_id}/{qi}");
+                        let checked_request = request_id.clone();
+                        let checked_option = option.clone();
                         option_inputs.push(
                             view! {
                                 <label>
                                     <input
                                         type=if multiple { "checkbox" } else { "radio" }
+                                        name=name
                                         node_ref=input_ref
+                                        prop:checked=move || drafts.with(|all| {
+                                            all.get(&checked_request).and_then(|draft| draft.get(qi))
+                                                .is_some_and(|draft| draft.selected.contains(&checked_option))
+                                        })
                                         on:change=move |_| {
                                             let checked = input_ref
                                                 .get_untracked()
@@ -1655,6 +1666,7 @@ fn live_transcript(
                                                 if checked {
                                                     if !multiple {
                                                         draft.selected.clear();
+                                                        draft.written.clear();
                                                     }
                                                     if !draft.selected.contains(&option) {
                                                         draft.selected.push(option.clone());
@@ -1673,12 +1685,17 @@ fn live_transcript(
                     }
                     let written_ref = NodeRef::<html::Input>::new();
                     let request_id_written = request_id.clone();
+                    let written_request = request_id.clone();
                     fields.push(view! {
                         <fieldset>
                             <legend>{prompt}</legend>
                             {option_inputs}
                             <label>"Your answer"
                                 <input type="text" maxlength="10000" node_ref=written_ref
+                                    prop:value=move || drafts.with(|all| {
+                                        all.get(&written_request).and_then(|draft| draft.get(qi))
+                                            .map(|draft| draft.written.clone()).unwrap_or_default()
+                                    })
                                     on:input=move |_| {
                                         let value = written_ref
                                             .get_untracked()
@@ -1689,6 +1706,9 @@ fn live_transcript(
                                                 all.entry(request_id_written.clone()).or_default();
                                             while entry.len() <= qi {
                                                 entry.push(QuestionDraft::default());
+                                            }
+                                            if !multiple && !value.is_empty() {
+                                                entry[qi].selected.clear();
                                             }
                                             entry[qi].written = value;
                                         });
@@ -1744,7 +1764,10 @@ fn live_transcript(
         let command_id = entry["commandId"].as_str().unwrap_or_default().to_owned();
         let text = entry["text"].as_str().unwrap_or_default().to_owned();
         let status = entry["status"].as_str().unwrap_or("queued").to_owned();
-        let queued = status == "queued";
+        let can_move_up = index
+            .checked_sub(1)
+            .is_some_and(|previous| chat_live::can_move_prompt(&queue, index, previous));
+        let can_move_down = chat_live::can_move_prompt(&queue, index, index + 1);
         let review = status == "review";
         let recovery_pending = uncertain.as_ref().is_some_and(|uncertain| {
             uncertain["command"]["commandId"].as_str() == Some(command_id.as_str())
@@ -1757,6 +1780,7 @@ fn live_transcript(
             move |_| {
                 state.update(|live| {
                     if let Some(open) = live.open.as_mut()
+                        && !open.busy
                         && index > 0
                     {
                         let mut next = open.queue.clone();
@@ -1776,6 +1800,7 @@ fn live_transcript(
             move |_| {
                 state.update(|live| {
                     if let Some(open) = live.open.as_mut()
+                        && !open.busy
                         && index + 1 < open.queue.len()
                     {
                         let mut next = open.queue.clone();
@@ -1855,8 +1880,8 @@ fn live_transcript(
                 <span class="chat-queue-text" title=text.clone()>{text.clone()}</span>
                 {if review { view! { <small>"Review needed"</small> }.into_any() } else if status == "dispatching" { view! { <small>"Sending…"</small> }.into_any() } else { view! { <span></span> }.into_any() }}
                 <div class="chat-queue-actions">
-                    <button type="button" aria-label=format!("Move queued prompt {} up", index + 1) disabled=busy || queue_ambiguous || !queued || index == 0 on:click=up>"↑"</button>
-                    <button type="button" aria-label=format!("Move queued prompt {} down", index + 1) disabled=busy || queue_ambiguous || !queued || index + 1 == queue.len() on:click=down>"↓"</button>
+                    <button type="button" aria-label=format!("Move queued prompt {} up", index + 1) disabled=busy || queue_ambiguous || !can_move_up on:click=up>"↑"</button>
+                    <button type="button" aria-label=format!("Move queued prompt {} down", index + 1) disabled=busy || queue_ambiguous || !can_move_down on:click=down>"↓"</button>
                     {orphaned_review.then(|| view! {
                         <button type="button" disabled=busy || receipt_in_flight on:click=check>"Check action status"</button>
                     })}
@@ -2178,8 +2203,7 @@ pub(super) fn live_panel(
             live_open(state, rpc.clone(), session);
         });
     }
-    // Question drafts keyed by request id, so a replaced request can never
-    // apply stale selections to a new one.
+    // Keep drafts scoped to the current attachment and request.
     let drafts = RwSignal::new(BTreeMap::<String, Vec<QuestionDraft>>::new());
     let sessions_button = {
         let rpc = rpc.clone();

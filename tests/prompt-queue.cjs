@@ -73,6 +73,11 @@ assert.deepEqual(queue.loadPromptQueue('host', 'session'), [
   { commandId: id, text: 'reviewed', status: 'review' },
   { commandId: id, text: 'queued', status: 'queued' },
 ]);
+const malformedEntry = JSON.stringify([{ commandId: other, text: 'Missing status' }, entry()]);
+localStorage.setItem(key, malformedEntry);
+assert.equal(queue.savePromptQueue('host', 'session', [entry('changed')]), false);
+assert.equal(queue.savePromptQueue('host', 'session', [], true), false);
+assert.equal(localStorage.getItem(key), malformedEntry);
 
 // Normal saves inspect both raw and incoming duplicates; explicit resolution
 // only bypasses duplicate quarantine for a valid stored array.
@@ -81,8 +86,19 @@ assert.equal(queue.savePromptQueue('host', 'session', [entry('fresh')]), true);
 assert.equal(queue.savePromptQueue('host', 'session', [entry('fresh')]), true);
 const stored = JSON.stringify([entry('stored')]);
 localStorage.setItem(key, stored);
+assert.equal(queue.promptQueueMatchesStorage('host', 'session', [entry('stored')]), true);
+assert.equal(queue.promptQueueMatchesStorage('host', 'session', [entry('old content')]), false);
+assert.equal(queue.promptQueueMatchesStorage('host', 'session', [{ ...entry('stored'), commandId: other }]), false);
+assert.equal(queue.promptQueueMatchesStorage('host', 'session', [entry('stored', 'review')]), false);
+assert.equal(queue.promptQueueMatchesStorage('host', 'session', []), false);
+assert.equal(queue.savePromptQueue('host', 'session', [], false, [entry('old content')]), false);
 assert.equal(queue.savePromptQueue('host', 'session', [entry('incoming'), entry('incoming')]), false);
 assert.equal(localStorage.getItem(key), stored);
+localStorage.setItem(key, JSON.stringify([entry('stored', 'dispatching')]));
+assert.equal(queue.promptQueueMatchesStorage('host', 'session', [entry('stored', 'review')]), true);
+assert.equal(queue.savePromptQueue('host', 'session', [], false, [entry('stored', 'review')]), true);
+localStorage.setItem(key, 'invalid JSON');
+assert.equal(queue.promptQueueMatchesStorage('host', 'session', []), false);
 values.clear();
 const setItem = localStorage.setItem;
 localStorage.setItem = () => { throw Error('storage blocked'); };
@@ -95,6 +111,16 @@ assert.deepEqual(queue.queuedPromptCommand('session', entry('hello')), {
 // Queue submission fencing covers every short-circuit and queued/review state.
 const queued = [entry('first')];
 const unrelated = { ...entry('other'), commandId: other };
+const inReview = { ...unrelated, status: 'review' };
+const inFlight = { ...unrelated, status: 'dispatching' };
+const rowBeforeReview = [queued[0], inReview];
+const rowAfterDispatch = [inFlight, queued[0]];
+assert.strictEqual(queue.moveQueuedPrompt(rowBeforeReview, 0, 1), rowBeforeReview);
+assert.strictEqual(queue.moveQueuedPrompt(rowAfterDispatch, 1, -1), rowAfterDispatch);
+const twoQueued = [queued[0], unrelated];
+assert.strictEqual(queue.moveQueuedPrompt(twoQueued, 0, -1), twoQueued);
+assert.strictEqual(queue.moveQueuedPrompt(twoQueued, 1, 1), twoQueued);
+assert.deepEqual(queue.moveQueuedPrompt(twoQueued, 0, 1), [unrelated, queued[0]]);
 assert.equal(queue.queueSubmissionBlocked(queued, id, 'idle', 'interrupt'), false);
 assert.equal(queue.queueSubmissionBlocked(queued, id, 'running', 'send'), true);
 assert.equal(queue.queueSubmissionBlocked([entry(), entry()], id, 'idle', 'send'), true);

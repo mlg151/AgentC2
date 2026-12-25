@@ -91,18 +91,50 @@ fn raw_duplicate_guard_uses_string_command_ids() {
 
 #[test]
 fn unreadable_raw_queue_fails_closed_before_normal_save() {
-    assert!(chat_live::raw_queue_save_blocked(Err(())));
-    assert!(chat_live::raw_queue_save_blocked(Ok(serde_json::json!(
-        "not an array"
-    ))));
-    assert!(!chat_live::raw_queue_save_blocked(Ok(
-        serde_json::json!([])
-    )));
+    assert!(chat_live::raw_queue_save_blocked(Err(()), false));
+    assert!(chat_live::raw_queue_save_blocked(
+        Ok(serde_json::json!("not an array")),
+        false
+    ));
+    assert!(!chat_live::raw_queue_save_blocked(
+        Ok(serde_json::json!([])),
+        false
+    ));
+    let id = "77777777-7777-4777-8777-777777777777";
     let duplicates = serde_json::json!([
-        {"commandId": "same", "text": "one"},
-        {"commandId": "same", "text": "two"}
+        chat_live::queued_prompt(id, "one"),
+        chat_live::queued_prompt(id, "two")
     ]);
-    assert!(chat_live::raw_queue_save_blocked(Ok(duplicates)));
+    assert!(chat_live::raw_queue_save_blocked(
+        Ok(duplicates.clone()),
+        false
+    ));
+    assert!(!chat_live::raw_queue_save_blocked(Ok(duplicates), true));
+    let malformed = serde_json::json!([
+        chat_live::queued_prompt("77777777-7777-4777-8777-777777777777", "ready"),
+        {"commandId": "88888888-8888-4888-8888-888888888888", "text": "missing status"}
+    ]);
+    assert!(chat_live::raw_queue_save_blocked(
+        Ok(malformed.clone()),
+        false
+    ));
+    assert!(chat_live::raw_queue_save_blocked(Ok(malformed), true));
+}
+
+#[test]
+fn reorder_cannot_cross_a_prompt_waiting_for_a_receipt() {
+    let id = "77777777-7777-4777-8777-777777777777";
+    for status in ["dispatching", "review"] {
+        let mut queue = vec![
+            chat_live::queued_prompt(id, "first"),
+            serde_json::json!({"commandId": "88888888-8888-4888-8888-888888888888", "text": "waiting", "status": status}),
+            chat_live::queued_prompt("99999999-9999-4999-8999-999999999999", "later"),
+        ];
+        let original = queue.clone();
+        assert!(!chat_live::move_prompt(&mut queue, 0, 2));
+        assert!(!chat_live::move_prompt(&mut queue, 2, 1));
+        assert_eq!(queue, original);
+    }
 }
 
 #[test]

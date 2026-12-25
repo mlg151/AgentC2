@@ -7,7 +7,8 @@ export interface QueuedPrompt {
   status: QueuedPromptStatus;
 }
 
-const storageKey = (hostId: string, sessionId: string) => `agentc2.prompt-queue.v1.${hostId}.${sessionId}`;
+// Managed session IDs are `chat-` followed by 32 hex digits and have no dots.
+export const promptQueueStorageKey = (hostId: string, sessionId: string) => `agentc2.prompt-queue.v1.${hostId}.${sessionId}`;
 const commandId = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const wellFormed = (value: string) => !/[\uD800-\uDFFF]/.test(value.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ''));
 
@@ -23,45 +24,64 @@ export function queueHasDuplicateCommandIds(queue: readonly unknown[]): boolean 
   return false;
 }
 
+function isQueuedPrompt(entry: unknown): entry is QueuedPrompt {
+  if (!entry || typeof entry !== 'object') return false;
+  const { commandId: id, text, status } = entry as Partial<QueuedPrompt>;
+  return typeof id === 'string' && commandId.test(id)
+    && typeof text === 'string' && text.length <= 200000 && Boolean(text.trim())
+    && !text.includes('\0') && wellFormed(text)
+    && (status === 'queued' || status === 'dispatching' || status === 'review');
+}
+
+function storedQueue(key: string): unknown[] | null {
+  const value: unknown = JSON.parse(localStorage.getItem(key) ?? '[]');
+  return Array.isArray(value) ? value : null;
+}
+
+function matchesQueue(stored: QueuedPrompt[], displayed: QueuedPrompt[]): boolean {
+  return stored.length === displayed.length && stored.every((entry, index) => {
+    const current = displayed[index];
+    return entry.commandId === current.commandId && entry.text === current.text
+      && (entry.status === current.status || (entry.status === 'dispatching' && current.status === 'review'));
+  });
+}
+
+export function promptQueueMatchesStorage(hostId: string, sessionId: string, queue: QueuedPrompt[]): boolean {
+  try {
+    const stored = storedQueue(promptQueueStorageKey(hostId, sessionId));
+    return stored !== null && stored.every(isQueuedPrompt) && matchesQueue(stored, queue);
+  } catch { return false; }
+}
+
 export function loadPromptQueue(hostId: string, sessionId: string): QueuedPrompt[] {
   try {
-    const raw = localStorage.getItem(storageKey(hostId, sessionId));
-    const value: unknown = JSON.parse(raw ?? '[]');
-    if (!Array.isArray(value)) return [];
-    const entries = value.flatMap((entry): QueuedPrompt[] => {
-      if (!entry || typeof entry !== 'object') return [];
-      const candidate = entry as Partial<QueuedPrompt>;
-      if (typeof candidate.commandId !== 'string' || !commandId.test(candidate.commandId) || typeof candidate.text !== 'string' || !wellFormed(candidate.text) || candidate.text.includes('\0') || !candidate.text.trim() || candidate.text.length > 200000 || !['queued', 'dispatching', 'review'].includes(candidate.status || '')) return [];
+    const value = storedQueue(promptQueueStorageKey(hostId, sessionId));
+    return (value ?? []).filter(isQueuedPrompt).map((entry) => {
       // A new view cannot know whether an earlier dispatch was acknowledged.
       // Keep its identity for receipt review instead of replaying it.
-      return [{ commandId: candidate.commandId, text: candidate.text, status: candidate.status === 'dispatching' ? 'review' : candidate.status as QueuedPromptStatus }];
+      return { commandId: entry.commandId, text: entry.text, status: entry.status === 'dispatching' ? 'review' : entry.status };
     });
-    // Keep duplicate IDs visible and quarantined. Filtering them here would
-    // let a later entry dispatch and a subsequent save erase the evidence.
-    return entries;
   } catch { return []; }
 }
 
-export function savePromptQueue(hostId: string, sessionId: string, queue: QueuedPrompt[], resolveDuplicates = false): boolean {
+export function savePromptQueue(hostId: string, sessionId: string, queue: QueuedPrompt[], resolveDuplicates = false, expected?: QueuedPrompt[]): boolean {
   try {
-    const key = storageKey(hostId, sessionId);
-    const raw = localStorage.getItem(key);
-    let current: unknown[] = [];
-    if (raw !== null) {
-      // Missing storage is empty; an empty or non-array value is evidence that
-      // must not be replaced by the loader's empty projection.
-      if (raw === '') return false;
-      const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return false;
-      current = parsed;
-    }
-    // A normal write must not erase an ambiguous stored queue, even when
-    // the caller accidentally supplies a filtered replacement. Explicit
-    // duplicate resolution still requires a valid stored array.
+    const key = promptQueueStorageKey(hostId, sessionId);
+    const current = storedQueue(key);
+    if (current === null || !current.every(isQueuedPrompt) || !queue.every(isQueuedPrompt)) return false;
+    if (expected && !matchesQueue(current, expected)) return false;
     if (queueHasDuplicateCommandIds(queue) || (!resolveDuplicates && queueHasDuplicateCommandIds(current))) return false;
     localStorage.setItem(key, JSON.stringify(queue));
     return true;
   } catch { return false; }
+}
+
+export function moveQueuedPrompt(queue: QueuedPrompt[], index: number, direction: -1 | 1): QueuedPrompt[] {
+  const neighbor = index + direction;
+  if (queue[index]?.status !== 'queued' || queue[neighbor]?.status !== 'queued') return queue;
+  const next = [...queue];
+  [next[index], next[neighbor]] = [next[neighbor], next[index]];
+  return next;
 }
 
 export function queuedPromptCommand(sessionId: string, entry: QueuedPrompt): ChatCommand {

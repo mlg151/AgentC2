@@ -344,7 +344,6 @@ fn reconcile(
 }
 
 /// Validate the UUID shape used by persisted queue entries and v1 commands.
-#[cfg(target_arch = "wasm32")]
 pub fn valid_command_id(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(index, byte)| {
@@ -576,8 +575,15 @@ pub fn prompt_command(session_id: &str, entry: &Value) -> Value {
     )
 }
 
+pub fn can_move_prompt(queue: &[Value], from: usize, to: usize) -> bool {
+    from != to
+        && queue
+            .get(from.min(to)..=from.max(to))
+            .is_some_and(|range| range.iter().all(|entry| entry["status"] == "queued"))
+}
+
 pub fn move_prompt(queue: &mut Vec<Value>, from: usize, to: usize) -> bool {
-    if from == to || from >= queue.len() || to >= queue.len() {
+    if !can_move_prompt(queue, from, to) {
         return false;
     }
     let entry = queue.remove(from);
@@ -670,17 +676,24 @@ pub fn queue_has_duplicate_ids(queue: &[Value]) -> bool {
     })
 }
 
-/// A missing queue is empty, but an unreadable or non-array raw value is an
-/// ambiguous persisted state and must never be overwritten by a normal save.
-pub fn raw_queue_save_blocked(queue: Result<Value, ()>) -> bool {
-    queue
-        .map(|value| {
-            value
-                .as_array()
-                .map(|entries| queue_has_duplicate_ids(entries))
-                .unwrap_or(true)
-        })
-        .unwrap_or(true)
+pub fn valid_queue_entry(entry: &Value) -> bool {
+    entry["commandId"].as_str().is_some_and(valid_command_id)
+        && entry["text"].as_str().is_some_and(valid_prompt_text)
+        && matches!(
+            entry["status"].as_str(),
+            Some("queued" | "dispatching" | "review")
+        )
+}
+
+/// Malformed rows must survive even an explicit duplicate resolution.
+pub fn raw_queue_save_blocked(queue: Result<Value, ()>, resolve_duplicates: bool) -> bool {
+    let Ok(queue) = queue else {
+        return true;
+    };
+    queue.as_array().is_none_or(|entries| {
+        entries.iter().any(|entry| !valid_queue_entry(entry))
+            || (!resolve_duplicates && queue_has_duplicate_ids(entries))
+    })
 }
 
 /// Only the oldest ready entry dispatches, and only after the session is idle.

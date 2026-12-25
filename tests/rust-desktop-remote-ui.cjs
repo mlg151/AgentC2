@@ -728,17 +728,22 @@ async function checkLiveChatRecovery(page, origin, output) {
       { commandId: c, text: 'Deferred ready review', status: 'review' },
     ]));
     const receipt = (commandId, state) => ({ commandId, sessionId: chatId, state, result: null, error: null });
-    const page = (pendingCommands = []) => ({
+    const page = (pendingCommands = [], pendingRequests = []) => ({
       id: 'fixture-live-handle', session: structuredClone(chat), events: [], cursor: 1, latestCursor: 1, retainedFrom: 1,
-      hasMore: false, truncated: false, pendingRequests: [], pendingCommands,
+      hasMore: false, truncated: false, pendingRequests, pendingCommands,
       state: { id: 'fixture-live-handle', sessionId: chatId, canControl: true, controller: null, connection: 'connected' },
     });
     const calls = [], pushes = [], pendingReceipts = new Map();
     window.__chatRecovery = {
       calls, failReady: true, readyCalls: 0,
-      push(pendingCommands = [], state) {
+      push(pendingCommands = [], state, pendingRequests = [], message) {
         if (state) chat.state = state;
-        pushes.push({ id: 'fixture-live-handle', event: 'chat:events', value: page(pendingCommands) });
+        const value = page(pendingCommands, pendingRequests);
+        if (message) {
+          value.cursor = value.latestCursor = 2;
+          value.events.push({ sessionId: chatId, sequence: 2, itemId: 'repaint', type: 'message.completed', data: { role: 'assistant', text: message } });
+        }
+        pushes.push({ id: 'fixture-live-handle', event: 'chat:events', value });
       },
       release(commandId, state) {
         const resolve = pendingReceipts.get(commandId);
@@ -791,6 +796,7 @@ async function checkLiveChatRecovery(page, origin, output) {
   const checkC = item('Deferred ready review').getByRole('button', { name: 'Check action status', exact: true });
   await checkC.waitFor();
   assert.equal(await cancelC.isDisabled(), false, 'ready recovery must make an orphaned review cancellable');
+  assert.equal(await item('Receipt B').getByRole('button', { name: /Move queued prompt .* down/ }).isDisabled(), true);
   await checkC.click();
   await page.waitForFunction(id => window.__chatRecovery.calls.some(call => call[0] === 'receipt' && call[1] === id), c);
   page.once('dialog', dialog => dialog.accept()); await cancelC.click();
@@ -827,6 +833,32 @@ async function checkLiveChatRecovery(page, origin, output) {
   await page.evaluate(id => window.__chatRecovery.release(id, 'completed'), a);
   await item('Receipt A').waitFor({ state: 'hidden' });
   await chat.screenshot({ path: path.join(output, 'live-chat-independent-receipts.png') });
+
+  const question = {
+    requestId: 'question-fixture', turnId: 'questions-turn', itemId: 'questions-item',
+    state: 'pending', type: 'question.requested', data: { questions: [
+      { id: 'path', question: 'Which path should I use?', multiple: false, options: ['First path', 'Second path'] },
+      { id: 'notes', question: 'Any extra notes?', multiple: false, options: [] },
+    ] },
+  };
+  await page.evaluate(request => window.__chatRecovery.push([], 'waiting', [request]), question);
+  const questions = chat.locator('.chat-request[aria-label="Agent questions"]');
+  await questions.getByRole('radio', { name: 'First path' }).check();
+  await questions.getByRole('radio', { name: 'Second path' }).check();
+  assert.equal(await questions.getByRole('radio', { name: 'First path' }).isChecked(), false);
+  const textAnswer = questions.getByRole('group', { name: 'Any extra notes?' }).getByRole('textbox');
+  await textAnswer.fill('One extra note.');
+  await page.evaluate(request => window.__chatRecovery.push([], 'waiting', [request], 'Conversation refreshed'), question);
+  await chat.getByText('Conversation refreshed', { exact: true }).waitFor();
+  assert.equal(await questions.getByRole('radio', { name: 'Second path' }).isChecked(), true);
+  assert.equal(await textAnswer.inputValue(), 'One extra note.');
+  await questions.screenshot({ path: path.join(output, 'live-chat-question-draft.png') });
+  await questions.getByRole('button', { name: 'Send answers' }).click();
+  await page.waitForFunction(() => window.__chatRecovery.calls.some(([event, command]) => event === 'submit' && command.operation === 'respond'));
+  assert.deepEqual(await page.evaluate(() => window.__chatRecovery.calls.find(([event, command]) => event === 'submit' && command.operation === 'respond')[1].payload.answers), [
+    { questionId: 'path', answers: ['Second path'] },
+    { questionId: 'notes', answers: ['One extra note.'] },
+  ]);
   console.log('PASS Rust deferred-ready fencing, cancelled late receipt, per-command A/B receipt recovery, and command-scoped journal uncertainty');
 }
 
