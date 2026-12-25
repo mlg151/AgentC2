@@ -1009,10 +1009,13 @@ jobs:
         with:
           name: Rust-Mac-Universal
           path: ${{ runner.temp }}/rust-universal
-      - name: Run the same universal DMG on native Intel
+      - name: Install tmux on the Intel runner
         run: |
           [[ $(uname -m) == x86_64 ]]
           if ! command -v tmux; then bash .github/scripts/setup-intel-macos-tmux.sh; fi
+      - name: Run the same universal DMG on native Intel
+        run: |
+          tmux -V
           version=$(node -p 'require("./package.json").version')
           universal="$RUNNER_TEMP/rust-universal"
           (cd "$universal" && shasum -a 256 -c SHA256SUMS.txt)
