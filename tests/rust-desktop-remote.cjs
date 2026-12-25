@@ -349,6 +349,11 @@ for label, role, action in json.loads(sys.argv[2]):
     if action == 'click':
         assert node.get_action_iface().do_action(0), label
 `, xdotool('getwindowpid', window), JSON.stringify(controls)], { encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'] });
+  const quitFromRemoteAccess = async (window) => {
+    // The dialog also mentions quitting in its help text.
+    try { nativeControls(window, [['Quit AgentC2', 'PUSH_BUTTON', 'click']]); }
+    catch { await click(window, 'Quit AgentC2', true); }
+  };
   const confirmNativeCleanup = (window) => nativeControls(window, [
     ['Confirm permanent history deletion', 'CHECK_BOX', 'click'],
     ['Confirm permanent history deletion', 'CHECK_BOX', 'checked'],
@@ -2084,7 +2089,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     assert.ok(exists());
     assert.equal(await get('/api/v1/state', { Cookie: cookie }), 200);
     await click(window, 'Remote access');
-    await click(window, 'Quit AgentC2', true);
+    await quitFromRemoteAccess(window);
     await until('explicit Quit exits', () => !exists());
     assert.equal(desktop.exitCode, 0);
     assert.ok(await offline());
@@ -2159,7 +2164,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     assert.equal(JSON.parse(readFileSync(state)).enabled, false);
     await survivors();
     if (appImageUpgrade) shortcut(window, 'ctrl+q');
-    else await click(window, 'Quit AgentC2', true);
+    else await quitFromRemoteAccess(window);
     await until('restarted desktop quits', () => !exists());
     assert.equal(desktop.exitCode, 0);
     await survivors();
