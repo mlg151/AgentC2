@@ -96,8 +96,14 @@ class AlertService : Service() {
     private fun connect() {
         val policy = ConnectionPolicy.parse(origin) ?: return end()
         val attempt = ++generation
-        val listener = object : WebSocketListener() {
-            private fun lost(revoked: Boolean) {
+        val listener = CompanionSocketListener(
+            message = { text ->
+                val snapshot = runCatching { JSONObject(text) }.getOrNull()
+                if (snapshot?.optString("event") == "alerts:snapshot" && snapshot.has("items")) {
+                    handler.post { if (generation == attempt) sync(snapshot) }
+                }
+            },
+            disconnected = { revoked ->
                 handler.post {
                     if (generation != attempt) return@post
                     generation++
@@ -111,17 +117,7 @@ class AlertService : Service() {
                     }
                 }
             }
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = lost(response?.code == 401)
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(1000, null)
-                lost(code == 4001 || code == 4003)
-            }
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                val snapshot = runCatching { JSONObject(text) }.getOrNull() ?: return
-                if (snapshot.optString("event") != "alerts:snapshot" || !snapshot.has("items")) return
-                handler.post { if (generation == attempt) sync(snapshot) }
-            }
-        }
+        )
         active = runCatching { Gateway(keys, policy).socket(listener, true) }.getOrElse { end(); null }
     }
 

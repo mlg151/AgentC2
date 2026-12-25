@@ -151,6 +151,46 @@ class NativeScreenTest {
         compose.runOnIdle { assertEquals(1, wire.sent.count { it.getString("method") == "chat:receipt" }) }
     }
 
+    @Test fun unavailableChatReceiptCanBeClearedAfterReviewWithoutResendingTheDraft() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val draft = "Preserve this draft"
+        val wire = compose.runOnIdle {
+            model.paired = true
+            val socket = attachSocket(model)
+            model.selected = obj("key" to "desk/tmux:chat", "transport" to "chat", "chatSessionId" to "chat")
+            model.handle = "chat-handle"
+            model.control = true
+            model.drafts[model.draftKey] = draft
+            socket
+        }
+        fun fail(method: String, error: String) = compose.runOnIdle {
+            val request = wire.sent.removeAt(wire.sent.indexOfFirst { it.getString("method") == method })
+            model.receive(obj("id" to request.getString("id"), "error" to error))
+        }
+        compose.onNodeWithText("Send").performClick()
+        fail("chat:submit", "The connection dropped")
+        compose.onNodeWithText(draft).assertExists()
+        compose.onNodeWithText("Send").assertIsNotEnabled()
+
+        val check = compose.onNodeWithText("Check command receipt")
+        val clear = compose.onNodeWithText("Clear uncertain receipt")
+        check.performClick()
+        fail("chat:receipt", "Chat host is unavailable")
+        clear.assertDoesNotExist()
+
+        check.performClick()
+        fail("chat:receipt", "Command receipt is unavailable; do not automatically resubmit")
+        capture("uncertain-chat-receipt")
+        clear.performClick()
+        compose.onNodeWithText("Cancel").performClick()
+        compose.onNodeWithText("Send").assertIsNotEnabled()
+        clear.performClick()
+        compose.onNodeWithText("Confirm").performClick()
+        compose.onNodeWithText("Send").assertIsEnabled()
+        compose.onNodeWithText(draft).assertExists()
+        compose.runOnIdle { assertTrue(wire.sent.isEmpty()) }
+    }
+
     @Test fun sessionToolsShowOnlyAdvertisedActionsAndKeepObserversReadOnly() {
         val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
         compose.runOnIdle {

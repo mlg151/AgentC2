@@ -65,6 +65,21 @@ internal class Pairings(context: Context) : DeviceCredentials {
     }
 }
 
+/** Only an authenticated revocation frame proves a pairing should be forgotten. */
+internal class CompanionSocketListener(
+    private val message: (String) -> Unit,
+    private val disconnected: (Boolean) -> Unit
+) : WebSocketListener() {
+    override fun onMessage(webSocket: WebSocket, text: String) = message(text)
+
+    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = disconnected(false)
+
+    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+        webSocket.close(1000, null)
+        disconnected(code == 4001)
+    }
+}
+
 internal class Gateway(
     private val pairings: DeviceCredentials,
     val policy: ConnectionPolicy,

@@ -43,9 +43,19 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         model.route(intent)
     }
+    override fun onStart() {
+        super.onStart()
+        model.enterForeground()
+    }
+
+    override fun onStop() {
+        model.leaveForeground()
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
-        model.monitoring = model.keys.prefs.getString("monitor", null) == model.address
+        model.refreshMonitoring()
         if (model.connected) model.refresh()
     }
 }
@@ -297,6 +307,17 @@ private fun Session(m: CompanionModel) {
             if (m.chat) Text(remember(m.transcript) { chatText(m.transcript) }) else Text(m.transcript, Modifier.horizontalScroll(rememberScrollState()),
                 fontFamily = FontFamily.Monospace, fontSize = 13.sp, lineHeight = 16.sp, softWrap = false)
         }
+        if (id.isNotEmpty() && m.unresolved) {
+            Action("Check command receipt", m.connected && !m.busy) { m.checkReceipt() }
+            m.receiptToClear?.let { receipt ->
+                key(receipt) {
+                    Confirm(
+                        "Clear uncertain receipt",
+                        "Check the conversation and provider history first. The original action may already have run."
+                    ) { m.clearUncertainReceipt(receipt) }
+                }
+            }
+        }
         if (!m.control) {
             Text("Observer · " + if (id.isEmpty()) "Opening…" else "read only")
             Button(onClick = { m.take() }, enabled = m.connected && id.isNotEmpty(), modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Take control") }
@@ -310,7 +331,6 @@ private fun Session(m: CompanionModel) {
             m.requests.firstOrNull()?.let { request ->
                 key(request.optString("requestId")) { ReviewRequest(m, request) }
             }
-            if (m.unresolved) Action("Check command receipt") { m.checkReceipt() }
             Row(Modifier.fillMaxWidth()) {
                 OutlinedTextField(draft, { m.drafts[key] = it }, Modifier.weight(1f), maxLines = 4, label = { Text("Message") })
                 val steer = m.chat && m.turn.isNotEmpty()
@@ -318,9 +338,10 @@ private fun Session(m: CompanionModel) {
                     if (m.chat) m.submit(if (steer) "steer" else "send", obj("text" to draft, "expectedTurnId" to m.turn.ifEmpty { null }))
                     else {
                         val text = if (draft.contains('\n')) "\u001b[200~$draft\u001b[201~" else draft
-                        m.call("terminal:write", id, text + "\r")
+                        m.call("terminal:write", id, text + "\r") {
+                            if (m.drafts[key] == draft) m.drafts.remove(key)
+                        }
                     }
-                    m.drafts[key] = ""
                 }
             }
         }

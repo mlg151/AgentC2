@@ -1,5 +1,6 @@
 package com.agentc2.companion
 
+import android.os.Looper
 import okhttp3.*
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.MockResponse
@@ -9,6 +10,8 @@ import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -23,6 +26,165 @@ class NativeGatewayTest {
         override fun read(origin: String) = values[origin]
         override fun save(origin: String, cookie: String) { values[origin] = cookie }
         override fun forget(origin: String) { values.remove(origin) }
+    }
+
+    private fun awaitMain(predicate: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        do {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (predicate()) return
+            Thread.sleep(10)
+        } while (System.nanoTime() < deadline)
+        error("Expected connection transition did not occur")
+    }
+
+    @Test fun failedUpgradeDoesNotForgetTheSavedDesktop() {
+        MockWebServer().use { server ->
+            server.start()
+            val client = OkHttpClient.Builder()
+                .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", server.port)))
+                .retryOnConnectionFailure(false).followRedirects(false).build()
+            val origin = "http://100.64.0.1:43127"
+            credentials.save(origin, "agenthq-tailnet=fixture")
+            val model = CompanionModel(RuntimeEnvironment.getApplication()) { _, policy ->
+                Gateway(credentials, policy, client)
+            }
+            model.keys.prefs.edit().putString("device.$origin", "fixture").commit()
+            model.address = origin
+            model.paired = true
+            val main = shadowOf(Looper.getMainLooper())
+            fun closeWith(code: Int) = MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    webSocket.close(code, null)
+                }
+            })
+            try {
+                server.enqueue(MockResponse().setResponseCode(401))
+                server.enqueue(closeWith(4003))
+                server.enqueue(closeWith(4001))
+                model.connect(origin)
+                awaitMain { model.status.startsWith("Offline") || model.status.startsWith("Device disconnected") }
+                assertTrue(model.paired)
+                assertTrue(model.keys.prefs.contains("device.$origin"))
+                assertEquals("agenthq-tailnet=fixture", server.takeRequest(5, TimeUnit.SECONDS)?.getHeader("Cookie"))
+
+                main.idleFor(2, TimeUnit.SECONDS)
+                assertEquals("agenthq-tailnet=fixture", server.takeRequest(5, TimeUnit.SECONDS)?.getHeader("Cookie"))
+                awaitMain { model.status.startsWith("Offline") }
+                assertTrue(model.keys.prefs.contains("device.$origin"))
+
+                model.leaveForeground()
+                main.idleFor(60, TimeUnit.SECONDS)
+                assertEquals(2, server.requestCount)
+                model.enterForeground()
+                assertEquals("agenthq-tailnet=fixture", server.takeRequest(5, TimeUnit.SECONDS)?.getHeader("Cookie"))
+                awaitMain { model.status.startsWith("Device disconnected") }
+                assertFalse(model.keys.prefs.contains("device.$origin"))
+                assertFalse(model.paired)
+            } finally {
+                model.leaveForeground()
+            }
+        }
+    }
+
+    @Test fun foregroundReconnectRetriesTransportSetupWithoutPairingAgain() {
+        MockWebServer().use { server ->
+            server.start()
+            val client = OkHttpClient.Builder()
+                .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", server.port)))
+                .retryOnConnectionFailure(false).build()
+            val origin = "http://100.64.0.1:43127"
+            val reads = java.util.concurrent.atomic.AtomicInteger()
+            val locallyUnavailable = object : DeviceCredentials {
+                override fun read(origin: String): String? = when (reads.incrementAndGet()) {
+                    2, 3 -> null
+                    else -> "agenthq-tailnet=fixture"
+                }
+                override fun save(origin: String, cookie: String) = error("Reconnect cannot pair")
+                override fun forget(origin: String) = error("Transport setup cannot revoke the pairing")
+            }
+            server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    webSocket.send(obj("event" to "connected").toString())
+                }
+            }))
+            val model = CompanionModel(RuntimeEnvironment.getApplication()) { _, policy ->
+                Gateway(locallyUnavailable, policy, client)
+            }
+            model.address = origin
+            model.keys.prefs.edit().putString("device.$origin", "fixture").commit()
+            val main = shadowOf(Looper.getMainLooper())
+            try {
+                model.enterForeground()
+                awaitMain { reads.get() == 2 && model.status.startsWith("Offline") }
+                main.idleFor(2, TimeUnit.SECONDS)
+                assertEquals(3, reads.get())
+                assertEquals(0, server.requestCount)
+                main.idleFor(3, TimeUnit.SECONDS)
+                awaitMain { model.connected }
+                assertEquals(4, reads.get())
+                assertEquals("agenthq-tailnet=fixture", server.takeRequest(5, TimeUnit.SECONDS)?.getHeader("Cookie"))
+            } finally {
+                model.leaveForeground()
+            }
+        }
+    }
+
+    @Test fun savedDesktopAlertSwitchesToItsOwnDesktopAndRefreshesTheReview() {
+        MockWebServer().use { server ->
+            server.start()
+            val client = OkHttpClient.Builder()
+                .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", server.port)))
+                .retryOnConnectionFailure(false).followRedirects(false).build()
+            val origin = "http://100.64.0.1:43127"
+            credentials.save(origin, "agenthq-tailnet=fixture")
+            val model = CompanionModel(RuntimeEnvironment.getApplication()) { _, policy ->
+                Gateway(credentials, policy, client)
+            }
+            val previous = attachSocket(model)
+            model.handle = "old-handle"
+            model.keys.prefs.edit().putStringSet("origins", setOf(origin)).commit()
+            fun intent() = android.content.Intent().putExtra("origin", origin)
+                .putExtra("alert", "review-1:g1").putExtra("kind", "review")
+            try {
+                model.route(intent())
+                assertEquals("old-handle", model.handle)
+                assertTrue(model.status.startsWith("Pair with"))
+                assertEquals(0, server.requestCount)
+
+                model.keys.prefs.edit().putString("device.$origin", "fixture").commit()
+                model.route(android.content.Intent().putExtra("origin", origin).putExtra("alert", ""))
+                assertEquals("old-handle", model.handle)
+                assertEquals(0, server.requestCount)
+
+                val methods = LinkedBlockingQueue<String>()
+                server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        webSocket.send(obj("event" to "connected").toString())
+                        webSocket.send(obj("event" to "centcom:updated", "value" to obj(
+                            "directives" to org.json.JSONArray().put(obj(
+                                "id" to "review-1", "generation" to "g1", "state" to "pending"
+                            ))
+                        )).toString())
+                    }
+
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        methods.add(JSONObject(text).getString("method"))
+                    }
+                }))
+                model.route(intent())
+                awaitMain { model.connected && model.review == "review-1" }
+                assertEquals(origin, model.address)
+                assertEquals("CENTCOM", model.tab)
+                assertEquals("", model.handle)
+                assertTrue(previous.sent.isEmpty())
+                assertEquals("state", methods.poll(5, TimeUnit.SECONDS))
+                assertEquals("inventory", methods.poll(5, TimeUnit.SECONDS))
+                assertNull(methods.poll(100, TimeUnit.MILLISECONDS))
+            } finally {
+                model.leaveForeground()
+            }
+        }
     }
 
     @Test fun secureInvitationsRejectBadCookiesAndKeepPairingUntilLogoutIsConfirmed() {

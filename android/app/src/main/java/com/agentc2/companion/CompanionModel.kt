@@ -12,8 +12,14 @@ import okhttp3.*
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+import kotlin.random.Random
 
-internal class CompanionModel(app: Application) : AndroidViewModel(app) {
+internal class CompanionModel(
+    app: Application,
+    private val gatewayFor: (DeviceCredentials, ConnectionPolicy) -> Gateway
+) : AndroidViewModel(app) {
+    constructor(app: Application) : this(app, { keys, policy -> Gateway(keys, policy) })
+
     val keys = Pairings(app)
     var address by mutableStateOf(keys.prefs.getString("origin", "").orEmpty())
     var paired by mutableStateOf(false)
@@ -36,7 +42,8 @@ internal class CompanionModel(app: Application) : AndroidViewModel(app) {
     var reviewSection by mutableStateOf("Command Deck")
     var busy by mutableStateOf(false)
     var alert by mutableStateOf("")
-    var monitoring by mutableStateOf(keys.prefs.contains("monitor"))
+    private var monitoredOrigin by mutableStateOf(keys.prefs.getString("monitor", null))
+    val monitoring get() = monitoredOrigin?.let { it == ConnectionPolicy.parse(address)?.origin } == true
     val drafts = mutableStateMapOf<String, String>()
     private var sequence = 0L
     private var vt = TerminalScreen()
@@ -45,10 +52,22 @@ internal class CompanionModel(app: Application) : AndroidViewModel(app) {
     private var epoch = 0
     private var view = 0
     private var retry = 1000L
-    private val callbacks = mutableMapOf<String, (Any?) -> Unit>()
+    private var retryTask: Runnable? = null
+    private var pairing: Job? = null
+    private var foreground = true
+    private data class Reply(
+        val success: (Any?) -> Unit,
+        val failure: ((String) -> Unit)?
+    )
+    private val callbacks = mutableMapOf<String, Reply>()
     private val main = Handler(Looper.getMainLooper())
     private val receipts = app.getSharedPreferences("unresolved-chat", Application.MODE_PRIVATE)
     private var receipt by mutableStateOf("")
+    private var forgettableReceipt by mutableStateOf("")
+    private var submittedDraft: Pair<String, String>? = null
+    val receiptToClear get() = forgettableReceipt.takeIf {
+        it.isNotEmpty() && it == receipt && connected && handle.isNotEmpty() && !busy
+    }
     val current get() = selected?.optString("key").orEmpty()
     val chat get() = selected?.optString("transport") == "chat"
     val sessions get() = inventory.optJSONArray("sessions").rows()
@@ -65,74 +84,137 @@ internal class CompanionModel(app: Application) : AndroidViewModel(app) {
 
     fun connect(input: String = address) {
         val policy = ConnectionPolicy.parse(input) ?: run { status = "Use a private Tailscale address or pairing link."; return }
-        val next = Gateway(keys, policy)
-        val attempt = ++epoch
-        socket?.cancel()
-        socket = null
-        callbacks.clear()
-        connected = false
+        val previousOrigin = gateway?.origin ?: ConnectionPolicy.parse(address)?.origin
+        disconnectControl()
+        gateway = null
+        if (previousOrigin != policy.origin) clearDesktop()
+        address = input
+        retry = 1000
+        val next = gatewayFor(keys, policy)
+        val attempt = epoch
         status = "Connecting…"
-        viewModelScope.launch {
+        pairing = viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) { next.pair() }
                 if (attempt != epoch) return@launch
                 gateway = next
                 address = next.origin
-                socket = next.socket(object : WebSocketListener() {
-                    override fun onMessage(webSocket: WebSocket, text: String) {
-                        val packet = runCatching { JSONObject(text) }.getOrNull() ?: return
-                        main.post { if (attempt == epoch) receive(packet) }
-                    }
-                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                        main.post { if (attempt == epoch) lost(response?.code == 401) }
-                    }
-                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                        webSocket.close(1000, null)
-                        main.post { if (attempt == epoch) lost(code == 4001 || code == 4003) }
-                    }
-                })
+                if (foreground) openControl(next)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (_: Exception) {
                 if (attempt == epoch) status = "Check Tailscale and the desktop. A fresh pairing link may be needed."
             }
         }
     }
 
-    private fun lost(revoked: Boolean) {
+    private fun openControl(next: Gateway) {
         val attempt = ++epoch
+        status = "Connecting…"
+        val listener = CompanionSocketListener(
+            message = { text ->
+                val packet = runCatching { JSONObject(text) }.getOrNull()
+                if (packet != null) main.post { if (attempt == epoch) receive(packet) }
+            },
+            disconnected = { revoked ->
+                main.post { if (attempt == epoch) lost(next, revoked) }
+            }
+        )
+        try {
+            socket = next.socket(listener)
+        } catch (_: Exception) {
+            lost(next, false)
+        }
+    }
+
+    private fun disconnectControl() {
+        epoch++
+        pairing?.cancel()
+        pairing = null
+        retryTask?.let(main::removeCallbacks)
+        retryTask = null
+        socket?.cancel()
+        socket = null
         connected = false
         control = false
         view++
         handle = ""
+        forgettableReceipt = ""
         callbacks.clear()
         busy = false
+    }
+
+    private fun clearDesktop() {
+        detach()
+        paired = false
+        bootstrap = JSONObject()
+        inventory = JSONObject()
+        commander = JSONObject()
+        alert = ""
+        review = ""
+        reviewSection = "Command Deck"
+    }
+
+    private fun forgetDesktop(origin: String) {
+        gateway = null
+        keys.forget(origin)
+        if (keys.prefs.getString("monitor", null) == origin) monitor(false)
+        clearDesktop()
+        drafts.keys.removeAll { it.startsWith("$origin/") }
+        status = "Device disconnected. Pair again from Remote access."
+    }
+
+    private fun lost(next: Gateway, revoked: Boolean) {
+        disconnectControl()
         if (revoked) {
-            keys.forget(address)
-            if (keys.prefs.getString("monitor", null) == address) monitor(false)
-            detach()
-            paired = false
-            drafts.clear()
-            bootstrap = JSONObject()
-            inventory = JSONObject()
-            commander = JSONObject()
-            alert = ""
-            review = ""
-            reviewSection = "Command Deck"
-            status = "Device disconnected. Pair again from Remote access."
-        } else {
+            forgetDesktop(next.origin)
+        } else if (foreground) {
             status = "Offline. Reconnecting without repeating any commands."
-            main.postDelayed({ if (attempt == epoch) connect() }, retry)
+            val attempt = epoch
+            val task = Runnable {
+                retryTask = null
+                if (foreground && attempt == epoch) openControl(next)
+            }
+            retryTask = task
+            main.postDelayed(task, retry + Random.nextLong(retry / 4 + 1))
             retry = (retry * 2).coerceAtMost(30000L)
         }
     }
 
+    fun enterForeground() {
+        foreground = true
+        if (socket != null || retryTask != null || pairing?.isActive == true) return
+        val current = gateway
+        if (current != null) {
+            openControl(current)
+        } else {
+            val saved = ConnectionPolicy.parse(address)?.origin ?: return
+            if (keys.prefs.contains("device.$saved")) connect(saved)
+        }
+    }
+
+    fun leaveForeground() {
+        foreground = false
+        disconnectControl()
+    }
+
     fun logout() {
+        val current = gateway ?: return
         viewModelScope.launch {
             try {
-                withContext(Dispatchers.IO) { gateway?.logout() }
-                socket?.cancel()
-                lost(true)
+                withContext(Dispatchers.IO) { current.logout() }
+                if (gateway === current) {
+                    disconnectControl()
+                    forgetDesktop(current.origin)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (_: Exception) { status = "Logout failed. Revoke this device on the desktop." }
         }
+    }
+
+    fun refreshMonitoring() {
+        monitoredOrigin = keys.prefs.getString("monitor", null)
     }
 
     fun monitor(enable: Boolean) {
@@ -147,10 +229,10 @@ internal class CompanionModel(app: Application) : AndroidViewModel(app) {
             context.stopService(service)
             context.getSystemService(android.app.NotificationManager::class.java).cancelAll()
         }
-        monitoring = enable
+        refreshMonitoring()
     }
 
-    fun call(method: String, vararg args: Any?, then: (Any?) -> Unit = {}) {
+    fun call(method: String, vararg args: Any?, onError: ((String) -> Unit)? = null, then: (Any?) -> Unit = {}) {
         val id = UUID.randomUUID().toString()
         val request = obj("id" to id, "method" to method, "args" to JSONArray(args.toList()))
         if (!connected || socket?.send(request.toString()) != true) {
@@ -158,7 +240,7 @@ internal class CompanionModel(app: Application) : AndroidViewModel(app) {
             status = "Offline. No request sent."
             return
         }
-        callbacks[id] = then
+        callbacks[id] = Reply(then, onError)
         main.postDelayed({
             if (callbacks.remove(id) != null) {
                 busy = false
@@ -174,6 +256,7 @@ internal class CompanionModel(app: Application) : AndroidViewModel(app) {
                 retry = 1000
                 paired = true
                 connected = true
+                gateway?.let { keys.prefs.edit().putString("origin", it.origin).apply() }
                 status = ""
                 bootstrap = value
                 refresh()
@@ -194,9 +277,11 @@ internal class CompanionModel(app: Application) : AndroidViewModel(app) {
             else -> {
                 val callback = callbacks.remove(packet.optString("id")) ?: return
                 if (packet.has("error")) {
-                    status = packet.optString("error").take(500)
+                    val error = packet.optString("error").take(500)
+                    status = error
                     busy = false
-                } else callback(packet.opt("result"))
+                    callback.failure?.invoke(error)
+                } else callback.success(packet.opt("result"))
             }
         }
     }
@@ -244,18 +329,28 @@ internal class CompanionModel(app: Application) : AndroidViewModel(app) {
     fun route(intent: Intent) {
         val target = intent.getStringExtra("origin") ?: return
         // Notification intents never supply a new pairing, grant or command.
-        if (target !in keys.prefs.getStringSet("origins", emptySet()).orEmpty() || target != address) return
+        if (target !in keys.prefs.getStringSet("origins", emptySet()).orEmpty()) return
+        val current = gateway?.origin ?: ConnectionPolicy.parse(address)?.origin
+        val switching = target != current
         val pendingAlert = intent.getStringExtra("alert").orEmpty()
         if (pendingAlert.isEmpty()) {
-            if (connected) refresh() else connect(target)
+            if (!switching) {
+                if (connected) refresh() else if (foreground) enterForeground()
+            }
             return
         }
-        detach()
+        if (switching && !keys.prefs.contains("device.$target")) {
+            status = "Pair with the desktop that sent this alert."
+            return
+        }
+        if (switching) connect(target) else detach()
         review = ""
         reviewSection = "Command Deck"
         alert = pendingAlert
         tab = if (intent.getStringExtra("kind") == "review") "CENTCOM" else "Attention"
-        if (connected) refresh() else connect(target)
+        if (!switching) {
+            if (connected) refresh() else if (foreground) enterForeground()
+        }
     }
 
     fun detach() {
@@ -271,6 +366,7 @@ internal class CompanionModel(app: Application) : AndroidViewModel(app) {
         turn = ""
         busy = false
         receipt = ""
+        forgettableReceipt = ""
         sequence = 0
     }
 
@@ -344,11 +440,15 @@ internal class CompanionModel(app: Application) : AndroidViewModel(app) {
         busy = true
         val key = draftKey
         receipt = commandId
+        forgettableReceipt = ""
         if (!receipts.edit().putString(key, commandId).commit()) {
             busy = false
             receipt = ""
             status = "Unable to save the command ID. Nothing was sent."
             return
+        }
+        if (operation == "send" || operation == "steer") {
+            submittedDraft = commandId to payload.optString("text")
         }
         call("chat:submit", handle, command) { settle(key, commandId, it) }
     }
@@ -356,10 +456,32 @@ internal class CompanionModel(app: Application) : AndroidViewModel(app) {
     fun checkReceipt() {
         val key = draftKey
         val id = receipt
-        call("chat:receipt", handle, id) { settle(key, id, it) }
+        val viewedHandle = handle
+        if (!connected || viewedHandle.isEmpty() || id.isEmpty() || busy) return
+        forgettableReceipt = ""
+        busy = true
+        call("chat:receipt", viewedHandle, id, onError = { error ->
+            if (error == "Command receipt is unavailable; do not automatically resubmit" &&
+                handle == viewedHandle && draftKey == key && receipt == id
+            ) forgettableReceipt = id
+        }) { settle(key, id, it, inspected = true) }
     }
 
-    private fun settle(key: String, id: String, response: Any?) {
+    fun clearUncertainReceipt(expectedId: String) {
+        if (receiptToClear != expectedId) return
+        val key = draftKey
+        if (receipts.getString(key, null) != expectedId) return
+        if (!receipts.edit().remove(key).commit()) {
+            status = "Could not clear the saved receipt."
+            return
+        }
+        receipt = ""
+        forgettableReceipt = ""
+        if (submittedDraft?.first == expectedId) submittedDraft = null
+        status = "Receipt cleared. Check the conversation before repeating the action."
+    }
+
+    private fun settle(key: String, id: String, response: Any?, inspected: Boolean = false) {
         if (key == draftKey) busy = false
         val result = response as? JSONObject ?: return
         if (result.optString("commandId") != id || receipts.getString(key, "") != id ||
@@ -367,14 +489,22 @@ internal class CompanionModel(app: Application) : AndroidViewModel(app) {
         val state = result.optString("state")
         if (state == "completed" || state == "failed") {
             receipts.edit().remove(key).apply()
-            if (key == draftKey) receipt = ""
+            if (submittedDraft?.first == id) {
+                if (state == "completed" && drafts[key] == submittedDraft?.second) drafts.remove(key)
+                submittedDraft = null
+            }
+            if (key == draftKey) {
+                receipt = ""
+                forgettableReceipt = ""
+            }
+        } else if (state == "unknown" && inspected && key == draftKey && receipt == id) {
+            forgettableReceipt = id
         }
         if (key == draftKey) status = if (result.isNull("error")) state else result.optString("error")
     }
 
     override fun onCleared() {
-        epoch++
+        leaveForeground()
         main.removeCallbacksAndMessages(null)
-        socket?.close(1000, "Detached")
     }
 }
