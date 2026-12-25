@@ -758,6 +758,7 @@ jobs:
           sha256sum -c SHA256SUMS.txt
           test "$(cat SOURCE_REVISION.txt)" = "$GITHUB_SHA"
           cp AgentC2-* "$stage/"
+          if test -f LINUX_PUBLISHER_KEY.gpg; then cp LINUX_PUBLISHER_KEY.gpg "$stage/"; fi
           cp REHEARSAL_LINUX_ABI.txt "$stage/AgentC2-$version-linux-x64-signing.txt"
       - name: Upload tested Linux release inputs
         if: needs.release-plan.outputs.rust_release == 'true'
@@ -1278,6 +1279,10 @@ jobs:
             test -d rust-runtime-evidence/Linux-SSH-QA/Linux-SSH-QA-"$shard"
           done
           zip -qr release-assets/rust-runtime-evidence.zip rust-runtime-evidence
+      - name: Verify staged Linux publisher signatures
+        env:
+          AGENTC2_EXPECT_LINUX_GPG: ${{ secrets.LINUX_GPG_PRIVATE_KEY != '' }}
+        run: node scripts/sign-rust-linux-packages.cjs --verify release-assets
       - name: Verify production updater signatures
         if: needs.release-plan.outputs.rust_release == 'true'
         env:

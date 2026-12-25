@@ -71,7 +71,11 @@ for (const name of rustSigningJobs) {
 }
 const publishSteps = workflow.jobs.release.steps;
 const verifySignatures = publishSteps.findIndex((step) => step.run?.includes('verify-rust-release-signatures.sh'));
-assert.ok(verifySignatures >= 0 && verifySignatures < publishSteps.findIndex((step) => step.run?.includes('publish-release.cjs')));
+const publishPackages = publishSteps.findIndex((step) => step.run?.includes('publish-release.cjs'));
+assert.ok(verifySignatures >= 0 && verifySignatures < publishPackages);
+const verifyLinuxPublisher = publishSteps.findIndex((step) => step.run?.includes('sign-rust-linux-packages.cjs --verify'));
+assert.ok(verifyLinuxPublisher >= 0 && verifyLinuxPublisher < publishPackages);
+assert.match(publishSteps[verifyLinuxPublisher].env.AGENTC2_EXPECT_LINUX_GPG, /secrets\.LINUX_GPG_PRIVATE_KEY != ''/);
 const qaDownload = workflow.jobs.release.steps.find((step) => step.with?.pattern === 'Linux-SSH-QA-*');
 assert.equal(qaDownload?.with?.path, 'rust-runtime-evidence/Linux-SSH-QA');
 const evidenceGate = workflow.jobs.release.steps.find((step) => step.name === 'Bundle tested native runtime evidence')?.run;

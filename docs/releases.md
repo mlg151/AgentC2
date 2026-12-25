@@ -18,7 +18,7 @@ Merging to main runs the full build. A matching version tag at a commit on main 
 
 Fresh workspace files request the native Rust onboarding checks; existing v1 files are treated as already configured. Discovery reads SSH configuration, and verification uses bounded, read-only probes without starting sessions or providers. Saving settings or completing the wizard persists the completion flag without changing the workspace layout.
 
-When `LINUX_GPG_PRIVATE_KEY` and optionally `LINUX_GPG_KEY_PASSWORD` are configured on protected release pushes, the native Linux candidate job also creates and verifies detached `.asc` publisher signatures for the AppImage and DEB. These are separate from the Tauri `.sig` update signatures; the GPG private key and password are removed from the signing subprocess environment.
+When `LINUX_GPG_PRIVATE_KEY` and optionally `LINUX_GPG_KEY_PASSWORD` are configured on protected release pushes, the native Linux candidate job creates detached `.asc` publisher signatures for the AppImage and DEB. The publishing job verifies both signatures against the exported `LINUX_PUBLISHER_KEY.gpg` before creating a release draft. These are separate from the Tauri `.sig` update signatures. The signing subprocess receives neither secret as an environment variable.
 
 ## Rust upgrade rehearsals
 

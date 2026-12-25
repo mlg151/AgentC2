@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const { signRustLinuxPackages } = require('../scripts/sign-rust-linux-packages.cjs');
+const { signRustLinuxPackages, verifyRustLinuxPackages } = require('../scripts/sign-rust-linux-packages.cjs');
 
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-rust-signing-test-'));
 try {
@@ -35,10 +35,11 @@ try {
     const gpg = mock.method(require('node:child_process'), 'spawnSync', (file, args, options) => {
       assert.equal(file, 'gpg');
       assert.equal(options.env.LINUX_GPG_PRIVATE_KEY, undefined);
+      if (args.includes('--export')) require('node:fs').writeFileSync(args[args.indexOf('--output') + 1], 'public key');
       return { status: 0 };
     });
     process.exitCode = require(process.argv[1]).main([process.argv[2]]);
-    assert.equal(gpg.mock.callCount(), 5);
+    assert.equal(gpg.mock.callCount(), 6);
   `, cli, directory], { env: { ...env, LINUX_GPG_PRIVATE_KEY: 'fixture' }, encoding: 'utf8' });
   assert.equal(signed.status, 0, signed.stderr);
   assert.match(signed.stdout, /Verified detached signatures for 2 Linux packages/);
@@ -66,6 +67,7 @@ try {
       const output = args[args.indexOf('--output') + 1];
       fs.writeFileSync(output, 'signature');
     }
+    if (args.includes('--export')) fs.writeFileSync(args[args.indexOf('--output') + 1], 'public key');
     return { status: 0, stdout: '', stderr: '' };
   };
   const result = signRustLinuxPackages({
@@ -85,6 +87,31 @@ try {
     assert.equal(call.options.env.KEEP, 'yes');
   }
   assert.equal(calls[0].options.input, 'private');
+  const publicKey = path.join(directory, 'LINUX_PUBLISHER_KEY.gpg');
+  assert.equal(fs.readFileSync(publicKey, 'utf8'), 'public key');
+  const verified = [];
+  verifyRustLinuxPackages({ directory, required: true, execute: (file, args, options) => {
+    assert.equal(file, 'gpgv');
+    assert.equal(args[args.indexOf('--keyring') + 1], publicKey);
+    assert.ok(fs.statSync(options.env.GNUPGHOME).isDirectory());
+    verified.push(args.at(-1));
+    return { status: 0 };
+  } });
+  assert.deepEqual(verified.sort(), [appimage, deb].sort());
+  assert.throws(() => verifyRustLinuxPackages({ directory, execute: () => ({ status: 1, stderr: 'bad signature' }) }), /bad signature/);
+  fs.unlinkSync(`${deb}.asc`);
+  assert.throws(() => verifyRustLinuxPackages({ directory }), /Missing Linux publisher evidence/);
+  fs.unlinkSync(`${appimage}.asc`);
+  fs.unlinkSync(publicKey);
+  assert.throws(() => verifyRustLinuxPackages({ directory, required: true }), /Missing Linux publisher evidence/);
+  assert.deepEqual(verifyRustLinuxPackages({ directory }), []);
+  const verifyCli = [cli, '--verify', directory];
+  const optional = spawnSync(process.execPath, verifyCli, { env: { ...env, AGENTC2_EXPECT_LINUX_GPG: 'false' }, encoding: 'utf8' });
+  assert.equal(optional.status, 0, optional.stderr);
+  assert.match(optional.stdout, /No optional Linux publisher signatures staged/);
+  const required = spawnSync(process.execPath, verifyCli, { env: { ...env, AGENTC2_EXPECT_LINUX_GPG: 'true' }, encoding: 'utf8' });
+  assert.equal(required.status, 1);
+  assert.match(required.stderr, /Missing Linux publisher evidence/);
   console.log('PASS native Linux detached signing, verification, missing-package failure, and secret isolation');
 } finally {
   fs.rmSync(directory, { recursive: true, force: true });
