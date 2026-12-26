@@ -2,6 +2,7 @@ package com.agentc2.companion
 
 import android.app.*
 import android.content.Intent
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import okhttp3.*
@@ -15,6 +16,10 @@ internal class AlertDelta(previous: Set<String>?, current: Set<String>) {
 }
 
 private const val MAX_REMEMBERED_ALERTS = 1024
+private const val SUMMARY_NOTIFICATION_ID = 3
+private const val SUMMARY_DESTINATION_EXTRA = "com.agentc2.companion.summaryDestination"
+internal const val ALERT_SUMMARY = "summary"
+internal const val REVIEW_SUMMARY_KIND = "review-summary"
 
 /** This connection has no control channel, request API or session handle. */
 class AlertService internal constructor(
@@ -155,18 +160,29 @@ class AlertService internal constructor(
         val remembered = current.take(MAX_REMEMBERED_ALERTS).toSet()
         val delta = AlertDelta(previous, current)
         delta.resolved.forEach { manager.cancel(it, 2) }
-        val previousSummary = keys.prefs.getStringSet("summary.$origin", emptySet()).orEmpty().intersect(remembered)
-        val summary = if (delta.raised.size > 1) previousSummary + delta.raised else previousSummary
+        val activeSummary = manager.activeNotifications.firstOrNull { it.id == SUMMARY_NOTIFICATION_ID }?.notification
+        val retainedSummary = if (activeSummary == null) emptySet() else
+            keys.prefs.getStringSet("summary.$origin", emptySet()).orEmpty().intersect(remembered)
+        val newGroup = delta.raised.size > 1
+        val summary = if (newGroup) retainedSummary + delta.raised else retainedSummary
         val visibleSummary = summary.intersect(rows.keys)
         val kinds = visibleSummary.map { rows.getValue(it).optString("kind") }.toSet()
         val summaryChannel = listOf("review", "failure", "input", "completion").firstOrNull { channel ->
             channel in kinds && manager.getNotificationChannel(channel)?.importance?.let { it > NotificationManager.IMPORTANCE_NONE } == true
         }
         if (summaryChannel == null) {
-            if (!truncated || summary.isEmpty()) manager.cancel(3)
-        } else if (delta.raised.size > 1 || delta.resolved.isNotEmpty()) {
-            manager.notify(3, builder(summaryChannel).setContentText("Pending updates · " + visibleSummary.size)
-                .setContentIntent(tap("summary", "inbox")).setAutoCancel(true).build())
+            if (activeSummary != null && (!truncated || summary.isEmpty())) manager.cancel(SUMMARY_NOTIFICATION_ID)
+        } else {
+            val text = "Pending updates · " + visibleSummary.size
+            val destination = if (kinds == setOf("review") && visibleSummary.size == summary.size) REVIEW_SUMMARY_KIND else "inbox"
+            val presentationChanged = activeSummary != null && (activeSummary.channelId != summaryChannel ||
+                activeSummary.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() != text ||
+                activeSummary.extras.getString(SUMMARY_DESTINATION_EXTRA) != destination)
+            if (newGroup || presentationChanged) {
+                manager.notify(SUMMARY_NOTIFICATION_ID, builder(summaryChannel).setContentText(text)
+                    .addExtras(Bundle().apply { putString(SUMMARY_DESTINATION_EXTRA, destination) })
+                    .setContentIntent(tap(ALERT_SUMMARY, destination)).setAutoCancel(true).build())
+            }
         }
         if (delta.raised.size == 1) {
             val id = delta.raised.first()

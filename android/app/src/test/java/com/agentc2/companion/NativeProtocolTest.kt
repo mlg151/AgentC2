@@ -425,6 +425,62 @@ class NativeProtocolTest {
         }
     }
 
+    @Test fun groupedNotificationsRouteReviewsAndKeepMixedGroupsInTheInbox() {
+        val controller = Robolectric.buildService(AlertService::class.java).create()
+        val service = controller.get()
+        val manager = service.getSystemService(NotificationManager::class.java)
+        shadowOf(manager).setNotificationsEnabled(true)
+        fun snapshot(vararg alerts: Pair<String, String>) = service.sync(obj("items" to JSONArray(alerts.map { (id, kind) ->
+            obj("id" to id, "kind" to kind, "generation" to "v1", "target" to "private-session")
+        })))
+        fun summary() = manager.activeNotifications.single { it.id != 1 }.notification
+        try {
+            snapshot()
+            snapshot("one" to "review", "two" to "review")
+            assertEquals("Pending updates · 2", summary().extras.getCharSequence(Notification.EXTRA_TEXT))
+            assertEquals(Notification.VISIBILITY_PRIVATE, summary().visibility)
+            assertFalse(summary().extras.toString().contains("private-session"))
+            assertTrue(summary().actions.isNullOrEmpty())
+            val reviewTap = shadowOf(summary().contentIntent).savedIntent
+            assertEquals("summary", reviewTap.getStringExtra("alert"))
+            assertEquals("review-summary", reviewTap.getStringExtra("kind"))
+
+            snapshot("two" to "review", "three" to "review", "four" to "input")
+            assertEquals("Pending updates · 3", summary().extras.getCharSequence(Notification.EXTRA_TEXT))
+            assertEquals("inbox", shadowOf(summary().contentIntent).savedIntent.getStringExtra("kind"))
+        } finally {
+            controller.destroy()
+        }
+    }
+
+    @Test fun dismissedSummaryStaysDismissedAcrossReconnectAndResolution() {
+        val controller = Robolectric.buildService(AlertService::class.java).create()
+        val service = controller.get()
+        val manager = service.getSystemService(NotificationManager::class.java)
+        shadowOf(manager).setNotificationsEnabled(true)
+        fun snapshot(vararg ids: String) = service.sync(obj("items" to JSONArray(ids.map { id ->
+            obj("id" to id, "kind" to id.substringBefore('-'), "generation" to "v1")
+        })))
+        fun summaryPosted() = manager.activeNotifications.any { it.id == 3 }
+        try {
+            snapshot("input-baseline")
+            snapshot("input-baseline", "review-one", "review-two")
+            assertTrue(summaryPosted())
+            manager.cancel(3)
+            snapshot("input-baseline", "review-one", "review-two")
+            assertFalse(summaryPosted())
+            snapshot("review-one", "review-two")
+            assertFalse("Resolving an unrelated baseline alert must not repost a dismissed group", summaryPosted())
+            snapshot("review-one")
+            assertFalse("Resolving a grouped alert must not repost a dismissed group", summaryPosted())
+            snapshot("review-one", "input-new", "review-new")
+            val newSummary = manager.activeNotifications.single { it.id == 3 }.notification
+            assertEquals("Pending updates · 2", newSummary.extras.getCharSequence(Notification.EXTRA_TEXT))
+        } finally {
+            controller.destroy()
+        }
+    }
+
     @Test fun previewsRequireSameTailnetHostAndIsolatedPort() {
         assertNotNull(previewUri(origin, "https://desk.tail.ts.net:8443/path"))
         listOf("http://desk.tail.ts.net:8443", "https://other.ts.net:8443", origin, "https://desk.tail.ts.net",

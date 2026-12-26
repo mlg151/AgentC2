@@ -1500,8 +1500,63 @@ class NativeScreenTest {
             val writes = wire.sent.filter { it.getString("method") == "centcom:decide-directive" }
             assertEquals(1, writes.size)
             assertEquals(JSONArray(listOf("two", "approve", "verified-revision")).toString(), writes.single().getJSONArray("args").toString())
-            assertTrue(wire.sent.none { it.getString("method") in listOf("terminal:open", "terminal:take", "attention:ack") })
+            assertTrue(wire.sent.all { it.getString("method") in listOf("state", "inventory", "centcom:decide-directive") })
         }
+    }
+
+    @Test fun reviewSummariesRefreshTheQueueAndMixedSummariesKeepBothDestinationsReachable() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val capabilities = obj("capabilities" to JSONArray(listOf("alerts:stream", "centcom:state")))
+        val sessionKey = "build/tmux:alpha"
+        val inventory = obj("sessions" to JSONArray().put(obj("id" to "alpha", "key" to sessionKey,
+            "hostId" to "build", "transport" to "terminal", "canAttach" to true)),
+            "attention" to JSONArray().put(obj("id" to "one", "generation" to "one-gen", "kind" to "completion",
+                "confidence" to "confirmed", "sessionKey" to sessionKey, "createdAt" to "2026-06-01T14:30:00Z")))
+        val proposals = obj("revision" to "current", "config" to obj("authority" to "gated"),
+            "automations" to JSONArray(listOf(
+                obj("id" to "two", "generation" to "two-gen", "state" to "proposed", "title" to "Review the build schedule"),
+                obj("id" to "three", "generation" to "three-gen", "state" to "proposed", "title" to "Review the QA schedule")
+            )))
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.bootstrap = capabilities
+            attachSocket(model).also {
+                model.keys.prefs.edit().putStringSet("origins", setOf(model.address))
+                    .putString("monitor", model.address).putString("sync.${model.address}", "14:30").apply()
+                model.refreshMonitoring()
+            }
+        }
+        fun tapSummary(kind: String) = compose.runOnIdle {
+            model.route(android.content.Intent().putExtra("origin", model.address)
+                .putExtra("alert", "summary").putExtra("kind", kind))
+        }
+        fun finishRead(state: org.json.JSONObject) = compose.runOnIdle {
+            assertTrue(wire.sent.all { it.getString("method") in listOf("state", "inventory", "centcom:state") })
+            wire.reply(model, "state", capabilities)
+            wire.reply(model, "inventory", inventory)
+            wire.reply(model, "centcom:state", state)
+        }
+
+        tapSummary("inbox")
+        finishRead(proposals)
+        compose.onNodeWithText("completion · confirmed").assertIsDisplayed()
+        compose.onNodeWithText("Open", substring = false).assertIsEnabled()
+        compose.onNodeWithText("Open CENTCOM reviews · 2").assertIsDisplayed()
+        capture("mixed-alert-summary")
+        compose.onNodeWithText("Open CENTCOM reviews · 2").performClick()
+        compose.onNodeWithText("Checking current CENTCOM reviews…").assertIsDisplayed()
+        finishRead(proposals)
+        compose.onNodeWithText("Review the build schedule").assertIsDisplayed()
+        compose.onNodeWithText("Review the QA schedule").assertExists()
+        compose.onNodeWithText("Confirm").assertDoesNotExist()
+
+        tapSummary("review-summary")
+        compose.onNodeWithText("Checking current CENTCOM reviews…").assertIsDisplayed()
+        compose.onNodeWithText("Review the build schedule").assertDoesNotExist()
+        finishRead(obj("revision" to "no-pending", "config" to obj("authority" to "gated")))
+        compose.onNodeWithText("No pending CENTCOM reviews.").assertIsDisplayed()
+        compose.onNodeWithText("No Directives").assertIsDisplayed()
+        compose.runOnIdle { assertTrue(wire.sent.isEmpty()) }
     }
 
     @Test fun opensReviewsWithoutTakingControlOrSendingDecisions() {

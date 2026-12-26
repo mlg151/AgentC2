@@ -101,6 +101,7 @@ internal class CompanionModel(
     val pending get() = commander.optJSONArray("directives").rows().filter { it.optString("state") == "pending" }
     val proposals get() = commander.optJSONArray("automations").rows().filter { it.optString("state") == "proposed" }
     val checkingReviewAlert get() = tab == "CENTCOM" && alert.isNotEmpty()
+    val checkingReviewSummary get() = checkingReviewAlert && alert == ALERT_SUMMARY
     val draftKey get(): String {
         val key = address + "/" + current + "/" + selected?.optString("chatSessionId").orEmpty()
         val generation = (selected?.opt("terminalGeneration") as? String).orEmpty()
@@ -219,6 +220,10 @@ internal class CompanionModel(
         inventory = JSONObject()
         commander = JSONObject()
         alert = ""
+        clearReviewFocus()
+    }
+
+    private fun clearReviewFocus() {
         review = ""
         reviewSection = "Command Deck"
         notificationReview = ""
@@ -454,7 +459,7 @@ internal class CompanionModel(
                 val item = inbox.find { alert == it.optString("id") + ":" + it.optString("generation") }
                 val row = sessions.find { it.optString("key") == item?.optString("sessionKey") }
                 if (row != null && item?.optString("generation") == alert.substringAfterLast(':')) open(row)
-                else if (alert != "summary") status = "This item changed. Review the current inbox."
+                else if (alert != ALERT_SUMMARY) status = "This item changed. Review the current inbox."
                 alert = ""
             }
         }
@@ -475,6 +480,14 @@ internal class CompanionModel(
         notificationReview.isNotEmpty() && section == reviewSection && reviewIdentity(record) == notificationReview
 
     private fun resolveReviewAlert() {
+        if (checkingReviewSummary) {
+            val hasDirectives = pending.isNotEmpty()
+            val hasProposals = proposals.isNotEmpty()
+            reviewSection = if (!hasDirectives && hasProposals) "Automations" else "Directives"
+            if (!hasDirectives && !hasProposals) status = "No pending CENTCOM reviews."
+            alert = ""
+            return
+        }
         fun matches(record: JSONObject) = reviewIdentity(record) == alert
         val directive = pending.singleOrNull(::matches)
         val proposal = proposals.singleOrNull(::matches)
@@ -484,6 +497,15 @@ internal class CompanionModel(
         notificationReview = if (target == null) "" else alert
         if (target == null) status = "Review changed or resolved. Check the current list."
         alert = ""
+    }
+
+    fun openReviewQueue() {
+        if (!connected || !supports("centcom:state")) return
+        clearReviewFocus()
+        status = ""
+        alert = ALERT_SUMMARY
+        tab = "CENTCOM"
+        refresh()
     }
 
     fun route(intent: Intent) {
@@ -503,12 +525,11 @@ internal class CompanionModel(
             status = "Pair with the desktop that sent this alert."
             return
         }
-        val reviewAlert = intent.getStringExtra("kind") == "review"
+        val kind = intent.getStringExtra("kind")
+        val reviewAlert = kind == "review" || (kind == REVIEW_SUMMARY_KIND && pendingAlert == ALERT_SUMMARY)
         if (reviewAlert) status = ""
         if (switching) connect(target) else detach()
-        review = ""
-        reviewSection = "Command Deck"
-        notificationReview = ""
+        clearReviewFocus()
         alert = pendingAlert
         tab = if (reviewAlert) "CENTCOM" else "Attention"
         if (!switching) {

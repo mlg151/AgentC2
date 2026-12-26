@@ -349,6 +349,10 @@ private fun Inbox(m: CompanionModel) {
             if (Build.VERSION.SDK_INT >= 33) permission.launch(Manifest.permission.POST_NOTIFICATIONS) else m.monitor(true)
         }
     } else Text("This desktop does not offer live alerts.")
+    val reviews = m.pending.size + m.proposals.size
+    if (reviews > 0 && m.supports("centcom:state")) {
+        Action("Open CENTCOM reviews · $reviews", m.connected) { m.openReviewQueue() }
+    }
     if (m.inbox.isEmpty()) Text("No pending items.")
     m.inbox.forEach { item ->
         Text(item.optString("kind") + " · " + item.optString("confidence"))
@@ -488,7 +492,7 @@ private fun Commander(m: CompanionModel) {
     var configurationDraft by rememberSaveable(m.address) { mutableStateOf<String?>(null) }
     var configurationBaseline by rememberSaveable(m.address) { mutableStateOf<String?>(null) }
     if (m.checkingReviewAlert) {
-        Text("Checking the current CENTCOM review…")
+        Text(if (m.checkingReviewSummary) "Checking current CENTCOM reviews…" else "Checking the current CENTCOM review…")
         return
     }
     fun clearConfigurationDraft() {

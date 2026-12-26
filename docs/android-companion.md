@@ -24,6 +24,8 @@ Open **Attention** and choose **Enable live alerts** to allow notifications and 
 
 When you tap a CENTCOM notification, the app asks the paired desktop for the current review. If the ID and generation still match, the review opens at the top of Directives or Automations with **Opened from notification**. If the review changed or resolved, check the current list. A decision requires a separate in-app confirmation that shows the target and review evidence.
 
+On reconnect, multiple new alerts can appear in one private notification. A group of CENTCOM reviews opens the current review queue. A mixed group opens **Attention**, where **Open CENTCOM reviews** opens that queue. Dismissing the summary leaves the underlying items pending for review.
+
 From the main **Tools** tab, open **Flash Traffic** to review verified Claude permission requests, their hosts, requested actions and expiry times. Choose **Observe** on an available request to open its terminal without taking control. In the terminal, choose **Tools → Flash Traffic** to refresh pending requests for that host and terminal. Take control and confirm the exact request to approve it once or deny it. If the decision reply is lost, refresh Flash Traffic to check the outcome.
 
 Open **Faults** in the main **Tools** tab to find the terminal for a Loop Breaker fault. **Observe** opens the terminal in read-only mode. Take control and confirm **Review current fault** in the terminal's tools. The desktop applies the preset's auto-interrupt policy if review detects a new fault. Review the named target and fault evidence before confirming an interrupt or reset. When an interrupt's outcome is uncertain, inspect the terminal and refresh the fault before acting again.
