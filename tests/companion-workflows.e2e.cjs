@@ -52,8 +52,19 @@ const path = require('node:path');
   service.devUrls = async () => [{ url: 'http://localhost:5173', port: 5173, status: 'available', hostId: 'default', localUrl: null, error: null }];
   service.worktrees = async () => [];
   service.flashQueue = async () => [];
-  service.terminalPreviews = async () => [];
+  let snapshotGate = null;
+  service.terminalPreviews = async (keys) => {
+    await snapshotGate;
+    const alpha = sessions[0];
+    if (!keys.includes(alpha.key) || !alpha.terminalGeneration) return [];
+    return [{ key: alpha.key, terminalGeneration: alpha.terminalGeneration, sampledAt: Date.now(),
+      text: alpha.terminalGeneration === 'a'.repeat(64) ? 'Original generation snapshot' : 'Replacement generation snapshot' }];
+  };
   service.searchHistory = async (query, keys) => {
+    if (query === 'single host output') {
+      assert.deepEqual(keys, [sessions[0].key, sessions[3].key]);
+      return { matches: [{ key: sessions[0].key, line: 3, excerpt: 'Fixture output retained on Alpha' }], total: 1, searched: 2, errors: [], truncated: false };
+    }
     assert.equal(query, 'fixture output');
     assert.deepEqual(keys, [sessions[1].key]);
     return { matches: [{ key: sessions[1].key, line: 8, excerpt: 'Fixture output retained on Beta' }], total: 1, searched: 1, errors: [], truncated: false };
@@ -145,6 +156,39 @@ const path = require('node:path');
         await modal.getByRole('button', { name: /Beta managed · Beta host · line 8.*Fixture output retained on Beta/ }).waitFor();
         await modal.getByRole('status').getByText('1 match in 1 session', { exact: true }).waitFor();
         await page.screenshot({ path: path.join(screenshots, 'phone-history-search.png') });
+        sessions[1].canAttach = false;
+        events.emit('inventory:updated', await service.inventory());
+        const hostPicker = modal.getByRole('combobox', { name: 'Host' });
+        await hostPicker.getByRole('option', { name: 'Unavailable host (beta)', exact: true }).waitFor({ state: 'attached' });
+        assert.equal(await modal.getByRole('button', { name: 'Search', exact: true }).isDisabled(), true);
+        assert.equal(await modal.getByRole('button', { name: /Fixture output retained on Beta/ }).count(), 0);
+        await modal.getByRole('status').getByText('Choose an available host to continue.', { exact: true }).waitFor();
+        await page.screenshot({ path: path.join(screenshots, 'phone-history-host-unavailable.png') });
+        await hostPicker.selectOption('default');
+        await hostPicker.waitFor({ state: 'hidden' });
+        await modal.getByRole('textbox', { name: 'Search retained history' }).fill('single host output');
+        await modal.getByRole('button', { name: 'Search', exact: true }).click();
+        await modal.getByRole('button', { name: /Alpha managed · Alpha host · line 3.*Fixture output retained on Alpha/ }).waitFor();
+        sessions[1].canAttach = true;
+        events.emit('inventory:updated', await service.inventory());
+        await hostPicker.waitFor();
+      }
+      if (label === 'Overwatch') {
+        sessions[0].terminalGeneration = 'a'.repeat(64);
+        events.emit('inventory:updated', await service.inventory());
+        const alpha = modal.getByRole('button', { name: 'Inspect unit Alpha managed', exact: true });
+        await alpha.getByText('Original generation snapshot', { exact: true }).waitFor();
+        let releaseSnapshot;
+        snapshotGate = new Promise((resolve) => { releaseSnapshot = resolve; });
+        sessions[0].terminalGeneration = 'b'.repeat(64);
+        events.emit('inventory:updated', await service.inventory());
+        await alpha.getByText('Capturing read-only snapshot…', { exact: true }).waitFor();
+        assert.equal(await alpha.getByText('Original generation snapshot', { exact: true }).count(), 0);
+        releaseSnapshot();
+        snapshotGate = null;
+        await alpha.getByText('Replacement generation snapshot', { exact: true }).waitFor();
+        delete sessions[0].terminalGeneration;
+        events.emit('inventory:updated', await service.inventory());
       }
       await page.keyboard.press('Escape'); await modal.waitFor({ state: 'hidden' });
       await page.getByRole('button', { name: 'Tools', exact: true }).click();

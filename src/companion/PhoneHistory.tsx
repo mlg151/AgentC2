@@ -10,6 +10,7 @@ export function PhoneHistory({ sessions, onSelect, onClose }: { sessions: Sessio
   const [searchResult, setSearchResult] = useState<{ response: HistoryMatches; targets: Map<string, string | undefined> } | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const unavailableHost = host !== '' && !hosts.has(host);
   const selected = host ? terminals.filter((session) => session.hostId === host) : terminals;
   const result = searchResult?.response;
   const matches = (result?.matches ?? []).flatMap((match) => {
@@ -30,8 +31,9 @@ export function PhoneHistory({ sessions, onSelect, onClose }: { sessions: Sessio
   }
   return <Modal title="Search session history" onClose={onClose} wide>
     <div className="dialog-heading"><h2>Search session history</h2><button aria-label="Close history search" onClick={onClose}>×</button></div>
-    {hosts.size > 1 ? <label>Host<select value={host} disabled={busy} onChange={(event) => { setHost(event.target.value); setSearchResult(null); setError(''); }}>
+    {hosts.size > 1 || unavailableHost ? <label>Host<select value={host} disabled={busy} onChange={(event) => { setHost(event.target.value); setSearchResult(null); setError(''); }}>
       <option value="">All hosts</option>
+      {unavailableHost ? <option value={host} disabled>Unavailable host ({host})</option> : null}
       {[...hosts].map(([id, name]) => <option key={id} value={id}>{name}</option>)}
     </select></label> : null}
     <form className="phone-history-search" onSubmit={(event) => { event.preventDefault(); void search(); }}>
@@ -39,7 +41,7 @@ export function PhoneHistory({ sessions, onSelect, onClose }: { sessions: Sessio
       <button type="submit" disabled={busy || query.trim().length < 3 || !selected.length}>{busy ? 'Searching…' : 'Search'}</button>
     </form>
     {error ? <p role="alert">{error}</p> : null}
-    {result ? <>
+    {unavailableHost ? <p role="status">Choose an available host to continue.</p> : result ? <>
       <p role="status">{matches.length} {matches.length === 1 ? 'match' : 'matches'} in {result.searched} {result.searched === 1 ? 'session' : 'sessions'}{result.truncated ? ' · Results limited.' : ''}</p>
       {result.errors.length ? <p>Some terminal histories were unavailable.</p> : null}
       {matches.map(({ match, session }, index) => (
