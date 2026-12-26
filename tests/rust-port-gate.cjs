@@ -125,12 +125,19 @@ try {
       *) exit 22 ;;
     esac
   `, { mode: 0o755 });
-  fs.writeFileSync(path.join(diskImage, 'sleep'), '#!/usr/bin/env sh\nprintf "sleep\\n" >>"$PROBE_STATE"\n', { mode: 0o755 });
+  const verifier = path.join(__dirname, '../.github/scripts/verify-rust-dmg.sh');
+  const startup = path.join(diskImage, 'bash-startup.sh');
+  // Model a shell where a system sleep shadows the fixture PATH.
+  fs.writeFileSync(startup, 'sleep() { :; }\n');
+  const verify = `
+    sleep() { printf 'sleep\\n' >>"$PROBE_STATE"; }
+    source "$1" "$2"
+  `;
   const runDmg = (scenario) => {
     fs.writeFileSync(state, '');
-    const result = spawnSync('bash', [path.join(__dirname, '../.github/scripts/verify-rust-dmg.sh'), image], {
+    const result = spawnSync('bash', ['-c', verify, 'verify-dmg', verifier, image], {
       encoding: 'utf8', env: { ...process.env, PATH: `${diskImage}${path.delimiter}${process.env.PATH}`,
-        EXPECTED_IMAGE: image, PROBE_STATE: state, DMG_SCENARIO: scenario },
+        BASH_ENV: startup, EXPECTED_IMAGE: image, PROBE_STATE: state, DMG_SCENARIO: scenario },
     });
     return { ...result, calls: fs.readFileSync(state, 'utf8').trim().split('\n') };
   };
