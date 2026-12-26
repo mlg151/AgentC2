@@ -31,6 +31,129 @@ class NativeScreenTest {
         }
     }
 
+    @Test fun opOrdersApplyOnlyTheDraftAndRevisionShownInReview() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.tab = "Tools"
+            model.bootstrap = obj("capabilities" to JSONArray(listOf("oporder:list", "oporder:preview", "oporder:enroll",
+                "oporder:save", "oporder:cancel")), "settings" to obj("hosts" to JSONArray().put(obj("id" to "build", "name" to "Build"))))
+            attachSocket(model)
+        }
+        fun tap(label: String) = compose.onNodeWithText(label).performScrollTo().performClick()
+        fun fill(label: String, text: String) = compose.onNodeWithText(label).performScrollTo().performTextReplacement(text)
+        fun reply(method: String, result: Any) = compose.runOnIdle { wire.reply(model, method, result) }
+        fun preview(revision: String, checkout: String, ready: Boolean) = obj("ready" to ready, "repository" to checkout,
+            "revision" to revision, "unsupported" to JSONArray(), "changes" to JSONArray().put(obj("path" to "AGENTS.md",
+                "status" to if (ready) "update" else "conflict", "diff" to "+ Reviewed project guidance")))
+        tap("OpOrders")
+        reply("oporder:list", JSONArray())
+        tap("Add OpOrder")
+        fill("Remote Git worktree root", "/work/build")
+        fill("Shared instructions", "Initial project guidance")
+        tap("Preview remote changes")
+        reply("oporder:preview", preview("a".repeat(64), "/work/build", false))
+        compose.onNodeWithText("AGENTS.md · conflict").performScrollTo().assertExists()
+        compose.onNodeWithText("Apply and enable sync").assertIsNotEnabled()
+        tap("Preview remote changes")
+        reply("oporder:preview", preview("b".repeat(64), "/work/build", true))
+        fill("Shared instructions", "Reviewed project guidance")
+        compose.onNodeWithText("Apply and enable sync").performScrollTo().assertIsNotEnabled()
+        tap("Preview remote changes")
+        val reviewed = compose.runOnIdle {
+            val draft = wire.sent.single { it.optString("method") == "oporder:preview" }.getJSONArray("args").getJSONObject(0)
+            assertEquals("build", draft.getString("hostId"))
+            assertEquals("/work/build", draft.getString("repository"))
+            assertEquals("Reviewed project guidance", draft.getString("instructions"))
+            assertEquals(0, draft.getJSONArray("mcp").length())
+            draft
+        }
+        val revision = "c".repeat(64)
+        reply("oporder:preview", preview(revision, "/work/build", true))
+        compose.onNodeWithText("+ Reviewed project guidance").performScrollTo().assertExists()
+        tap("Apply and enable sync")
+        compose.onNodeWithText("Build (build) · /work/build", substring = true).assertExists()
+        capture("oporder-review", requireNotNull(ShadowDialog.getLatestDialog().window))
+        compose.onNodeWithText("Cancel").performClick()
+        compose.runOnIdle { assertTrue(wire.sent.none { it.optString("method") == "oporder:enroll" }) }
+        tap("Apply and enable sync")
+        compose.onNodeWithText("Confirm").performClick()
+        compose.runOnIdle {
+            val args = wire.sent.single { it.optString("method") == "oporder:enroll" }.getJSONArray("args")
+            assertEquals(reviewed.toString(), args.getJSONObject(0).toString())
+            assertEquals(revision, args.getString(1))
+        }
+        val saved = org.json.JSONObject(reviewed.toString()).put("enabled", true)
+        reply("oporder:enroll", obj("opOrders" to JSONArray().put(saved)))
+        compose.onNodeWithText("OpOrder applied.").performScrollTo().assertExists()
+        tap("Pause sync")
+        compose.onNodeWithText("Confirm").performClick()
+        compose.runOnIdle {
+            val args = wire.sent.single { it.optString("method") == "oporder:save" }.getJSONArray("args")
+            assertEquals(saved.toString(), args.getJSONObject(0).toString())
+            assertTrue(!args.getBoolean(1))
+        }
+        val paused = org.json.JSONObject(saved.toString()).put("enabled", false)
+        reply("oporder:save", obj("opOrders" to JSONArray().put(paused)))
+        compose.onNodeWithText("Sync paused.").performScrollTo().assertExists()
+        tap("Remove OpOrder")
+        compose.onNodeWithText("Confirm").performClick()
+        compose.runOnIdle {
+            val args = wire.sent.single { it.optString("method") == "oporder:save" }.getJSONArray("args")
+            assertEquals(paused.toString(), args.getJSONObject(0).toString())
+            assertTrue(args.getBoolean(1))
+        }
+        reply("oporder:save", obj("opOrders" to JSONArray()))
+        compose.onNodeWithText("OpOrder removed.").performScrollTo().assertExists()
+        compose.onNodeWithText("Remove OpOrder").assertDoesNotExist()
+    }
+
+    @Test fun opOrdersDiscardAnUnansweredApplyAndReloadAfterReconnect() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val saved = obj("version" to 1, "id" to "order-123", "hostId" to "qa", "repository" to "/work/checkout",
+            "enabled" to false, "instructions" to "QA instructions", "mcp" to JSONArray(),
+            "overrides" to obj("claude" to "", "antigravity" to "", "codex" to ""))
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.tab = "Tools"
+            model.bootstrap = obj("capabilities" to JSONArray(listOf("oporder:list", "oporder:preview", "oporder:enroll",
+                "oporder:save", "oporder:cancel")), "settings" to obj("hosts" to JSONArray(listOf(
+                obj("id" to "build", "name" to "Build"), obj("id" to "qa", "name" to "QA")))))
+            attachSocket(model)
+        }
+        fun tap(label: String) = compose.onNodeWithText(label).performScrollTo().performClick()
+        fun fill(label: String, text: String) = compose.onNodeWithText(label).performScrollTo().performTextReplacement(text)
+        fun preview(checkout: String) = obj("ready" to true, "repository" to checkout, "revision" to "d".repeat(64),
+            "unsupported" to JSONArray(), "changes" to JSONArray().put(obj("path" to "AGENTS.md", "status" to "create")))
+        tap("OpOrders")
+        compose.runOnIdle { wire.reply(model, "oporder:list", JSONArray().put(saved)) }
+        fill("MCP servers (JSON array)", "{}")
+        tap("Preview remote changes")
+        compose.onNodeWithText("MCP servers must be a JSON array.").performScrollTo().assertExists()
+        compose.runOnIdle { assertTrue(wire.sent.none { it.optString("method") == "oporder:preview" }) }
+        fill("MCP servers (JSON array)", "[]")
+        tap("Preview remote changes")
+        compose.runOnIdle { wire.reply(model, "oporder:preview", preview("/work/other")) }
+        compose.onNodeWithText("The preview did not match this checkout or had an invalid revision.").performScrollTo().assertExists()
+        compose.onNodeWithText("Apply and enable sync").assertIsNotEnabled()
+        tap("Preview remote changes")
+        compose.runOnIdle { wire.reply(model, "oporder:preview", preview("/work/checkout")) }
+        tap("Apply and enable sync")
+        compose.onNodeWithText("Confirm").performClick()
+        compose.runOnIdle {
+            assertEquals(1, wire.sent.count { it.optString("method") == "oporder:enroll" })
+            model.leaveForeground()
+        }
+        compose.onNodeWithText("Reconnect to read the latest enrollment state.").assertExists()
+        val restored = compose.runOnIdle { attachSocket(model) }
+        compose.waitUntil(5000) { compose.runOnIdle { restored.sent.any { it.optString("method") == "oporder:list" } } }
+        compose.runOnIdle {
+            assertTrue(restored.sent.none { it.optString("method") == "oporder:enroll" })
+            restored.reply(model, "oporder:list", JSONArray().put(saved))
+        }
+        compose.onNodeWithText("Apply and enable sync").assertIsNotEnabled()
+    }
+
     @Test fun historyCleanupRequiresReviewOfTheExactEligibleSelection() {
         val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
         val wire = compose.runOnIdle {

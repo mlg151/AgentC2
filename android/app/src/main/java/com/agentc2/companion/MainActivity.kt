@@ -89,6 +89,23 @@ internal fun Field(label: String, value: String, update: (String) -> Unit) {
 }
 
 @Composable
+internal fun ChoiceMenu(label: String, value: String, choices: Map<String, String>, enabled: Boolean,
+    select: (String) -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        Action("$label · ${choices[value] ?: "Choose"}", enabled && choices.isNotEmpty()) { open = true }
+        DropdownMenu(open, { open = false }) {
+            choices.forEach { (id, name) ->
+                DropdownMenuItem(text = { Text(name) }, onClick = {
+                    open = false
+                    select(id)
+                }, enabled = enabled)
+            }
+        }
+    }
+}
+
+@Composable
 private fun Companion(m: CompanionModel) {
     val holder = rememberSaveableStateHolder()
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -569,7 +586,8 @@ private fun Tools(m: CompanionModel) {
     HistorySearch(m)
     Action("Faults") { m.detail = m.inventory.optJSONArray("faults")?.toString(2) ?: "No faults" }
     HistoryCleanupAction(m)
-    val tools = mapOf("Host health" to "health", "OpOrders" to "oporder:list",
+    OpOrders(m)
+    val tools = mapOf("Host health" to "health",
         "Flash Traffic" to "flash:list", "Scheduled jobs" to "scheduled:runs", "SPECOPS" to "specops:list")
     tools.forEach { (label, method) ->
         if (m.supports(method) || method == "health") Action(label) {

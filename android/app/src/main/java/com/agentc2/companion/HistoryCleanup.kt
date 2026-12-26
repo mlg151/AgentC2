@@ -70,11 +70,11 @@ internal fun HistoryCleanupDialog(m: CompanionModel, target: JSONObject? = null,
                         verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         if (!m.connected) Text("Reconnect to review cleanup outcomes.")
                         if (target == null) {
-                            HistoryChoice("History host", hostId, hosts, m.connected && !review.busy) {
+                            ChoiceMenu("History host", hostId, hosts, m.connected && !review.busy) {
                                 review.clearPreview()
                                 hostId = it
                             }
-                            HistoryChoice("History provider", provider, historyProviders, m.connected && !review.busy) {
+                            ChoiceMenu("History provider", provider, historyProviders, m.connected && !review.busy) {
                                 review.clearPreview()
                                 provider = it
                             }
@@ -115,20 +115,6 @@ internal fun HistoryCleanupDialog(m: CompanionModel, target: JSONObject? = null,
                         Spacer(Modifier.height(12.dp))
                     }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun HistoryChoice(label: String, value: String, choices: Map<String, String>, enabled: Boolean,
-    select: (String) -> Unit) {
-    var open by remember { mutableStateOf(false) }
-    Box {
-        Action("$label · ${choices[value] ?: "Choose"}", enabled && choices.isNotEmpty()) { open = true }
-        DropdownMenu(open, { open = false }) {
-            choices.forEach { (id, name) ->
-                DropdownMenuItem(text = { Text(name) }, onClick = { open = false; select(id) }, enabled = enabled)
             }
         }
     }
