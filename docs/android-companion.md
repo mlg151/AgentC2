@@ -32,6 +32,8 @@ Use **Hosts & presets** to check the configured route, preset scope and reported
 
 On a managed worktree choose **Send SitRep**, select the destination, and enter the objective and summary. A different host needs an absolute path to its primary checkout. Review the patch, destination and gated permissions before confirming. Run verification commands on the desktop. A changed, incompatible or truncated patch requires further review.
 
+For an observed worktree session, open **Tools → Changed files** and select a file to read its staged and unstaged changes. **Refresh changes** reads the worktree again and clears the displayed patch while it loads. If the session is replaced, reopen the current session before reviewing its changes. Staging and reverting are available on the desktop.
+
 After taking control of a terminal, choose **Tools → Resize** to fit it to the phone’s current terminal area. Observer views redraw when the controller changes the terminal size.
 
 From the main **Tools** tab, open **Overwatch** for read-only snapshots of live terminals on configured hosts. Choose **Refresh snapshots** for a new capture, or **Observe** to open a terminal on the host shown on its card. Loading snapshots leaves terminal control and size alone.

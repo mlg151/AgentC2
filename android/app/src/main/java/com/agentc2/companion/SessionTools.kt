@@ -117,7 +117,6 @@ internal fun SessionTools(m: CompanionModel, row: JSONObject) {
     val key = m.current
     val handle = m.handle
     var urls by remember(handle) { mutableStateOf(emptyList<JSONObject>()) }
-    var files by remember(handle) { mutableStateOf(emptyList<JSONObject>()) }
     var notes by rememberSaveable(key) { mutableStateOf<String?>(null) }
     var project by rememberSaveable(key) { mutableStateOf("") }
     if (m.supports("metadata:read")) {
@@ -160,20 +159,7 @@ internal fun SessionTools(m: CompanionModel, row: JSONObject) {
     if (!row.isNull("worktreeOperation") && listOf("sitrep:preview", "sitrep:launch", "sitrep:cancel").all(m::supports)) {
         key(handle) { Handoff(m, row) }
     }
-    if (!row.isNull("worktreeOperation") && m.supports("diff:files")) {
-        fun scope() = obj("hostId" to row.optString("hostId"), "name" to row.optString("id"),
-            "operationId" to row.optString("worktreeOperation"))
-        Action("Changed files") {
-            m.call("diff:files", scope()) { if (m.handle == handle) files = (it as? JSONArray).rows() }
-        }
-        files.forEach { file ->
-            Action(file.optString("path")) {
-                m.call("diff:detail", scope().put("fileId", file.optString("id"))) {
-                    if (m.handle == handle && it is JSONObject) m.detail = it.toString(2)
-                }
-            }
-        }
-    }
+    WorktreeChanges(m, row)
 }
 
 @Composable

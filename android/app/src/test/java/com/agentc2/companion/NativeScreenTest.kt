@@ -666,6 +666,93 @@ class NativeScreenTest {
         compose.onNodeWithText("Delete selected histories").assertDoesNotExist()
     }
 
+    @Test fun worktreeDiffIgnoresLateRepliesForPreviouslySelectedFiles() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val operation = "1".repeat(32)
+        val name = "hq-123456789abc"
+        val firstFile = "a".repeat(64)
+        val secondFile = "b".repeat(64)
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.selected = obj("id" to name, "key" to "build/tmux:$name", "hostId" to "build",
+                "hostName" to "Build", "title" to "Build fixture", "worktreeOperation" to operation)
+            model.handle = "observer"
+            model.bootstrap = obj("capabilities" to JSONArray(listOf("diff:files", "diff:detail")))
+            attachSocket(model)
+        }
+        compose.onNodeWithText("Tools").performClick()
+        compose.onNodeWithText("Changed files").performScrollTo().performClick()
+        compose.runOnIdle {
+            wire.reply(model, "diff:files", JSONArray(listOf(obj("id" to firstFile, "path" to "src/first.rs"),
+                obj("id" to secondFile, "path" to "src/second.rs"))))
+        }
+        compose.onNodeWithText("src/first.rs").performScrollTo().performClick()
+        compose.onNodeWithText("src/second.rs").performScrollTo().performClick()
+        compose.runOnIdle {
+            val requests = wire.sent.filter { it.getString("method") == "diff:detail" }
+            val (first, second) = requests
+            val target = second.getJSONArray("args").getJSONObject(0)
+            assertEquals("build", target.getString("hostId"))
+            assertEquals(name, target.getString("name"))
+            assertEquals(operation, target.getString("operationId"))
+            assertEquals(secondFile, target.getString("fileId"))
+            model.receive(obj("id" to second.getString("id"), "result" to obj("summary" to "Second file changes",
+                "staged" to JSONArray().put(obj("text" to "@@ -1 +1 @@\n-old\n+new")),
+                "unstaged" to JSONArray().put(obj("text" to "@@ -2 +2 @@\n-draft\n+reviewed")))))
+            model.receive(obj("id" to first.getString("id"), "result" to obj("summary" to "Older first file changes")))
+        }
+        compose.onNodeWithText("Second file changes", substring = true).assertExists()
+        compose.onNodeWithText("Older first file changes", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Staged").assertExists()
+        compose.onNodeWithText("Unstaged").assertExists()
+        capture("worktree-diff", requireNotNull(ShadowDialog.getLatestDialog().window))
+
+        compose.onNodeWithText("Refresh changes").performClick()
+        compose.onNodeWithText("Reading changed files…").assertExists()
+        compose.onNodeWithText("Second file changes", substring = true).assertDoesNotExist()
+        compose.runOnIdle { wire.reply(model, "diff:files", JSONArray()) }
+        compose.onNodeWithText("No changed files.").assertExists()
+        compose.onNodeWithText("Refresh changes").performClick()
+        compose.runOnIdle {
+            val request = wire.sent.single { it.getString("method") == "diff:files" }
+            model.receive(obj("id" to request.getString("id"), "error" to "Worktree no longer available"))
+            assertTrue(wire.sent.none { it.getString("method") in listOf("terminal:take", "diff:hunk") })
+        }
+        compose.onNode(hasAnyAncestor(isDialog()) and hasText("Worktree no longer available")).assertExists()
+        compose.onNodeWithText("No changed files.").assertDoesNotExist()
+    }
+
+    @Test fun worktreeDiffDiscardsEvidenceWhenTheTerminalGenerationChanges() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val name = "hq-123456789abc"
+        fun session(generation: String) = obj("id" to name, "key" to "build/tmux:$name", "hostId" to "build",
+            "hostName" to "Build", "title" to "Build fixture", "worktreeOperation" to "1".repeat(32),
+            "terminalGeneration" to generation.repeat(64))
+        val old = session("a")
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.selected = old
+            model.inventory = obj("sessions" to JSONArray().put(old))
+            model.handle = "observer"
+            model.bootstrap = obj("capabilities" to JSONArray(listOf("diff:files", "diff:detail")))
+            attachSocket(model)
+        }
+        compose.onNodeWithText("Tools").performClick()
+        compose.onNodeWithText("Changed files").performScrollTo().performClick()
+        compose.runOnIdle {
+            wire.reply(model, "diff:files", JSONArray().put(obj("id" to "a".repeat(64), "path" to "src/main.rs")))
+        }
+        compose.onNodeWithText("src/main.rs").performScrollTo().performClick()
+        compose.onNodeWithText("Reading diff…").assertExists()
+        compose.runOnIdle {
+            model.inventory = obj("sessions" to JSONArray().put(session("b")))
+            wire.reply(model, "diff:detail", obj("summary" to "Previous terminal evidence"))
+        }
+        compose.onNodeWithText("Previous terminal evidence").assertDoesNotExist()
+        compose.onNodeWithText("This worktree view is stale.", substring = true).assertExists()
+        compose.onNodeWithText("Refresh changes").assertIsNotEnabled()
+    }
+
     @Test fun terminalToolsKeepRequestsScopedToTheObservedHost() {
         val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
         val wire = compose.runOnIdle {
@@ -674,7 +761,7 @@ class NativeScreenTest {
                 "hostName" to "Build", "title" to "alpha", "worktreeOperation" to "1".repeat(32))
             model.handle = "observer"
             model.bootstrap = obj("capabilities" to JSONArray(listOf("metadata:read", "metadata:update",
-                "tunnel:list", "tunnel:open", "flash:list", "flash:decide", "diff:files")))
+                "tunnel:list", "tunnel:open", "flash:list", "flash:decide", "diff:files", "diff:detail")))
             attachSocket(model)
         }
         fun tap(label: String) = compose.onNodeWithText(label).performScrollTo().performClick()
@@ -699,7 +786,8 @@ class NativeScreenTest {
         reply("diff:files", JSONArray().put(obj("id" to "file-1", "path" to "src/main.rs")))
         tap("src/main.rs")
         reply("diff:detail", obj("summary" to "one change"))
-        compose.runOnIdle { assertTrue(model.detail.contains("one change")) }
+        compose.onNodeWithText("one change").assertExists()
+        compose.onNodeWithText("Close").performClick()
         tap("Flash Traffic")
         val expires = System.currentTimeMillis() / 1000 + 60
         reply("flash:list", JSONArray(listOf("other" to "a", "build" to "b").map { (host, marker) ->
