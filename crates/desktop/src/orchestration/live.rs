@@ -11,6 +11,14 @@ use std::sync::OnceLock;
 pub(super) type Registry = Arc<OnceLock<Arc<Terminals>>>;
 pub(super) struct Fleet(pub Registry);
 
+fn publish_review_change(engine: &CentcomEngine, before: Value, publish: &dyn Fn(Value)) -> Value {
+    let current = engine.review_state();
+    if current != before {
+        publish(current.clone());
+    }
+    current
+}
+
 fn target(input: &Value) -> Result<&str, String> {
     input["key"]
         .as_str()
@@ -219,15 +227,26 @@ impl Orchestration {
         Ok(())
     }
 
-    pub fn reconcile(&self) -> Result<Option<Value>, String> {
+    pub fn reconcile(&self, publish: &dyn Fn(Value)) -> Result<(), String> {
         let Some(backend) = &self.live else {
-            return Ok(None);
+            return Ok(());
         };
         let mut engine = self.centcom.lock().map_err(|_| "Commander busy")?;
-        let mut held = engine.provider_reservation();
+        let held = engine.provider_reservation();
         if held.is_null() || held["status"] == "creating" {
-            return Ok(None);
+            return Ok(());
         }
+        let before = engine.review_state();
+        let result = Self::reconcile_reserved(backend, &mut engine, held);
+        publish_review_change(&engine, before, publish);
+        result
+    }
+
+    fn reconcile_reserved(
+        backend: &LiveSpecopsHost,
+        engine: &mut CentcomEngine,
+        mut held: Value,
+    ) -> Result<(), String> {
         let host = required_host_id(&held)?.to_owned();
         if held["route"] != fingerprint(&json!(backend.key(&host)?)) {
             return Err("The reserved host changed".into());
@@ -245,7 +264,7 @@ impl Orchestration {
                 || cancel["sessionId"] != id
                 || !matches!(cancel["state"].as_str(), Some("completed" | "failed"))
             {
-                return Ok(None);
+                return Ok(());
             }
         }
         if receipt["state"] == "failed" {
@@ -253,15 +272,15 @@ impl Orchestration {
             engine.set_status("halted");
             engine.set_provider_turn(None);
             engine.save()?;
-            return Ok(Some(engine.review_state()));
+            return Ok(());
         }
         if receipt["state"] != "completed" {
-            return Ok(None);
+            return Ok(());
         }
         if held["status"] == "stopping" {
             engine.set_provider_turn(None);
             engine.reset_session()?;
-            return Ok(Some(engine.review_state()));
+            return Ok(());
         }
         let turn = receipt["result"]["turnId"]
             .as_str()
@@ -273,7 +292,7 @@ impl Orchestration {
             return Err("Commander history was truncated. Keep the turn reserved.".into());
         }
         if page.events.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
         for event in page.events {
             held["cursor"] = event["sequence"].clone();
@@ -297,29 +316,25 @@ impl Orchestration {
                         engine.set_status("halted");
                         engine.save()?;
                     }
-                    return Ok(Some(engine.review_state()));
+                    return Ok(());
                 }
                 _ => {}
             }
         }
         engine.set_provider_turn(Some(held));
         engine.save()?;
-        Ok(None)
+        Ok(())
     }
-}
 
-impl Commander for Orchestration {
-    fn invoke(
+    fn apply_request(
         &self,
+        engine: &mut CentcomEngine,
         method: &str,
         args: &[Value],
         authorize: &dyn Fn() -> Result<(), String>,
-    ) -> Result<Value, String> {
-        let mut engine = self.centcom.lock().map_err(|_| "Commander unavailable")?;
-        authorize()?;
+    ) -> Result<(), String> {
         let held = engine.provider_reservation();
         match (method, args) {
-            ("centcom:state", []) => {}
             ("centcom:pause", [Value::Bool(paused)]) => engine.pause(*paused)?,
             ("centcom:configure", [cfg] | [cfg, Value::String(_)]) if held.is_null() => {
                 if let [_, Value::String(expected)] = args
@@ -341,13 +356,13 @@ impl Commander for Orchestration {
             }
             ("centcom:start", [] | [Value::Null]) => {
                 self.begin(
-                    &mut engine,
+                    engine,
                     "Summarize the fleet and pending decisions.",
                     authorize,
                 )?;
             }
             ("centcom:start" | "centcom:submit", [Value::String(text)]) => {
-                self.begin(&mut engine, text, authorize)?
+                self.begin(engine, text, authorize)?
             }
             ("centcom:interrupt" | "centcom:reset", []) => {
                 let reset = method == "centcom:reset";
@@ -390,14 +405,22 @@ impl Commander for Orchestration {
                     Value::String(decision),
                     Value::String(revision),
                 ],
-            ) => engine.decide_reviewed(decision, std::slice::from_ref(id), revision, false)?,
+            ) => engine.decide_reviewed_with_authority(
+                decision,
+                std::slice::from_ref(id),
+                revision,
+                false,
+                authorize,
+            )?,
             (
                 "centcom:decide-all-directives",
                 [Value::String(decision), ids, Value::String(revision)],
             ) => {
                 let reviewed: Vec<String> =
                     serde_json::from_value(ids.clone()).map_err(|_| "Invalid reviewed set")?;
-                engine.decide_reviewed(decision, &reviewed, revision, true)?;
+                engine.decide_reviewed_with_authority(
+                    decision, &reviewed, revision, true, authorize,
+                )?;
             }
             (
                 "centcom:apply-automation",
@@ -407,6 +430,37 @@ impl Commander for Orchestration {
             }
             _ => return Err("Invalid or stale commander request. Refresh before deciding.".into()),
         }
-        Ok(engine.review_state())
+        Ok(())
+    }
+}
+
+impl Commander for Orchestration {
+    fn invoke(
+        &self,
+        method: &str,
+        args: &[Value],
+        authorize: &dyn Fn() -> Result<(), String>,
+    ) -> Result<Value, String> {
+        self.invoke_with_updates(method, args, authorize, &|_| {})
+    }
+
+    fn invoke_with_updates(
+        &self,
+        method: &str,
+        args: &[Value],
+        authorize: &dyn Fn() -> Result<(), String>,
+        publish: &dyn Fn(Value),
+    ) -> Result<Value, String> {
+        let mut engine = self.centcom.lock().map_err(|_| "Commander unavailable")?;
+        authorize()?;
+        let before = engine.review_state();
+        if method == "centcom:state" && args.is_empty() {
+            return Ok(before);
+        }
+        let result = self.apply_request(&mut engine, method, args, authorize);
+        // A failed request can still have committed an earlier decision or
+        // reserved a provider turn. Publish before releasing the engine lock.
+        let current = publish_review_change(&engine, before, publish);
+        result.map(|()| current)
     }
 }

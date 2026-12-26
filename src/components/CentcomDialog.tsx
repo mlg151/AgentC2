@@ -53,6 +53,8 @@ export function CentcomDialog({ settings, onClose }: { settings: Settings; onClo
       await action();
     } catch (e) {
       setError((e as Error).message);
+      const latest = await window.agentHQ?.centcomState().catch(() => null);
+      if (latest) setState((current) => current === state ? latest : current);
     } finally {
       setBusy(false);
     }
@@ -646,12 +648,7 @@ export function CentcomDialog({ settings, onClose }: { settings: Settings; onClo
                 onClick={() =>
                   void perform(async () => {
                     const revision = configEdit ? configEdit.revision : state?.configRevision;
-                    const api = window.agentHQ;
-                    const next = await api?.configureCentcom(configDraft, ...(revision ? [revision] : [])).catch(async (saveError: unknown) => {
-                      const latest = await api.centcomState().catch(() => null);
-                      if (latest) setState((current) => current === state ? latest : current);
-                      throw saveError;
-                    });
+                    const next = await window.agentHQ?.configureCentcom(configDraft, ...(revision ? [revision] : []));
                     if (next) {
                       setState(next);
                       setConfigEdit((current) => current === configEdit ? null : current);

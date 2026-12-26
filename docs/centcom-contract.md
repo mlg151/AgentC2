@@ -370,6 +370,15 @@ can still send `[config]`, and clients can keep using that form with desktops
 that omit `configRevision`. This is an additive gateway change with no worker
 protocol, journal, or on-disk configuration migration.
 
+For a bulk decision, the desktop checks the reviewed revision and pending set
+under the commander lock. Each directive requires current companion authority,
+and approval checks it again before dispatch. An earlier committed decision
+remains visible if a later directive fails validation or loses authority.
+The gateway publishes the resulting `centcom:updated` snapshot while holding
+the commander lock, in the same order as the mutations. The companion reads
+current state after a failed decision. Reusing the original request ID replays
+its recorded error.
+
 ## Adapter verification and completion gates
 
 The issue checklist and current-head Quality gate are authoritative.

@@ -1431,19 +1431,20 @@ async fn centcom_request(
 ) -> Result<Value, String> {
     use agentc2_core::companion_gateway::Commander;
     let engine = orchestration_or_err(orchestration.inner())?;
-    let changed = method != "centcom:state";
-    let state = async_runtime::spawn_blocking(move || engine.invoke(&method, &args, &|| Ok(())))
-        .await
-        .map_err(|_| "Commander unavailable".to_owned())??;
-    if changed
-        && let Some(controller) = remote
-            .inner()
-            .as_ref()
-            .and_then(|remote| remote.control.as_ref().ok())
-    {
-        controller.publish_commander(state.clone());
-    }
-    Ok(state)
+    let controller = remote
+        .inner()
+        .as_ref()
+        .and_then(|remote| remote.control.as_ref().ok())
+        .cloned();
+    async_runtime::spawn_blocking(move || {
+        engine.invoke_with_updates(&method, &args, &|| Ok(()), &|state| {
+            if let Some(controller) = &controller {
+                controller.publish_commander(state);
+            }
+        })
+    })
+    .await
+    .map_err(|_| "Commander unavailable".to_owned())?
 }
 
 #[tauri::command]
@@ -2187,11 +2188,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     async_runtime::spawn(async move {
                         loop {
                             let engine = engine.clone();
-                            if let Ok(Ok(Some(state))) =
-                                async_runtime::spawn_blocking(move || engine.reconcile()).await
-                            {
-                                sender.publish_commander(state);
-                            }
+                            let sender = sender.clone();
+                            let _ = async_runtime::spawn_blocking(move || {
+                                engine.reconcile(&|state| sender.publish_commander(state))
+                            })
+                            .await;
                             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                         }
                     });

@@ -502,7 +502,7 @@ private fun Commander(m: CompanionModel) {
     fun command(action: String, vararg args: Any) {
         if (!m.connected || m.busy) return
         m.busy = true
-        m.call("centcom:$action", *args) {
+        m.call("centcom:$action", *args, onError = { m.refresh() }, onNoReply = m::refresh) {
             if (it is JSONObject) m.commander = it
             m.busy = false
             m.refresh()

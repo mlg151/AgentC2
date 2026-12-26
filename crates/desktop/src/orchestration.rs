@@ -1022,12 +1022,104 @@ mod commander_contract_tests {
             serde_json::from_slice(&std::fs::read(engine.state_file()).unwrap()).unwrap();
         assert_eq!(disk["config"]["triggers"]["cooldownSeconds"], 120);
     }
+
+    fn stage_preview_directive(engine: &mut CentcomEngine, id: &str) -> String {
+        let staged = engine.submit_directive(
+            &json!({"id":id,"kind":"agentc2.action","params":{
+                "operation":"unit.send","input":{"key":"local/tmux:hq-123456789abc","text":"review fixture"}
+            }}),
+            "fixture-turn",
+            "commander",
+        );
+        assert_eq!(staged["status"], "pending", "{staged}");
+        staged["id"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn partial_bulk_decision_publishes_the_committed_part_before_releasing_the_commander() {
+        let home = tempfile::tempdir().unwrap();
+        let service = Orchestration::open(home.path()).unwrap();
+        let args = {
+            let mut engine = service.centcom.lock().unwrap();
+            let stale = stage_preview_directive(&mut engine, "stale");
+            let mut config = engine.config().clone();
+            config["objective"] = json!("A changed review objective");
+            engine.configure(&config).unwrap();
+            let fresh = stage_preview_directive(&mut engine, "fresh");
+            [
+                json!("approve"),
+                json!([fresh, stale]),
+                engine.review_state()["revision"].clone(),
+            ]
+        };
+        let updates = std::cell::RefCell::new(Vec::new());
+        let publish = |state| {
+            assert!(
+                service.centcom.try_lock().is_err(),
+                "updates preserve commit order"
+            );
+            updates.borrow_mut().push(state);
+        };
+        let failure = service
+            .invoke_with_updates("centcom:decide-all-directives", &args, &|| Ok(()), &publish)
+            .unwrap_err();
+        assert!(failure.contains("evidence changed"), "{failure}");
+        let after = service.invoke("centcom:state", &[], &|| Ok(())).unwrap();
+        assert_ne!(after["directives"][0]["state"], "pending");
+        assert_eq!(after["directives"][1]["state"], "pending");
+        assert_eq!(updates.borrow().as_slice(), std::slice::from_ref(&after));
+
+        let retry = service
+            .invoke_with_updates("centcom:decide-all-directives", &args, &|| Ok(()), &publish)
+            .unwrap_err();
+        assert!(retry.contains("reviewed set changed"));
+        assert_eq!(updates.borrow().len(), 1);
+    }
+
+    #[test]
+    fn each_bulk_approval_requires_current_companion_authority() {
+        let home = tempfile::tempdir().unwrap();
+        let service = Orchestration::open(home.path()).unwrap();
+        let args = {
+            let mut engine = service.centcom.lock().unwrap();
+            let second = stage_preview_directive(&mut engine, "second");
+            let first = stage_preview_directive(&mut engine, "first");
+            [
+                json!("approve"),
+                json!([first, second]),
+                engine.review_state()["revision"].clone(),
+            ]
+        };
+        let checks = std::cell::Cell::new(0);
+        let authorize = || {
+            checks.set(checks.get() + 1);
+            if checks.get() <= 3 {
+                Ok(())
+            } else {
+                Err("The companion connection is no longer authorized".into())
+            }
+        };
+        let updates = std::cell::RefCell::new(Vec::new());
+        let error = service
+            .invoke_with_updates(
+                "centcom:decide-all-directives",
+                &args,
+                &authorize,
+                &|state| updates.borrow_mut().push(state),
+            )
+            .unwrap_err();
+        assert!(error.contains("no longer authorized"));
+        let updates = updates.into_inner();
+        assert_eq!(updates.len(), 1);
+        assert_ne!(updates[0]["directives"][0]["state"], "pending");
+        assert_eq!(updates[0]["directives"][1]["state"], "pending");
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn live_commander_reads_and_sends_only_approved_input() {
-    use agentc2_core::companion_gateway::Terminals;
+    use agentc2_core::companion_gateway::{Commander, Terminals};
     use std::process::Command;
     const CHILD: &str = "AGENTC2_C2_TMUX_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -1110,4 +1202,58 @@ fn live_commander_reads_and_sends_only_approved_input() {
         pane.contains("ACCEPTED") && !pane.contains("DENIED"),
         "{pane:?}"
     );
+
+    for (id, text) in [("fenced", "BULK FENCED"), ("admitted", "BULK ADMITTED")] {
+        let directive = json!({"id":id,"kind":"agentc2.action","params":{
+            "operation":"unit.send","input":{"key":format!("local/tmux:{NAME}"),"text":text}
+        }});
+        assert_eq!(
+            engine.submit_directive(&directive, "bulk", "commander")["status"],
+            "pending"
+        );
+    }
+    let args = [
+        json!("approve"),
+        json!(engine.pending_directives()),
+        engine.review_state()["revision"].clone(),
+    ];
+    drop(engine);
+
+    let checks = std::cell::Cell::new(0);
+    let authorize = || {
+        checks.set(checks.get() + 1);
+        if checks.get() <= 3 {
+            Ok(())
+        } else {
+            Err("The companion connection is no longer authorized".into())
+        }
+    };
+    let observed = std::cell::RefCell::new(None);
+    let error = service
+        .invoke_with_updates(
+            "centcom:decide-all-directives",
+            &args,
+            &authorize,
+            &|state| {
+                observed.replace(Some(state));
+            },
+        )
+        .unwrap_err();
+    assert!(error.contains("no longer authorized"));
+    let viewer = service.invoke("centcom:state", &[], &|| Ok(())).unwrap();
+    assert_eq!(observed.into_inner(), Some(viewer.clone()));
+    assert_ne!(viewer["directives"][0]["state"], "pending");
+    assert_eq!(viewer["directives"][1]["state"], "pending");
+    let pane = tmux(&["capture-pane", "-p", "-t", NAME]);
+    assert!(pane.contains("BULK ADMITTED") && !pane.contains("BULK FENCED"));
+    let repeat = service
+        .invoke("centcom:decide-all-directives", &args, &|| Ok(()))
+        .unwrap_err();
+    assert!(repeat.contains("reviewed set changed"));
+    let after = tmux(&["capture-pane", "-p", "-t", NAME]);
+    assert_eq!(
+        pane.matches("BULK ADMITTED").count(),
+        after.matches("BULK ADMITTED").count()
+    );
+    assert!(!after.contains("BULK FENCED"));
 }

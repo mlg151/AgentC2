@@ -23,17 +23,39 @@ pub trait Commander: Send + Sync {
         args: &[Value],
         authorize: &dyn Fn() -> Result<(), String>,
     ) -> Result<Value, String>;
+
+    fn invoke_with_updates(
+        &self,
+        method: &str,
+        args: &[Value],
+        authorize: &dyn Fn() -> Result<(), String>,
+        publish: &dyn Fn(Value),
+    ) -> Result<Value, String> {
+        let state = self.invoke(method, args, authorize)?;
+        if method != "centcom:state" {
+            publish(state.clone());
+        }
+        Ok(state)
+    }
 }
 
 async fn run(
     service: Arc<dyn Commander>,
     authority: DeviceAuthority,
     request: Request,
+    publish: Option<Arc<RemoteControl>>,
 ) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || {
-        service.invoke(&request.method, &request.args, &|| {
-            authority.check().map(drop)
-        })
+        service.invoke_with_updates(
+            &request.method,
+            &request.args,
+            &|| authority.check().map(drop),
+            &|state| {
+                if let Some(control) = &publish {
+                    control.publish_commander(state);
+                }
+            },
+        )
     })
     .await
     .map_err(|_| "Commander unavailable".to_owned())?
@@ -64,8 +86,7 @@ pub(super) async fn outcome(
         tokio::spawn(async move {
             ledger
                 .once(&device, &request, || async {
-                    let updated = run(executor, caller, request.clone()).await?;
-                    sender.publish_commander(updated);
+                    run(executor, caller, request.clone(), Some(sender)).await?;
                     Ok(None)
                 })
                 .await
@@ -75,7 +96,7 @@ pub(super) async fn outcome(
         state.method = "centcom:state".into();
         state.args.clear();
     }
-    run(service, authority, state).await.map(Some)
+    run(service, authority, state, None).await.map(Some)
 }
 
 impl RemoteControl {

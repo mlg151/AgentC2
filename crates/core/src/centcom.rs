@@ -2038,6 +2038,17 @@ impl CentcomEngine {
         revision: &str,
         bulk: bool,
     ) -> Result<(), String> {
+        self.decide_reviewed_with_authority(decision, ids, revision, bulk, &|| Ok(()))
+    }
+
+    pub fn decide_reviewed_with_authority(
+        &mut self,
+        decision: &str,
+        ids: &[String],
+        revision: &str,
+        bulk: bool,
+        authorize: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
         if self.review_state()["revision"] != revision
             || ids.is_empty()
             || (bulk && ids != self.pending_directives())
@@ -2046,7 +2057,7 @@ impl CentcomEngine {
             return Err("The reviewed set changed. Refresh before deciding.".into());
         }
         for id in ids {
-            self.decide_directive(id, decision)?;
+            self.decide_directive_with_authority(id, decision, authorize)?;
         }
         Ok(())
     }
@@ -2091,6 +2102,15 @@ impl CentcomEngine {
 
     /// Decide one staged directive (deployed `decideDirective`).
     pub fn decide_directive(&mut self, id: &str, decision: &str) -> Result<(), String> {
+        self.decide_directive_with_authority(id, decision, &|| Ok(()))
+    }
+
+    fn decide_directive_with_authority(
+        &mut self,
+        id: &str,
+        decision: &str,
+        authorize: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
         if !["approve", "deny"].contains(&decision) {
             return Err("Invalid directive decision".into());
         }
@@ -2103,7 +2123,7 @@ impl CentcomEngine {
         if self.state["directives"][index]["state"].as_str() != Some("pending") {
             return Err("Directive not found or already resolved".into());
         }
-        self.apply_decision(index, decision)
+        self.apply_decision(index, decision, authorize)
     }
 
     /// Decide every staged directive (deployed `decideAllDirectives`), against
@@ -2189,7 +2209,13 @@ impl CentcomEngine {
         Ok(())
     }
 
-    fn apply_decision(&mut self, index: usize, decision: &str) -> Result<(), String> {
+    fn apply_decision(
+        &mut self,
+        index: usize,
+        decision: &str,
+        authorize: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        authorize()?;
         let record = self.state["directives"][index].clone();
         if decision == "approve" {
             // The binding is the reviewed identity; revalidate it against the
@@ -2220,7 +2246,7 @@ impl CentcomEngine {
                     "Approval could not be persisted before dispatch: {error}"
                 ));
             }
-            match self.run_directive(&record) {
+            match self.run_directive(&record, authorize) {
                 Ok(result) => {
                     let state = Self::result_state(&result);
                     self.state["directives"][index]["state"] = json!(state);
@@ -2322,7 +2348,11 @@ impl CentcomEngine {
         "completed"
     }
 
-    fn run_directive(&self, record: &Value) -> Result<Value, DirectiveFailure> {
+    fn run_directive(
+        &self,
+        record: &Value,
+        authorize: &dyn Fn() -> Result<(), String>,
+    ) -> Result<Value, DirectiveFailure> {
         if let Some(error) = record["validationError"].as_str() {
             return Err(DirectiveFailure::new(error));
         }
@@ -2333,6 +2363,7 @@ impl CentcomEngine {
             .ok_or_else(|| DirectiveFailure::new("No directive executor is wired"))?;
         let (operation, input) =
             Self::operation_request(record, "action").map_err(DirectiveFailure::new)?;
+        authorize().map_err(DirectiveFailure::new)?;
         executor.execute_reviewed(
             &operation,
             &input,
@@ -2549,7 +2580,7 @@ impl CentcomEngine {
                     "error": format!("Autonomous dispatch could not be persisted: {error}"),
                 });
             }
-            let result = match self.run_directive(&record) {
+            let result = match self.run_directive(&record, &|| Ok(())) {
                 Ok(result) => {
                     let state = Self::result_state(&result);
                     record["state"] = json!(state);

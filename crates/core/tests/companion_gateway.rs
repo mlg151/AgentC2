@@ -1977,6 +1977,178 @@ async fn production_supervisor_recovers_rebinds_and_preserves_credentials() {
 }
 
 #[tokio::test]
+async fn partial_commander_decision_reaches_the_second_device_and_alert_stream_once() {
+    use agentc2_core::companion_gateway::Commander;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct FixtureCommander {
+        review: Mutex<Value>,
+        decisions: AtomicUsize,
+    }
+    impl Commander for FixtureCommander {
+        fn invoke(
+            &self,
+            method: &str,
+            args: &[Value],
+            authorize: &dyn Fn() -> Result<(), String>,
+        ) -> Result<Value, String> {
+            self.invoke_with_updates(method, args, authorize, &|_| {})
+        }
+
+        fn invoke_with_updates(
+            &self,
+            method: &str,
+            args: &[Value],
+            authorize: &dyn Fn() -> Result<(), String>,
+            publish: &dyn Fn(Value),
+        ) -> Result<Value, String> {
+            let mut review = self.review.lock().unwrap();
+            authorize()?;
+            if method == "centcom:state" {
+                return Ok(review.clone());
+            }
+            assert_eq!(method, "centcom:decide-all-directives");
+            if args[2] != review["revision"] {
+                return Err("The reviewed set changed".into());
+            }
+            assert_eq!(args[..2], [json!("approve"), json!(["first", "second"])]);
+            self.decisions.fetch_add(1, Ordering::SeqCst);
+            review["directives"][0]["state"] = json!("completed");
+            review["revision"] = json!("partial");
+            publish(review.clone());
+            Err("Approval evidence changed".into())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let fixture: Value = from_slice(include_bytes!(
+        "../../../tests/fixtures/companion-access-v1.json"
+    ))
+    .unwrap();
+    let path = directory.path().join("remote-access.json");
+    std::fs::write(&path, to_vec(&fixture["saved"]).unwrap()).unwrap();
+    let store = Arc::new(RemoteAccessStore::open(&path).unwrap());
+    let access = store.access();
+    let (rebind, _receiver) = mpsc::unbounded_channel();
+    let control = Arc::new(RemoteControl::new(
+        store,
+        directory.path().to_owned(),
+        Arc::new(RevocationRegistry::default()),
+        rebind,
+    ));
+    control.set_running(true);
+    let initial = json!({"revision":"reviewed","directives":[
+        {"id":"first","generation":"first-generation","state":"pending"},
+        {"id":"second","generation":"second-generation","state":"pending"}
+    ]});
+    let commander = Arc::new(FixtureCommander {
+        review: Mutex::new(initial.clone()),
+        decisions: AtomicUsize::new(0),
+    });
+    control
+        .attach_commander(commander.clone(), initial)
+        .unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(serve(
+        listener,
+        access,
+        bootstrap(),
+        None,
+        None,
+        None,
+        CompanionAssets::default(),
+        None,
+        None,
+        None,
+        None,
+        Some(control),
+    ));
+    let server = Fixture {
+        addr,
+        cookie: fixture["cookie"].as_str().unwrap().into(),
+        task,
+    };
+
+    let mut first = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+    assert_eq!(message(&mut first).await["event"], "connected");
+    let invitation = rpc(
+        &mut first,
+        json!({"id":"pair-observer","method":"remote:pair","args":[]}),
+    )
+    .await;
+    let token = invitation["result"]["url"]
+        .as_str()
+        .unwrap()
+        .split_once("#pair=")
+        .unwrap()
+        .1;
+    let response = pair(&server, ORIGIN, "/api/v1/pair", token).await;
+    assert!(response.starts_with("HTTP/1.1 200"));
+    let observer_cookie = response
+        .lines()
+        .find_map(|line| line.strip_prefix("set-cookie: "))
+        .unwrap()
+        .split_once(';')
+        .unwrap()
+        .0;
+    let mut second = server
+        .ws(Some(ORIGIN), Some(observer_cookie))
+        .await
+        .unwrap();
+    assert_eq!(message(&mut second).await["event"], "connected");
+    let mut alert_request = format!("ws://{addr}/api/v1/alerts")
+        .into_client_request()
+        .unwrap();
+    let headers = alert_request.headers_mut();
+    headers.insert("host", HOST.parse().unwrap());
+    headers.insert("origin", ORIGIN.parse().unwrap());
+    headers.insert("cookie", observer_cookie.parse().unwrap());
+    let (mut alerts, _) = connect_async(alert_request).await.unwrap();
+    assert_eq!(
+        message(&mut alerts).await["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let decide = json!({"id":"review-decision","method":"centcom:decide-all-directives",
+        "args":["approve",["first","second"],"reviewed"]});
+    let reply = rpc(&mut first, decide.clone()).await;
+    assert_eq!(reply["error"], "Approval evidence changed");
+    let update = loop {
+        let update = message(&mut second).await;
+        if update["event"] == "centcom:updated" {
+            break update;
+        }
+    };
+    assert_eq!(update["value"]["revision"], "partial");
+    assert_eq!(update["value"]["directives"][0]["state"], "completed");
+    assert_eq!(update["value"]["directives"][1]["state"], "pending");
+    let snapshot = message(&mut alerts).await;
+    assert_eq!(snapshot["items"].as_array().unwrap().len(), 1);
+    assert_eq!(snapshot["items"][0]["id"], "second");
+    assert_eq!(rpc(&mut first, decide).await, reply);
+    let stale = rpc(
+        &mut second,
+        json!({"id":"stale-second-device","method":"centcom:decide-all-directives",
+        "args":["approve",["first","second"],"reviewed"]}),
+    )
+    .await;
+    assert_eq!(stale["error"], "The reviewed set changed");
+    assert_eq!(commander.decisions.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn production_remote_methods_configure_pair_and_revoke() {
     let dir = tempfile::tempdir().unwrap();
     #[cfg(unix)]

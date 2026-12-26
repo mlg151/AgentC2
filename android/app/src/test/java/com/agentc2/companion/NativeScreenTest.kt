@@ -1465,6 +1465,39 @@ class NativeScreenTest {
         capture("centcom-outcomes")
     }
 
+    @Test fun rejectedBulkDecisionReadsBackTheCurrentSetWithoutReplayingTheDecision() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        fun directive(id: String, stage: String) = obj("id" to id, "state" to stage, "summary" to "$id review")
+        fun state(revision: String, first: String) = obj("revision" to revision,
+            "config" to obj("authority" to "gated"), "directives" to JSONArray(listOf(
+                directive("first", first), directive("second", "pending"))))
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.bootstrap = obj("capabilities" to JSONArray().put("centcom:state"))
+            model.tab = "CENTCOM"
+            model.commander = state("reviewed", "pending")
+            attachSocket(model)
+        }
+        compose.onNodeWithText("Directives").performClick()
+        compose.onNodeWithText("approve reviewed set").performScrollTo().performClick()
+        compose.onNodeWithText("Confirm").performClick()
+        compose.runOnIdle {
+            val request = wire.sent.single()
+            assertEquals("centcom:decide-all-directives", request.getString("method"))
+            assertEquals(JSONArray(listOf("approve", JSONArray(listOf("first", "second")), "reviewed")).toString(),
+                request.getJSONArray("args").toString())
+            wire.sent.clear()
+            model.receive(obj("id" to request.getString("id"), "error" to "Approval evidence changed"))
+            assertEquals(listOf("state", "inventory", "centcom:state"), wire.sent.map { it.getString("method") })
+            wire.reply(model, "centcom:state", state("after-first-decision", "uncertain"))
+        }
+        compose.onNodeWithText("Approval evidence changed").assertExists()
+        compose.onNodeWithText("uncertain").assertExists()
+        compose.onNodeWithText("approve reviewed set").assertDoesNotExist()
+        capture("centcom-bulk-outcome")
+        compose.runOnIdle { assertTrue(wire.sent.all { it.getString("method") in listOf("state", "inventory") }) }
+    }
+
     @Test fun notificationChoosesThePendingAutomationAndRejectsChangedGenerations() {
         val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
         val state = obj("revision" to "revision-a", "config" to obj("authority" to "gated"),

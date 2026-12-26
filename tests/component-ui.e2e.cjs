@@ -206,6 +206,19 @@ async function commander(page) {
   assert.deepEqual(last('decideAllCentcomDirectives'), ['decideAllCentcomDirectives', 'approve', ['approve-one', 'deny-two'], 'reviewed']);
   await first.getByRole('button', { name: 'Deny', exact: true }).click();
   assert.deepEqual(last('decideCentcomDirective'), ['decideCentcomDirective', 'approve-one', 'deny', 'reviewed']);
+  const priorBulkCalls = calls.filter(([method]) => method === 'decideAllCentcomDirectives').length;
+  handlers.set('decideAllCentcomDirectives', async () => {
+    state = { ...state, revision: 'after-first-decision',
+      directives: [{ ...state.directives[0], state: 'uncertain' }, state.directives[1]] };
+    throw Error('Approval evidence changed');
+  });
+  await page.getByRole('button', { name: 'Approve All Pending (2)', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: 'Approval evidence changed' }).waitFor();
+  await page.getByRole('button', { name: 'Approve All Pending (2)', exact: true }).waitFor({ state: 'detached', timeout: 5000 });
+  assert.deepEqual(last('decideAllCentcomDirectives'), ['decideAllCentcomDirectives', 'approve', ['approve-one', 'deny-two'], 'reviewed']);
+  assert.equal(calls.filter(([method]) => method === 'decideAllCentcomDirectives').length, priorBulkCalls + 1);
+  await page.screenshot({ path: path.join(directory, 'centcom-bulk-outcome.png') });
+  handlers.set('decideAllCentcomDirectives', async () => state);
   state = { ...state, revision: undefined };
   await publish();
   for (const summary of ['Directive Parameters & Preconditions', 'Reviewed targets and authorization']) await first.locator('summary').filter({ hasText: summary }).click();
