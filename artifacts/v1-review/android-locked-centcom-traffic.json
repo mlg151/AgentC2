@@ -1,0 +1,22 @@
+{
+  "staticStatus": 404,
+  "alertRedaction": true,
+  "noMutationUntilConfirmation": true,
+  "resolution": "completed",
+  "localDeliveries": 1,
+  "secondaryDeliveries": 0,
+  "phoneApi": [
+    "/api/v1/pair"
+  ],
+  "blockedStaticRequestsFromApp": 0,
+  "alertWrites": 0,
+  "phoneReviewCommands": 1,
+  "backgroundAlertConnectedWithForegroundSocketClosed": true,
+  "privateReviewNotificationWhileScreenOff": true,
+  "reviewNotificationTapRequiredDevicePin": true,
+  "observerReceivedUpdateAndReadCompletedDirective": true,
+  "sourceCommit": "3b54d3474a6c9b86463ab812c495fab4f6764c86",
+  "debugApkSha256": "c9ee7bb0a0f86ab5d6874339842ec6c6cd9452f78acffbc4ccd8c7c184103d28",
+  "androidApi": 29,
+  "widthDp": 360
+}
