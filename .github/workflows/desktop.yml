@@ -861,7 +861,7 @@ jobs:
             sleep 5
             hdiutil create -ov "${image[@]}"
           fi
-          hdiutil verify "$dmg"
+          bash .github/scripts/verify-rust-dmg.sh "$dmg"
       - name: Download the retained candidate DMG and ZIP
         if: inputs.macos_package_run != ''
         env:
@@ -951,7 +951,7 @@ jobs:
             sleep 5
             hdiutil create -ov "${image[@]}"
           fi
-          hdiutil verify "$dmg"
+          bash .github/scripts/verify-rust-dmg.sh "$dmg"
           bash .github/scripts/test-rust-macos.sh "target/$BUNDLE_PROFILE/bundle" --candidate --universal "$dmg"
           report="AgentC2-$version-mac-universal-signing.txt"
           cp test-results/rust-macos/universal-signing.txt "$universal/$report"
