@@ -956,6 +956,48 @@ mod tests {
 #[cfg(test)]
 mod commander_contract_tests {
     use super::*;
+    use agentc2_core::companion_gateway::Commander;
+
+    #[test]
+    fn commander_configuration_rejects_a_concurrent_edit_after_review() {
+        let home = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(WorkspaceStore::open(&home.path().join("live/workspace.json")).unwrap());
+        let service =
+            Orchestration::open_with_workspace_and_recovery(home.path(), Some(store), None, true)
+                .unwrap();
+        let call = |method, args: &[Value]| service.invoke(method, args, &|| Ok(()));
+        let mut initial = serde_json::to_value(agentc2_core::centcom::defaults("local")).unwrap();
+        initial["objective"] = json!("Original objective");
+        let reviewed = call("centcom:configure", &[initial.clone()]).unwrap();
+        let review = reviewed["configRevision"]
+            .as_str()
+            .expect("configuration revision");
+        assert_eq!(
+            call("centcom:pause", &[json!(true)]).unwrap()["configRevision"],
+            review
+        );
+
+        let mut concurrent = initial.clone();
+        concurrent["objective"] = json!("Concurrent desktop edit");
+        let current = call("centcom:configure", &[concurrent.clone()]).unwrap();
+        let revision = current["configRevision"].as_str().unwrap();
+        assert_ne!(revision, review);
+        let mut stale = initial;
+        stale["objective"] = json!("Stale phone edit");
+        let error = call("centcom:configure", &[stale.clone(), json!(review)]).unwrap_err();
+        assert!(error.contains("configuration changed"), "{error}");
+        assert_eq!(call("centcom:state", &[]).unwrap()["config"], concurrent);
+
+        let committed = call("centcom:configure", &[stale.clone(), json!(revision)]).unwrap();
+        assert_eq!(committed["config"], stale);
+        assert_ne!(committed["configRevision"], revision);
+        let engine = service.centcom.lock().unwrap();
+        let disk: Value =
+            serde_json::from_slice(&std::fs::read(engine.state_file()).unwrap()).unwrap();
+        assert_eq!(disk["config"], stale);
+    }
+
     #[test]
     fn normal_workspace_uses_a_durable_commander_and_automation_readback() {
         let home = tempfile::tempdir().unwrap();

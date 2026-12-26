@@ -42,6 +42,8 @@ Use **Search retained history** in **Tools** to find text in up to eight live te
 
 Open **CENTCOM** to review evidence and the current authority. The Command Deck shows recent outcomes with their recorded status, time and request reference when available. Use the desktop for earlier outcomes. A notification opens the refreshed review after unlock. A changed or missing target returns to the list. Confirm decisions inside the app. The desktop validates the revision and target before it sends input. Only the exact reviewed set is eligible for a bulk decision.
 
+In **Configuration & ROE**, the phone keeps your draft if the desktop configuration changes. The save review closes and saving stays disabled until you choose **Use desktop configuration** and confirm replacing the draft. After you confirm a save, the phone reads the configuration again and sends its revision with the edit when the desktop provides one. The desktop checks that revision before it writes the configuration.
+
 ## Isolated development previews
 
 Development websites run on a separate origin from the companion. For the default gateway port 43127, configure an extra tailnet-only listener:

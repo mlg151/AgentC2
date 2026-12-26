@@ -360,6 +360,16 @@ budget stops when known spend reaches the configured ceiling. With incomplete
 coverage, actual spend may be higher; missing cost is never evidence of free
 work or remaining budget.
 
+Commander state carries `configRevision`, a fingerprint of the saved
+configuration. Clients send `centcom:configure` with `[config, configRevision]`
+to bind a write to the configuration they reviewed. The desktop checks the
+revision and writes the change under the same commander lock. A mismatch
+requires fresh review. Changes elsewhere in commander state, such as pause
+and outcome updates, leave the configuration revision valid. Legacy clients
+can still send `[config]`, and clients can keep using that form with desktops
+that omit `configRevision`. This is an additive gateway change with no worker
+protocol, journal, or on-disk configuration migration.
+
 ## Adapter verification and completion gates
 
 The issue checklist and current-head Quality gate are authoritative.

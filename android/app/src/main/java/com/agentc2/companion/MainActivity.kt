@@ -477,10 +477,16 @@ private fun Commander(m: CompanionModel) {
     }
     val state = m.commander
     val revision = state.optString("revision")
-    val cfg = state.optJSONObject("config") ?: JSONObject()
+    val cfg = state.optJSONObject("config")
     val paused = state.optBoolean("paused")
     var section by rememberSaveable(m.review, m.reviewSection) { mutableStateOf(m.reviewSection) }
     var prompt by rememberSaveable { mutableStateOf("") }
+    var configurationDraft by rememberSaveable(m.address) { mutableStateOf<String?>(null) }
+    var configurationBaseline by rememberSaveable(m.address) { mutableStateOf<String?>(null) }
+    fun clearConfigurationDraft() {
+        configurationDraft = null
+        configurationBaseline = null
+    }
     fun command(action: String, vararg args: Any) {
         if (m.busy) return
         m.busy = true
@@ -491,7 +497,7 @@ private fun Commander(m: CompanionModel) {
         }
     }
     val cost = if (state.optBoolean("costKnown")) "USD " + state.optDouble("costUsd") else "Cost unknown"
-    Text(listOf(state.optString("status"), cfg.optString("authority"), cost)
+    Text(listOf(state.optString("status"), cfg?.optString("authority").orEmpty(), cost)
         .filter(String::isNotBlank).joinToString(" · "))
     listOf("Command Deck", "Directives", "Automations", "Configuration & ROE").chunked(2).forEach { pair ->
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -523,10 +529,61 @@ private fun Commander(m: CompanionModel) {
             CommanderOutcomes(state.optJSONObject("outcomes"))
         }
         "Configuration & ROE" -> {
-            var edit by rememberSaveable(cfg.toString()) { mutableStateOf(cfg.toString(2)) }
-            Field("Commander configuration", edit) { edit = it }
-            Confirm("Save configuration", edit) {
-                runCatching { command("configure", JSONObject(edit)) }.onFailure { m.status = "Invalid configuration." }
+            if (cfg == null) {
+                Text("Waiting for commander configuration.")
+            } else {
+                val current = cfg.toString()
+                val formatted = cfg.toString(2)
+                val edit = configurationDraft ?: formatted
+                val edited = configurationDraft != null
+                val conflict = edited && configurationBaseline != current
+                Field("Commander configuration", edit) {
+                    if (it == formatted) clearConfigurationDraft()
+                    else {
+                        if (configurationDraft == null) configurationBaseline = current
+                        configurationDraft = it
+                    }
+                }
+                if (conflict) Text("Commander configuration changed on the desktop. Your draft is still here.",
+                    color = MaterialTheme.colorScheme.error)
+                if (edited) Confirm("Use desktop configuration", "Replace your draft with the current desktop configuration?", !m.busy) {
+                    clearConfigurationDraft()
+                }
+                key(current, m.connected) {
+                    Confirm("Save configuration", edit, edited && !conflict && m.connected && !m.busy) {
+                        val origin = m.address
+                        fun currentReview() = origin == m.address && m.connected && configurationDraft == edit &&
+                            configurationBaseline == current && m.commander.optJSONObject("config")?.toString() == current
+                        if (!currentReview()) return@Confirm
+                        val proposed = runCatching { JSONObject(edit) }.getOrElse {
+                            m.status = "Invalid configuration."
+                            return@Confirm
+                        }
+                        m.busy = true
+                        m.call("centcom:state") verify@{ result ->
+                            if (!currentReview()) { m.busy = false; return@verify }
+                            val stateRead = result as? JSONObject
+                            val verified = stateRead?.optJSONObject("config")
+                            if (verified == null) {
+                                m.busy = false
+                                m.status = "Could not verify the current commander configuration."
+                                return@verify
+                            }
+                            m.commander = stateRead
+                            if (verified.toString() != current) { m.busy = false; return@verify }
+                            val reviewed = (stateRead.opt("configRevision") as? String)?.takeIf(String::isNotBlank)
+                            val args = if (reviewed == null) arrayOf(proposed) else arrayOf(proposed, reviewed)
+                            m.call("centcom:configure", *args, onError = { m.refresh() }) { saved ->
+                                m.busy = false
+                                if (saved is JSONObject && saved.optJSONObject("config") != null) {
+                                    if (configurationDraft == edit) clearConfigurationDraft()
+                                    m.commander = saved
+                                } else m.status = "Could not verify the saved configuration. Refresh before saving again."
+                                m.refresh()
+                            }
+                        }
+                    }
+                }
             }
         }
         else -> {

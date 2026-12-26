@@ -104,8 +104,9 @@ async function checkSituationRoom(page, origin, output) {
             if (window.room.commandReads === 1) await new Promise(resolve => { window.room.finishRead = resolve; });
           }
           const pending = [{id:'r1',state:'pending',params:{operation:'unit.send',input:{text:'fixture only'}}}];
-          if (args.method !== 'centcom:state') window.room.decision = args;
-          return { revision: 'revision-1', status: 'idle', config: {authority:'gated'}, directives: window.room.decision ? [] : pending, automations: [] };
+          if (args.method === 'centcom:configure') window.room.configurationSave = args;
+          else if (args.method !== 'centcom:state') window.room.decision = args;
+          return { revision: 'revision-1', configRevision: 'configuration-1', status: 'idle', config: {authority:'gated'}, directives: window.room.decision ? [] : pending, automations: [] };
         }
         case 'attention_inbox': return {items:[{session:'alpha',signature:'a',kind:'input',detail:'Ready',confidence:'inferred',at:'2026-01-01T00:00:00Z',acknowledged:false}]};
         case 'terminal_inventory': {
@@ -298,6 +299,14 @@ async function checkSituationRoom(page, origin, output) {
   await commandDeck.getByRole('button', { name:'Confirm deny' }).click();
   await page.waitForFunction(() => window.room.decision);
   assert.deepEqual(await page.evaluate(() => window.room.decision.args), ['r1','deny','revision-1']);
+  await commandDeck.getByText('Configuration & ROE', { exact: true }).click();
+  await commandDeck.getByRole('textbox', { name: 'Configuration', exact: true }).fill(JSON.stringify({ authority: 'gated', objective: 'Reviewed configuration' }));
+  await commandDeck.getByRole('button', { name: 'Save configuration', exact: true }).click();
+  await commandDeck.getByRole('button', { name: 'Confirm save configuration', exact: true }).click();
+  await page.waitForFunction(() => window.room.configurationSave);
+  assert.deepEqual(await page.evaluate(() => window.room.configurationSave.args), [
+    { authority: 'gated', objective: 'Reviewed configuration' }, 'configuration-1',
+  ]);
   await page.keyboard.press('Escape');
   await button('Settings').click();
   const settings = page.getByRole('dialog', { name: 'Settings' });

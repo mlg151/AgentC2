@@ -18,22 +18,25 @@ export function CentcomDialog({ settings, onClose }: { settings: Settings; onClo
   const [tab, setTab] = useState<'command' | 'directives' | 'automations' | 'config'>('command');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [configDraft, setConfigDraft] = useState<CentcomConfig | null>(null);
+  const [configEdit, setConfigEdit] = useState<{ value: CentcomConfig; revision?: string } | null>(null);
+  const configDraft = configEdit?.value ?? state?.config ?? null;
+  const configConflict = configEdit !== null && configEdit.revision !== state?.configRevision;
+  function setConfigDraft(value: CentcomConfig) {
+    setConfigEdit((current) => ({ value, revision: current ? current.revision : state?.configRevision }));
+  }
 
   useEffect(() => {
     let active = true;
     void window.agentHQ?.centcomState().then((s) => {
       if (active) {
-        // A live event or an edited draft can precede this initial reply.
+        // A live event can precede this initial reply.
         setState((current) => current ?? s);
-        setConfigDraft((draft) => draft ?? s.config);
       }
     }).catch((e: Error) => { if (active) setError(e.message); });
 
     const off = window.agentHQ?.onCentcomState((s) => {
       if (active) {
         setState(s);
-        setConfigDraft((draft) => draft ?? s.config);
       }
     });
 
@@ -107,6 +110,15 @@ export function CentcomDialog({ settings, onClose }: { settings: Settings; onClo
         </nav>
 
         {error || state?.error ? <p role="alert" className="form-error">{error || state?.error}</p> : null}
+        {tab === 'config' && configConflict ? (
+          <div className="inline-actions">
+            <p role="status" className="form-error">Commander configuration changed on the desktop. Your draft is still here.</p>
+            <button className="button-secondary" disabled={busy} onClick={() => {
+              setConfigEdit(null);
+              setError('');
+            }}>Use Current Configuration</button>
+          </div>
+        ) : null}
         {state?.providerTurn && ['cancelling', 'uncertain'].includes(state.providerTurn.status) ? (
           <p role="status" className="form-error">Provider shutdown is unconfirmed. Control remains reserved. Retry your request to reconcile before starting another turn.</p>
         ) : null}
@@ -630,11 +642,20 @@ export function CentcomDialog({ settings, onClose }: { settings: Settings; onClo
             <div className="inline-actions">
               <button
                 className="button-primary"
-                disabled={busy}
+                disabled={busy || configConflict}
                 onClick={() =>
                   void perform(async () => {
-                    const next = await window.agentHQ?.configureCentcom(configDraft);
-                    if (next) setState(next);
+                    const revision = configEdit ? configEdit.revision : state?.configRevision;
+                    const api = window.agentHQ;
+                    const next = await api?.configureCentcom(configDraft, ...(revision ? [revision] : [])).catch(async (saveError: unknown) => {
+                      const latest = await api.centcomState().catch(() => null);
+                      if (latest) setState((current) => current === state ? latest : current);
+                      throw saveError;
+                    });
+                    if (next) {
+                      setState(next);
+                      setConfigEdit((current) => current === configEdit ? null : current);
+                    }
                   })
                 }
               >

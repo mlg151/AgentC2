@@ -1302,6 +1302,84 @@ class NativeScreenTest {
         }
     }
 
+    @Test fun commanderConfigurationKeepsTheDraftWhenDesktopChangesCloseItsReview() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        fun configuration(objective: String) = obj("authority" to "gated", "objective" to objective)
+        fun state(config: org.json.JSONObject, revision: String? = null) =
+            obj("status" to "idle", "config" to config, "configRevision" to revision)
+        fun publish(config: org.json.JSONObject) = model.receive(obj("event" to "centcom:updated", "value" to state(config)))
+        val original = configuration("Original desktop objective")
+        val newer = configuration("Revised desktop objective")
+        val freshest = configuration("Another desktop edit")
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.bootstrap = obj("capabilities" to JSONArray(listOf("centcom:state", "centcom:configure")))
+            model.tab = "CENTCOM"
+            publish(original)
+            attachSocket(model)
+        }
+        compose.onNodeWithText("Configuration & ROE").performClick()
+        val editor = compose.onNode(hasSetTextAction())
+        editor.performScrollTo().performTextReplacement(configuration("Unsaved phone objective").toString())
+        compose.onNodeWithText("Save configuration").performScrollTo().performClick()
+        compose.onNodeWithText("Confirm").assertIsDisplayed()
+        compose.runOnIdle { publish(newer) }
+        compose.onNodeWithText("Confirm").assertDoesNotExist()
+        editor.assertTextContains("Unsaved phone objective", substring = true)
+        compose.onNodeWithText("Commander configuration changed on the desktop.", substring = true).assertExists()
+        compose.onNodeWithText("Save configuration").assertIsNotEnabled()
+        compose.runOnIdle { assertTrue(wire.sent.none { it.optString("method") == "centcom:configure" }) }
+        capture("centcom-configuration-conflict")
+
+        compose.onNodeWithText("Use desktop configuration").performScrollTo().performClick()
+        compose.onNodeWithText("Confirm").performClick()
+        editor.assertTextContains("Revised desktop objective", substring = true)
+        val intended = configuration("Reviewed phone objective")
+        editor.performScrollTo().performTextReplacement(intended.toString())
+        compose.onNodeWithText("Save configuration").performScrollTo().performClick()
+        compose.onNodeWithText("Confirm").performClick()
+        compose.runOnIdle {
+            assertTrue(wire.sent.none { it.optString("method") == "centcom:configure" })
+            wire.reply(model, "centcom:state", state(freshest))
+            assertTrue(wire.sent.none { it.optString("method") == "centcom:configure" })
+        }
+        editor.assertTextContains("Reviewed phone objective", substring = true)
+        compose.onNodeWithText("Save configuration").assertIsNotEnabled()
+        compose.onNodeWithText("Use desktop configuration").performScrollTo().performClick()
+        compose.onNodeWithText("Confirm").performClick()
+        editor.assertTextContains("Another desktop edit", substring = true)
+        editor.performScrollTo().performTextReplacement(intended.toString())
+        compose.onNodeWithText("Save configuration").performScrollTo().performClick()
+        compose.onNodeWithText("Confirm").performClick()
+        val conflict = configuration("Edit after state readback")
+        compose.runOnIdle {
+            wire.reply(model, "centcom:state", state(freshest, "a".repeat(64)))
+            val save = wire.sent.single { it.getString("method") == "centcom:configure" }
+            assertEquals(intended.toString(), save.getJSONArray("args").getJSONObject(0).toString())
+            assertEquals("a".repeat(64), save.getJSONArray("args").getString(1))
+            wire.sent.remove(save)
+            model.receive(obj("id" to save.getString("id"), "error" to "Commander configuration changed; reload before saving."))
+            wire.reply(model, "centcom:state", state(conflict, "b".repeat(64)))
+            assertTrue(wire.sent.none { it.optString("method") == "centcom:configure" })
+        }
+        editor.assertTextContains("Reviewed phone objective", substring = true)
+        compose.onNodeWithText("Save configuration").assertIsNotEnabled()
+        compose.onNodeWithText("Use desktop configuration").performScrollTo().performClick()
+        compose.onNodeWithText("Confirm").performClick()
+        editor.assertTextContains("Edit after state readback", substring = true)
+        editor.performScrollTo().performTextReplacement(intended.toString())
+        compose.onNodeWithText("Save configuration").performScrollTo().performClick()
+        compose.onNodeWithText("Confirm").performClick()
+        compose.runOnIdle {
+            wire.reply(model, "centcom:state", state(conflict, "b".repeat(64)))
+            val save = wire.sent.single { it.getString("method") == "centcom:configure" }
+            assertEquals("b".repeat(64), save.getJSONArray("args").getString(1))
+            wire.reply(model, "centcom:configure", state(intended))
+        }
+        editor.assertTextContains("Reviewed phone objective", substring = true)
+        compose.onNodeWithText("Save configuration").assertIsNotEnabled()
+    }
+
     @Test fun commandDeckShowsOutcomeStatusWithoutRenderingNullOrProtocolFields() {
         val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
         val idle = obj("status" to "idle", "config" to obj("authority" to "gated"), "costKnown" to true,

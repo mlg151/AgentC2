@@ -15,6 +15,10 @@ assert.ok(fs.existsSync(file), 'Phone workflows need a typed companion API adapt
     const args = Array.from({ length: arity }, (_, index) => 'arg' + index);
     assert.deepEqual(await api[name](...args), [channel, ...args], name);
   }
+  const commanderConfig = { objective: 'Reviewed fleet assignment' };
+  assert.deepEqual(await api.configureCentcom(commanderConfig), ['centcom:configure', commanderConfig]);
+  assert.deepEqual(await api.configureCentcom(commanderConfig, 'reviewed-config'),
+    ['centcom:configure', commanderConfig, 'reviewed-config']);
   assert.deepEqual(await api.getState(), { settings: {}, attention: [], workspace: { tabs: [], selectedKey: null, splitKey: null, metadata: { key: { notes: 'shared' } } } });
   assert.equal(api.platform, 'android');
   assert.equal(await api.readClipboard(), clipboard);

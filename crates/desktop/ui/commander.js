@@ -25,6 +25,7 @@ export function installCommander(invoke, menu) {
     const error = find('[role=alert]');
     let rendered = null;
     let configBase;
+    let configRevision;
     let writing = false;
     let reading = false;
     let serial = 0;
@@ -92,12 +93,13 @@ export function installCommander(invoke, menu) {
         );
         if (!configBase || config.value === configBase) {
           configBase = JSON.stringify(state.config, null, 2);
+          configRevision = state.configRevision;
           config.value = configBase;
         }
         find('details div').replaceChildren(confirm('Save configuration', () => {
           try {
-            if (configBase !== JSON.stringify(state.config, null, 2)) throw new Error('Configuration changed. Reopen to review it.');
-            void request('configure', JSON.parse(config.value));
+            if (configRevision !== state.configRevision || configBase !== JSON.stringify(state.config, null, 2)) throw new Error('Configuration changed. Reopen to review it.');
+            void request('configure', JSON.parse(config.value), ...(configRevision ? [configRevision] : []));
           } catch (err) { error.textContent = String(err); }
         }));
       } catch (err) {

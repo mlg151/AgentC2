@@ -238,6 +238,7 @@ export interface CentcomAuditEntry {
 
 export interface CentcomState {
   revision?: string;
+  configRevision?: string;
   providerTurn?: { commandId: string; turnId: string | null; status: 'submitting' | 'running' | 'cancelling' | 'uncertain'; hostId: string; sessionId: string; cursor: number } | null;
   config: CentcomConfig;
   session: {
@@ -283,7 +284,7 @@ export interface AgentHQApi {
   onPeerSyncStatus(callback: (state: PeerSyncStatus) => void): () => void;
   onPeerSyncApplied(callback: (state: PeerSyncApplied) => void): () => void;
   centcomState(): Promise<CentcomState>;
-  configureCentcom(config: CentcomConfig): Promise<CentcomState>;
+  configureCentcom(config: CentcomConfig, configRevision?: string): Promise<CentcomState>;
   startCentcom(prompt?: string): Promise<CentcomState>;
   submitCentcom(text: string): Promise<CentcomState>;
   interruptCentcom(): Promise<CentcomState>;

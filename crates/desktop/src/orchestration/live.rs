@@ -321,7 +321,12 @@ impl Commander for Orchestration {
         match (method, args) {
             ("centcom:state", []) => {}
             ("centcom:pause", [Value::Bool(paused)]) => engine.pause(*paused)?,
-            ("centcom:configure", [cfg]) if held.is_null() => {
+            ("centcom:configure", [cfg] | [cfg, Value::String(_)]) if held.is_null() => {
+                if let [_, Value::String(expected)] = args
+                    && expected.as_str() != engine.config_revision()
+                {
+                    return Err("Commander configuration changed; reload before saving.".into());
+                }
                 let session = engine.public_state()["session"].clone();
                 if !session.is_null()
                     && ["hostId", "model", "provider"]

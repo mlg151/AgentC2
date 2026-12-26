@@ -2008,6 +2008,7 @@ impl CentcomEngine {
     /// target evidence. Never use the changing UI clock as a revision.
     pub fn review_state(&self) -> Value {
         let mut state = self.public_state();
+        state["configRevision"] = json!(self.config_revision());
         state["revision"] = json!(fingerprint(&json!([
             self.state["config"],
             self.state["session"],
@@ -3584,6 +3585,10 @@ impl CentcomEngine {
 
     pub fn config(&self) -> &Value {
         &self.state["config"]
+    }
+
+    pub fn config_revision(&self) -> String {
+        fingerprint(self.config())
     }
 
     pub fn status(&self) -> &str {

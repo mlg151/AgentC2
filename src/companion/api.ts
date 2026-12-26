@@ -31,7 +31,7 @@ export function createCompanionApi(client: Pick<CompanionClient, 'request' | 'on
     launchSpecops: (input) => client.request('specops:launch', input),
     controlSpecops: (id, action) => client.request('specops:control', id, action),
     centcomState: () => client.request('centcom:state'),
-    configureCentcom: (config) => client.request('centcom:configure', config),
+    configureCentcom: (config, revision) => client.request('centcom:configure', config, ...(revision ? [revision] : [])),
     startCentcom: (prompt) => client.request('centcom:start', prompt),
     submitCentcom: (text) => client.request('centcom:submit', text),
     interruptCentcom: () => client.request('centcom:interrupt'),
