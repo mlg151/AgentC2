@@ -505,8 +505,12 @@ private fun Commander(m: CompanionModel) {
     }
     when (section) {
         "Command Deck" -> {
-            Text(state.optString("error", ""))
-            SelectionContainer { Text(state.optString("lastMessage", "")) }
+            (state.opt("error") as? String)?.takeIf(String::isNotBlank)?.let {
+                Text(it, color = MaterialTheme.colorScheme.error)
+            }
+            (state.opt("lastMessage") as? String)?.takeIf(String::isNotBlank)?.let {
+                SelectionContainer { Text(chatText(it)) }
+            }
             Field("Commander message", prompt) { prompt = it }
             Action("Quick prompt · Fleet status") { prompt = "Summarize the current fleet and pending decisions." }
             val action = if (state.isNull("session")) "start" else "submit"
@@ -516,7 +520,7 @@ private fun Commander(m: CompanionModel) {
                 Action("Interrupt") { command("interrupt") }
                 Confirm("Reset", "Stop and retire this commander?") { command("reset") }
             }
-            SelectionContainer { Text(state.opt("outcomes")?.toString().orEmpty()) }
+            CommanderOutcomes(state.optJSONObject("outcomes"))
         }
         "Configuration & ROE" -> {
             var edit by rememberSaveable(cfg.toString()) { mutableStateOf(cfg.toString(2)) }
@@ -576,6 +580,35 @@ private fun Commander(m: CompanionModel) {
             }
         }
     }
+}
+
+@Composable
+private fun CommanderOutcomes(page: JSONObject?) {
+    val entries = page?.optJSONArray("entries")?.rows() ?: return
+    Text("Recent outcomes", style = MaterialTheme.typography.titleMedium)
+    if (entries.isEmpty()) Text("No recorded outcomes.")
+    entries.asReversed().forEach { entry ->
+        val status = entry.optString("status", "Unknown").replaceFirstChar(Char::uppercaseChar)
+        val collection = entry.optString("collection")
+        val message = (entry.opt("message") as? String)
+            ?: (entry.optJSONObject("record")?.opt("summary") as? String)
+            ?: (entry.optJSONObject("result")?.opt("message") as? String)
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(listOf(status, collection).filter(String::isNotBlank).joinToString(" · "),
+                    style = MaterialTheme.typography.titleSmall)
+                (entry.opt("kind") as? String)?.let { Text(it) }
+                message?.takeIf(String::isNotBlank)?.let { SelectionContainer { Text(it) } }
+                val reference = listOfNotNull(entry.opt("serverId") as? String, entry.opt("recordedAt") as? String)
+                    .filter(String::isNotBlank).joinToString(" · ")
+                if (reference.isNotBlank()) SelectionContainer {
+                    Text(reference, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        }
+    }
+    if (page.optBoolean("hasMore")) Text("More outcomes are available on the desktop.")
+    if (page.optBoolean("truncated")) Text("Earlier outcomes are no longer retained.")
 }
 
 @Composable

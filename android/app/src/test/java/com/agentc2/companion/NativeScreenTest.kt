@@ -1302,6 +1302,37 @@ class NativeScreenTest {
         }
     }
 
+    @Test fun commandDeckShowsOutcomeStatusWithoutRenderingNullOrProtocolFields() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val idle = obj("status" to "idle", "config" to obj("authority" to "gated"), "costKnown" to true,
+            "costUsd" to 0.0, "error" to org.json.JSONObject.NULL, "lastMessage" to org.json.JSONObject.NULL,
+            "outcomes" to obj("entries" to JSONArray(), "cursor" to 0, "hasMore" to false))
+        compose.runOnIdle {
+            model.paired = true
+            model.bootstrap = obj("capabilities" to JSONArray(listOf("centcom:state")))
+            model.tab = "CENTCOM"
+            model.receive(obj("event" to "centcom:updated", "value" to idle))
+        }
+        compose.onNodeWithText("null").assertDoesNotExist()
+        compose.onNodeWithText("No recorded outcomes.").performScrollTo().assertIsDisplayed()
+        compose.runOnIdle {
+            model.receive(obj("event" to "centcom:updated", "value" to obj("status" to "idle",
+                "config" to obj("authority" to "gated"), "lastMessage" to "Fleet review complete.",
+                "outcomes" to obj("entries" to JSONArray().put(obj("collection" to "diagnostic", "kind" to "agentc2.action",
+                    "status" to "uncertain", "recordedAt" to "2026-06-01T12:00:00Z", "serverId" to "fixture-review",
+                    "message" to "Check the live terminal before taking further action.")), "cursor" to 8,
+                    "hasMore" to true))))
+        }
+        compose.onNodeWithText("No recorded outcomes.").assertDoesNotExist()
+        compose.onNodeWithText("Fleet review complete.", substring = true).assertExists()
+        compose.onNodeWithText("Uncertain · diagnostic").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Check the live terminal before taking further action.").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("fixture-review", substring = true).assertExists()
+        compose.onNodeWithText("cursor", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("More outcomes are available on the desktop.").performScrollTo().assertIsDisplayed()
+        capture("centcom-outcomes")
+    }
+
     @Test fun notificationChoosesThePendingAutomationAndRejectsChangedGenerations() {
         val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
         val state = obj("revision" to "revision-a", "config" to obj("authority" to "gated"),

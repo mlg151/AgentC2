@@ -1,0 +1,48 @@
+{
+  "api": [
+    "/api/v1/pair"
+  ],
+  "blocked": 0,
+  "methods": [
+    "state",
+    "inventory",
+    "centcom:state",
+    "terminal:open",
+    "terminal:ready",
+    "terminal:take",
+    "terminal:write",
+    "terminal:close",
+    "chat:open",
+    "chat:ready",
+    "chat:close",
+    "terminal:open",
+    "terminal:ready",
+    "diff:files",
+    "diff:detail",
+    "terminal:close",
+    "centcom:pause",
+    "state",
+    "inventory",
+    "centcom:state",
+    "centcom:pause",
+    "state",
+    "inventory",
+    "centcom:state",
+    "state",
+    "inventory",
+    "centcom:state",
+    "state",
+    "inventory",
+    "centcom:state",
+    "terminal:open",
+    "terminal:ready",
+    "terminal:close"
+  ],
+  "alertWrites": 0,
+  "alertKinds": [
+    [],
+    [
+      "input:inferred"
+    ]
+  ]
+}

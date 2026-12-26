@@ -40,7 +40,7 @@ From the main **Tools** tab, open **Overwatch** for read-only snapshots of live 
 
 Use **Search retained history** in **Tools** to find text in up to eight live terminals. Each match shows its host and line number. Choose **Observe** to open that terminal without taking control.
 
-Open **CENTCOM** to review evidence and the current authority. A notification opens the refreshed review after unlock. A changed or missing target returns to the list. Confirm decisions inside the app. The desktop validates the revision and target before it sends input. Only the exact reviewed set is eligible for a bulk decision.
+Open **CENTCOM** to review evidence and the current authority. The Command Deck shows recent outcomes with their recorded status, time and request reference when available. Use the desktop for earlier outcomes. A notification opens the refreshed review after unlock. A changed or missing target returns to the list. Confirm decisions inside the app. The desktop validates the revision and target before it sends input. Only the exact reviewed set is eligible for a bulk decision.
 
 ## Isolated development previews
 
