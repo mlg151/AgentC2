@@ -76,10 +76,7 @@ internal fun FaultQueue(model: CompanionModel) {
                                 FaultEvidence(fault)
                                 if (row == null) Text("The terminal for this fault is unavailable.")
                                 Action("Observe $target", row != null) {
-                                    if (row != null && model.canObserve(row)) {
-                                        shown = false
-                                        model.open(row)
-                                    }
+                                    model.open(row) { shown = false }
                                 }
                             }
                         }

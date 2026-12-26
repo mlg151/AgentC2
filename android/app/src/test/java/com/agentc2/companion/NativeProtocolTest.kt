@@ -24,11 +24,14 @@ import java.util.concurrent.TimeUnit
 
 // Exercise the actual request/response callbacks without opening a socket
 // or provisioning a credential on a test machine.
-internal class TestSocket : WebSocket {
+internal class TestSocket(private val accept: (String) -> Boolean = { true }) : WebSocket {
     val sent = mutableListOf<JSONObject>()
     override fun request() = Request.Builder().url("https://fixture.invalid/").build()
     override fun queueSize() = 0L
-    override fun send(text: String): Boolean = sent.add(JSONObject(text))
+    override fun send(text: String): Boolean {
+        val request = JSONObject(text)
+        return accept(request.getString("method")) && sent.add(request)
+    }
     override fun send(bytes: ByteString) = error("Unexpected binary request")
     override fun close(code: Int, reason: String?) = true
     override fun cancel() {}
@@ -39,8 +42,8 @@ internal class TestSocket : WebSocket {
     }
 }
 
-internal fun attachSocket(client: CompanionModel): TestSocket {
-    val wire = TestSocket()
+internal fun attachSocket(client: CompanionModel, accept: (String) -> Boolean = { true }): TestSocket {
+    val wire = TestSocket(accept)
     CompanionModel::class.java.getDeclaredField("socket").apply {
         isAccessible = true
         set(client, wire)
@@ -330,6 +333,7 @@ class NativeProtocolTest {
         fun alerts() = manager.activeNotifications.filter { it.id != 1 }
         try {
             start(origin)
+            start(origin)
             val first = attempts.single().second
             first.onMessage(socket, "invalid JSON")
             first.onMessage(socket, obj("event" to "alerts:snapshot").toString())
@@ -350,6 +354,7 @@ class NativeProtocolTest {
             assertEquals(nextOrigin, attempts.last().first)
             assertTrue(cancelled > 0)
             assertTrue(alerts().isEmpty())
+            first.onFailure(socket, java.io.IOException("late offline event"), null)
             snapshot(first, alert)
             assertTrue(alerts().isEmpty())
             snapshot(attempts.last().second)
@@ -511,6 +516,96 @@ class NativeProtocolTest {
         }
     }
 
+    @Test fun invalidMonitorCredentialStopsTheServiceWithoutRetrying() {
+        val controller = Robolectric.buildService(AlertService::class.java).create()
+        val service = controller.get()
+        val prefs = model.keys.prefs
+        prefs.edit().putString("monitor", origin).apply()
+        try {
+            service.onStartCommand(Intent(), 0, 1)
+            assertTrue(shadowOf(service).isStoppedBySelf)
+            assertFalse(prefs.contains("monitor"))
+        } finally { controller.destroy() }
+    }
+
+    @Test fun monitoringIgnoresRevocationOfASupersededCredentialAndStopsOnPermissionLoss() {
+        val prefs = model.keys.prefs
+        prefs.edit().putString("monitor", origin).putString("device.$origin", "new").apply()
+        val attempts = mutableListOf<CompanionSocketListener>()
+        val service = AlertService { _, _, _, listener ->
+            listener.bindCredentialRevocation { true }
+            attempts.add(listener)
+            TestSocket()
+        }
+        val controller = ServiceController.of(service, Intent()).create()
+        val manager = service.getSystemService(NotificationManager::class.java)
+        try {
+            service.onStartCommand(null, 0, 1)
+            attempts.single().onClosing(TestSocket(), 4001, "older credential")
+            shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS)
+            assertEquals(2, attempts.size)
+            assertTrue(prefs.contains("monitor"))
+            shadowOf(manager).setNotificationsEnabled(false)
+            service.sync(obj("items" to JSONArray()))
+            assertTrue(manager.activeNotifications.isEmpty())
+            assertFalse(prefs.contains("monitor"))
+        } finally { controller.destroy() }
+    }
+
+    @Test fun anOrphanSummaryIsRemovedAndMissingTextIsRebuiltFromLiveEvidence() {
+        val controller = Robolectric.buildService(AlertService::class.java).create()
+        val service = controller.get()
+        val manager = service.getSystemService(NotificationManager::class.java)
+        fun postEmptyGroup() = manager.notify(3, Notification.Builder(service, "review")
+            .setSmallIcon(R.drawable.ic_companion).build())
+        try {
+            postEmptyGroup()
+            service.sync(obj("truncated" to true, "items" to JSONArray()))
+            assertTrue(manager.activeNotifications.none { it.id == 3 })
+            val rows = JSONArray(listOf("one", "two").map { obj("id" to it, "generation" to "g", "kind" to "review") })
+            service.sync(obj("items" to rows))
+            postEmptyGroup()
+            service.sync(obj("items" to rows))
+            val group = manager.activeNotifications.single { it.id == 3 }.notification
+            assertEquals("Pending updates · 2", group.extras.getCharSequence(Notification.EXTRA_TEXT))
+            service.sync(obj("items" to rows.put(obj("id" to "three", "kind" to "other"))))
+            assertTrue(manager.activeNotifications.none { it.id == 2 })
+        } finally { controller.destroy() }
+    }
+
+    @Test fun summaryPresentationTracksPartialEvidenceAndUnavailableChannels() {
+        val controller = Robolectric.buildService(AlertService::class.java).create()
+        val service = controller.get()
+        val manager = service.getSystemService(NotificationManager::class.java)
+        fun snapshot(vararg kinds: String, partial: Boolean = false) {
+            service.sync(obj("items" to JSONArray(kinds.mapIndexed { i, kind ->
+                obj("id" to i.toString(), "generation" to "1", "kind" to kind)
+            }), "truncated" to partial))
+        }
+        fun group() = manager.activeNotifications.single { it.id == 3 }.notification
+        fun destination() = shadowOf(group().contentIntent).savedIntent.getStringExtra("kind")
+        try {
+            snapshot(partial = true)
+            snapshot("review", "review", "review")
+            assertEquals(REVIEW_SUMMARY_KIND, destination())
+            snapshot("review", "review", "review")
+            assertEquals(REVIEW_SUMMARY_KIND, destination())
+            snapshot("review", "review", partial = true)
+            assertEquals("inbox", destination())
+            assertEquals("Pending updates · 2", group().extras.getCharSequence(Notification.EXTRA_TEXT))
+            snapshot(partial = true)
+            assertEquals("inbox", destination())
+            snapshot("review", "review")
+            assertEquals(REVIEW_SUMMARY_KIND, destination())
+            manager.deleteNotificationChannel("review")
+            snapshot("review", "review")
+            assertFalse(manager.activeNotifications.any { it.id == 3 })
+            snapshot("unknown")
+            snapshot("unknown", "monitor")
+            assertTrue(manager.activeNotifications.all { it.id == 1 })
+        } finally { controller.destroy() }
+    }
+
     @Test fun groupedNotificationsRouteReviewsAndKeepMixedGroupsInTheInbox() {
         val controller = Robolectric.buildService(AlertService::class.java).create()
         val service = controller.get()
@@ -570,7 +665,8 @@ class NativeProtocolTest {
     @Test fun previewsRequireSameTailnetHostAndIsolatedPort() {
         assertNotNull(previewUri(origin, "https://desk.tail.ts.net:8443/path"))
         listOf("http://desk.tail.ts.net:8443", "https://other.ts.net:8443", origin, "https://desk.tail.ts.net",
-            "https://user@desk.tail.ts.net:8443", "javascript:alert(1)").forEach { assertNull(previewUri(origin, it)) }
+            "https://user@desk.tail.ts.net:8443", "https://desk.tail.ts.net:65536",
+            "https://desk.tail.ts.net:8443/path\\file", "javascript:alert(1)").forEach { assertNull(previewUri(origin, it)) }
     }
 
     @Test fun ignoresOtherHandlesAndDuplicateTerminalFrames() {

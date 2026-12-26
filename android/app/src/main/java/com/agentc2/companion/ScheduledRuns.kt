@@ -35,8 +35,10 @@ internal fun ScheduledRuns(model: CompanionModel) {
     if (!shown) return
     key(model.address, model.connected) {
         val history = remember { ScheduledHistory(model) }
-        DisposableEffect(history) { onDispose { history.active = false } }
-        LaunchedEffect(history) { if (model.connected) history.read() }
+        DisposableEffect(history) {
+            history.read()
+            onDispose { history.active = false }
+        }
         val hosts = model.bootstrap.optJSONObject("settings")?.optJSONArray("hosts").rows().associate {
             it.optString("id") to it.optString("name")
         }
@@ -75,10 +77,7 @@ internal fun ScheduledRuns(model: CompanionModel) {
                                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     RunEvidence(run, host)
                                     if (session != null) Action("Open output · $hostId", enabled) {
-                                        if (model.canObserve(session)) {
-                                            shown = false
-                                            model.open(session)
-                                        }
+                                        model.open(session) { shown = false }
                                     } else Text(if (run.isNull("sessionKey")) "No session output." else "Session output is unavailable on this phone.")
                                     if (run.optBoolean("retryRequested")) Text("Retry queued")
                                     else if (run.retryBlocked()) {
@@ -120,7 +119,7 @@ private fun RunEvidence(run: JSONObject, host: String) {
     if (error.isNotBlank()) SelectionContainer { Text(error) }
 }
 
-private class ScheduledHistory(private val model: CompanionModel) {
+internal class ScheduledHistory(private val model: CompanionModel) {
     var active = true
     var runs by mutableStateOf(emptyList<JSONObject>())
         private set

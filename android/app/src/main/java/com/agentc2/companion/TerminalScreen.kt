@@ -66,7 +66,7 @@ internal class TerminalScreen(private val cols: Int = 80, private val rows: Int 
             'K', 'J' -> {
                 val start = if (command == 'J') 0 else b.y
                 val end = if (command == 'J') rows - 1 else b.y
-                for (row in start..end) for (col in 0 until cols) {
+                for (row in start until end + 1) for (col in 0 until cols) {
                     val diff = (row - b.y) * cols + col - b.x
                     if (args[0] >= 2 || (args[0] == 0 && diff >= 0) || (args[0] == 1 && diff <= 0)) {
                         b.lines[row][col] = " "

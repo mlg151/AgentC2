@@ -19,15 +19,14 @@ import androidx.compose.ui.window.DialogProperties
 import org.json.JSONArray
 import org.json.JSONObject
 
-@Composable
-internal fun WorktreeChanges(model: CompanionModel, row: JSONObject) {
-    val operation = (row.opt("worktreeOperation") as? String)?.takeIf(String::isNotBlank) ?: return
-    if (!model.supports("diff:files") || !model.supports("diff:detail")) return
-    val origin = model.address
-    val handle = model.handle
-    val host = row.optString("hostId")
-    val name = row.optString("id")
-    val generation = row.optString("terminalGeneration")
+internal class WorktreeTarget(
+    private val model: CompanionModel,
+    private val row: JSONObject,
+    private val operation: String
+) {
+    private val origin = model.address
+    private val handle = model.handle
+    private val generation = row.optString("terminalGeneration")
     fun current(): Boolean {
         if (origin != model.address || handle.isEmpty() || handle != model.handle ||
             model.selected !== row || !model.canObserve(row)) return false
@@ -37,12 +36,23 @@ internal fun WorktreeChanges(model: CompanionModel, row: JSONObject) {
                 live.optString("terminalGeneration") == generation
         } == true
     }
+}
+
+@Composable
+internal fun WorktreeChanges(model: CompanionModel, row: JSONObject) {
+    val operation = (row.opt("worktreeOperation") as? String)?.takeIf(String::isNotBlank) ?: return
+    if (!model.supports("diff:files") || !model.supports("diff:detail")) return
+    val origin = model.address
+    val handle = model.handle
+    val host = row.optString("hostId")
+    val name = row.optString("id")
+    val target = WorktreeTarget(model, row, operation)
     var shown by remember(origin, row, operation) { mutableStateOf(false) }
-    val available = current()
+    val available = target.current()
     Action("Changed files", available) { shown = true }
     if (!shown) return
     key(handle, available) {
-        val changes = remember { Changes(model, host, name, operation, ::current) }
+        val changes = remember { Changes(model, host, name, operation, target::current) }
         DisposableEffect(changes) { onDispose { changes.active = false } }
         LaunchedEffect(changes) { if (available) changes.refresh() }
         Dialog(onDismissRequest = { shown = false }, properties = DialogProperties(usePlatformDefaultWidth = false,
@@ -120,7 +130,7 @@ private fun PatchText(text: String) {
     }
 }
 
-private class Changes(private val model: CompanionModel, private val host: String, private val name: String,
+internal class Changes(private val model: CompanionModel, private val host: String, private val name: String,
     private val operation: String, private val viewIsCurrent: () -> Boolean) {
     var active = true
     private var request = 0

@@ -27,7 +27,7 @@ private fun JSONObject.flashTarget(): String {
     return "$host / ${optString("name")}"
 }
 
-private data class FlashRequest(val row: JSONObject, val deadline: Double) {
+internal data class FlashRequest(val row: JSONObject, val deadline: Double) {
     fun pending(wallTime: Long = System.currentTimeMillis(), elapsedTime: Long = SystemClock.elapsedRealtime()) =
         row.optString("state") == "pending" && row.optBoolean("connected") &&
             row.optDouble("expiresAt") * 1000 > wallTime && deadline > elapsedTime
@@ -55,8 +55,10 @@ internal fun FlashQueue(model: CompanionModel) {
     if (!shown) return
     key(model.address, model.connected) {
         val queue = remember { FlashQueueState(model) }
-        DisposableEffect(queue) { onDispose { queue.active = false } }
-        LaunchedEffect(queue) { if (model.connected) queue.refresh() }
+        DisposableEffect(queue) {
+            queue.refresh()
+            onDispose { queue.active = false }
+        }
         Dialog(onDismissRequest = { shown = false }, properties = DialogProperties(
             usePlatformDefaultWidth = false, dismissOnClickOutside = false)) {
             Surface(Modifier.fillMaxSize().safeDrawingPadding()) {
@@ -76,18 +78,15 @@ internal fun FlashQueue(model: CompanionModel) {
                         items(queue.requests) { item ->
                             val request = item.row
                             val terminal = queue.terminals.singleOrNull { request.matchesFlash(it) }
-                            val canOpen = model.connected && !queue.loading && item.pending() && terminal != null
+                            fun canOpen() = model.connected && !queue.loading && item.pending() && terminal != null
                             Card(Modifier.fillMaxWidth()) {
                                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                     FlashEvidence(item)
                                     if (item.pending() && !queue.loading && terminal == null) {
                                         Text("The requesting terminal is unavailable. Refresh requests to check again.")
                                     }
-                                    Action("Observe ${request.flashTarget()}", canOpen) {
-                                        if (terminal != null && item.pending() && model.canObserve(terminal)) {
-                                            shown = false
-                                            model.open(terminal)
-                                        }
+                                    Action("Observe ${request.flashTarget()}", canOpen()) {
+                                        if (canOpen()) model.open(terminal) { shown = false }
                                     }
                                 }
                             }
@@ -117,7 +116,7 @@ private fun FlashEvidence(item: FlashRequest) {
     SelectionContainer { Text(request.optString("action"), fontFamily = FontFamily.Monospace) }
 }
 
-private class FlashQueueState(private val model: CompanionModel) {
+internal class FlashQueueState(private val model: CompanionModel) {
     var active = true
     var loading by mutableStateOf(false)
         private set
@@ -178,6 +177,8 @@ internal fun TerminalFlashTraffic(model: CompanionModel, session: JSONObject) {
     var requests by remember(handle) { mutableStateOf<List<FlashRequest>?>(null) }
     var loading by remember(handle) { mutableStateOf(false) }
     fun current() = handle.isNotEmpty() && model.handle == handle && model.connected
+    fun canDecide(item: FlashRequest) = current() && model.control && !model.busy &&
+        model.supports("flash:decide") && item.pending()
     Action("Flash Traffic", current() && !model.busy && !loading) {
         requests = null
         loading = true
@@ -200,10 +201,9 @@ internal fun TerminalFlashTraffic(model: CompanionModel, session: JSONObject) {
         key(handle, id) {
             Row {
                 for ((label, decision) in listOf("Deny" to "deny", "Approve once" to "allow")) {
-                    val enabled = current() && model.control && !model.busy && model.supports("flash:decide") && item.pending()
-                    Confirm(label, evidence, enabled) {
+                    Confirm(label, evidence, canDecide(item)) {
                         requests = null
-                        if (current() && model.control && !model.busy && model.supports("flash:decide") && item.pending()) {
+                        if (canDecide(item)) {
                             model.busy = true
                             val input = obj("hostId" to session.optString("hostId"), "name" to session.optString("id"),
                                 "id" to id, "decision" to decision)

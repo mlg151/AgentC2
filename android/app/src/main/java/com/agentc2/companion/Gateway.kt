@@ -38,7 +38,7 @@ internal class Pairings(context: Context) : DeviceCredentials {
     // Keep the Activity's original address book. Browser cookies have no
     // reliable device/origin binding and must be replaced by a fresh invite.
     val prefs = context.getSharedPreferences("MainActivity", Context.MODE_PRIVATE)
-    private fun addressesFor(origin: String): List<String> = prefs.getStringSet("origins", emptySet()).orEmpty()
+    private fun addressesFor(origin: String): List<String> = prefs.getStringSet("origins", null).orEmpty()
         .filter { ConnectionPolicy.parse(it)?.origin == origin }
 
     fun knows(origin: String): Boolean = addressesFor(origin).isNotEmpty()
@@ -67,7 +67,7 @@ internal class Pairings(context: Context) : DeviceCredentials {
         val saved = Base64.encodeToString(cipher.iv + cipher.doFinal(cookie.toByteArray()), Base64.NO_WRAP)
         synchronized(credentialWrites) {
             check(prefs.edit().putString("device.$origin", saved)
-                .putStringSet("origins", prefs.getStringSet("origins", emptySet()).orEmpty() + origin)
+                .putStringSet("origins", prefs.getStringSet("origins", null).orEmpty() + origin)
                 .putString("origin", origin).commit())
         }
     }
@@ -112,7 +112,9 @@ internal class CompanionSocketListener(
     }
 }
 
-internal class VpnRequired : IllegalStateException("Connect Tailscale before using an HTTP desktop address.")
+internal class VpnRequired : IllegalStateException() {
+    override val message = "Connect Tailscale before using an HTTP desktop address."
+}
 
 internal class Gateway private constructor(
     private val pairings: DeviceCredentials,
@@ -165,7 +167,7 @@ internal class Gateway private constructor(
         private val sharedClient = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
             .retryOnConnectionFailure(false).pingInterval(20, TimeUnit.SECONDS).build()
 
-        private fun routedClient(context: Context, policy: ConnectionPolicy): OkHttpClient {
+        internal fun routedClient(context: Context, policy: ConnectionPolicy): OkHttpClient {
             if (policy.origin.startsWith("https://")) return sharedClient
             val connectivity = context.getSystemService(ConnectivityManager::class.java)
             val network = connectivity.activeNetwork ?: throw VpnRequired()

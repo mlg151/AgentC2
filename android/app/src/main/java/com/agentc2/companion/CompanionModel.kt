@@ -31,7 +31,7 @@ internal class CompanionModel(
     private val restoredScreen = savedState?.get<Bundle>("companion-screen")
     private var restoredSession = restoredScreen?.getBundle("session")
     val keys = Pairings(app)
-    var address by mutableStateOf(keys.prefs.getString("origin", "").orEmpty())
+    var address by mutableStateOf(keys.prefs.getString("origin", null).orEmpty())
     var paired by mutableStateOf(false)
     var connected by mutableStateOf(false)
     var status by mutableStateOf("")
@@ -55,8 +55,11 @@ internal class CompanionModel(
     private var stoppingTerminal by mutableStateOf(false)
     var stopNeedsRefresh by mutableStateOf(false)
         private set
-    val canReviewStop get() = connected && control && handle.isNotEmpty() && !busy && !unresolved &&
-        !stoppingTerminal && !stopNeedsRefresh && selected?.optBoolean("canStop") == true && selected?.optBoolean("stale") != true
+    private fun stoppableSession() = selected?.takeIf { session ->
+        connected && control && handle.isNotEmpty() && !busy && !unresolved && !stoppingTerminal &&
+            !stopNeedsRefresh && session.optBoolean("canStop") && !session.optBoolean("stale")
+    }
+    val canReviewStop get() = stoppableSession() != null
     var transcript by mutableStateOf("")
     var requests by mutableStateOf(emptyList<JSONObject>())
     var turn by mutableStateOf("")
@@ -111,8 +114,8 @@ internal class CompanionModel(
     private var forgettableReceipt by mutableStateOf("")
     private var submittedDraft: Pair<String, String>? = null
     val receiptToClear get() = forgettableReceipt.takeIf {
-        it.isNotEmpty() && it == receipt && connected && handle.isNotEmpty() && !busy
-    }
+        it.isNotEmpty() && connected && handle.isNotEmpty() && !busy
+    }?.let { matchingReceipt(it) }
     val current get() = selected?.optString("key").orEmpty()
     val chat get() = selected?.optString("transport") == "chat"
     val sessions get() = inventory.optJSONArray("sessions").rows()
@@ -163,9 +166,17 @@ internal class CompanionModel(
         })
     }
 
+    private val currentOrigin get() = gateway?.origin ?: ConnectionPolicy.parse(address)?.origin
+
+    // All control callbacks return to the main thread. Ignore results queued
+    // before a disconnect, even when reconnecting to the same desktop.
+    private fun ifCurrent(attempt: Int, apply: () -> Unit) {
+        if (attempt == epoch) apply()
+    }
+
     fun connect(input: String = address) {
         val policy = ConnectionPolicy.parse(input) ?: run { status = "Use a private Tailscale address or pairing link."; return }
-        val previousOrigin = gateway?.origin ?: ConnectionPolicy.parse(address)?.origin
+        val previousOrigin = currentOrigin
         disconnectControl()
         gateway = null
         if (previousOrigin != policy.origin) clearDesktop()
@@ -177,16 +188,17 @@ internal class CompanionModel(
         pairing = viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) { next.pair() }
-                if (attempt != epoch) return@launch
-                gateway = next
-                address = next.origin
-                if (foreground) openControl(next)
+                ifCurrent(attempt) {
+                    gateway = next
+                    address = next.origin
+                    if (foreground) openControl(next)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (offline: VpnRequired) {
-                if (attempt == epoch) status = offline.message.orEmpty()
+                ifCurrent(attempt) { status = offline.message }
             } catch (_: Exception) {
-                if (attempt == epoch) status = "Check Tailscale and the desktop. A fresh pairing link may be needed."
+                ifCurrent(attempt) { status = "Check Tailscale and the desktop. A fresh pairing link may be needed." }
             }
         }
     }
@@ -197,17 +209,17 @@ internal class CompanionModel(
         val listener = CompanionSocketListener(
             message = { text ->
                 val packet = runCatching { JSONObject(text) }.getOrNull()
-                if (packet != null) main.post { if (attempt == epoch) receive(packet) }
+                if (packet != null) main.post { ifCurrent(attempt) { receive(packet) } }
             },
             disconnected = { revoked ->
-                main.post { if (attempt == epoch) lost(next, revoked) }
+                main.post { ifCurrent(attempt) { lost(next, revoked) } }
             }
         )
         try {
             socket = next.socket(listener)
         } catch (offline: VpnRequired) {
             lost(next, false)
-            if (foreground) status = offline.message.orEmpty()
+            if (foreground) status = offline.message
         } catch (_: Exception) {
             lost(next, false)
         }
@@ -269,7 +281,7 @@ internal class CompanionModel(
             val attempt = epoch
             val task = Runnable {
                 retryTask = null
-                if (foreground && attempt == epoch) openControl(next)
+                ifCurrent(attempt) { openControl(next) }
             }
             retryTask = task
             main.postDelayed(task, retry + Random.nextLong(retry / 4 + 1))
@@ -294,9 +306,9 @@ internal class CompanionModel(
         disconnectControl()
     }
 
-    fun logout() {
-        val current = gateway ?: return
-        viewModelScope.launch {
+    fun logout(): Job? {
+        val current = gateway ?: return null
+        return viewModelScope.launch {
             try {
                 val revoked = withContext(Dispatchers.IO) { current.logout() }
                 if (revoked && gateway === current) {
@@ -358,7 +370,7 @@ internal class CompanionModel(
 
     fun clearLaunchReview(launchId: String) {
         val origin = ConnectionPolicy.parse(address)?.origin ?: return
-        if (!launchBusy) clearLaunchReview(origin, launchId)
+        if (!launchRunning) clearLaunchReview(origin, launchId)
     }
 
     private fun clearLaunchReview(origin: String, launchId: String) {
@@ -451,6 +463,10 @@ internal class CompanionModel(
         }
     }
 
+    fun refreshRoster() {
+        if (selected == null) refresh()
+    }
+
     fun refresh() {
         if (!connected) return
         val currentRefresh = ++refreshing
@@ -541,8 +557,7 @@ internal class CompanionModel(
         val target = intent.getStringExtra("origin")?.let { ConnectionPolicy.parse(it)?.origin } ?: return
         // Notification intents never supply a new pairing, grant or command.
         if (!keys.knows(target)) return
-        val current = gateway?.origin ?: ConnectionPolicy.parse(address)?.origin
-        val switching = target != current
+        val switching = target != currentOrigin
         val pendingAlert = intent.getStringExtra("alert").orEmpty()
         if (pendingAlert.isEmpty()) {
             if (!switching) {
@@ -609,11 +624,12 @@ internal class CompanionModel(
         return row.takeIf { it.opt(field) == expected }
     }
 
-    fun open(row: JSONObject) {
-        if (!canObserve(row)) {
+    fun open(row: JSONObject?, beforeOpen: () -> Unit = {}) {
+        if (row == null || !canObserve(row)) {
             status = "This session is unavailable to observe."
             return
         }
+        beforeOpen()
         detach()
         selected = row
         val version = view
@@ -632,7 +648,7 @@ internal class CompanionModel(
             } else if (id is String && id.isNotBlank()) {
                 openingView = false
                 handle = id
-                receipt = receipts.getString(draftKey, "").orEmpty()
+                receipt = receipts.getString(draftKey, null).orEmpty()
                 ready()
             } else {
                 detach()
@@ -677,8 +693,7 @@ internal class CompanionModel(
     }
 
     fun reviewStop() {
-        if (!canReviewStop) return
-        val session = selected ?: return
+        val session = stoppableSession() ?: return
         val id = session.optString("id")
         val host = session.optString("hostId")
         stopReview = SessionStopReview(handle, id, host, session.optString("title").ifBlank { id },
@@ -768,9 +783,10 @@ internal class CompanionModel(
 
     fun submit(operation: String, payload: JSONObject) {
         if (!connected || !control || busy || unresolved || handle.isEmpty()) return
+        val sessionId = (selected?.opt("chatSessionId") as? String)?.takeIf(String::isNotBlank) ?: return
         val commandId = UUID.randomUUID().toString()
         val command = obj("protocolVersion" to 1, "commandId" to commandId, "operation" to operation,
-            "sessionId" to selected?.optString("chatSessionId"), "payload" to payload)
+            "sessionId" to sessionId, "payload" to payload)
         busy = true
         val key = draftKey
         receipt = commandId
@@ -787,6 +803,9 @@ internal class CompanionModel(
         call("chat:submit", handle, command) { settle(key, commandId, it) }
     }
 
+    private fun matchingReceipt(id: String) = receipt.takeIf { it == id }
+    private fun currentReceipt(key: String, id: String) = key == draftKey && matchingReceipt(id) != null
+
     fun checkReceipt() {
         val key = draftKey
         val id = receipt
@@ -796,7 +815,7 @@ internal class CompanionModel(
         busy = true
         call("chat:receipt", viewedHandle, id, onError = { error ->
             if (error == "Command receipt is unavailable; do not automatically resubmit" &&
-                handle == viewedHandle && draftKey == key && receipt == id
+                handle == viewedHandle && currentReceipt(key, id)
             ) forgettableReceipt = id
         }) { settle(key, id, it, inspected = true) }
     }
@@ -823,15 +842,16 @@ internal class CompanionModel(
         val state = result.optString("state")
         if (state == "completed" || state == "failed") {
             receipts.edit().remove(key).apply()
-            if (submittedDraft?.first == id) {
-                if (state == "completed" && drafts[key] == submittedDraft?.second) drafts.remove(key)
+            val submitted = submittedDraft
+            if (submitted?.first == id) {
+                if (state == "completed" && drafts[key] == submitted.second) drafts.remove(key)
                 submittedDraft = null
             }
             if (key == draftKey) {
                 receipt = ""
                 forgettableReceipt = ""
             }
-        } else if (state == "unknown" && inspected && key == draftKey && receipt == id) {
+        } else if (state == "unknown" && inspected && currentReceipt(key, id)) {
             forgettableReceipt = id
         }
         if (key == draftKey) status = if (result.isNull("error")) state else result.optString("error")

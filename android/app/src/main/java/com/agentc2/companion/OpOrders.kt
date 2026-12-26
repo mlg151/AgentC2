@@ -63,14 +63,15 @@ internal fun OpOrders(model: CompanionModel) {
                     if (!canPreview || !canEnroll) Text("Preview and enrollment are available on desktop.")
                     val order = editor.draft
                     val id = order?.optString("id").orEmpty()
-                    val choices = editor.orders.associate { item ->
+                    val byId = editor.orders.associateBy { it.optString("id") }
+                    val choices = byId.mapValues { (_, item) ->
                         val hostId = item.optString("hostId")
                         val state = if (item.optBoolean("enabled")) "Syncing" else "Paused"
                         val repository = item.optString("repository")
-                        item.optString("id") to "$state · ${hosts[hostId] ?: hostId} · $repository"
+                        "$state · ${hosts[hostId] ?: hostId} · $repository"
                     }
                     ChoiceMenu("OpOrder", id, choices, enabled) { selected ->
-                        editor.select(editor.orders.find { it.optString("id") == selected })
+                        editor.select(byId[selected])
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Action("Add OpOrder", enabled && canPreview && hosts.isNotEmpty()) {
@@ -94,7 +95,7 @@ internal fun OpOrders(model: CompanionModel) {
                             Confirm(apply, "Apply the reviewed changes and enable sync?\n\n$host · $repository\n\nRevision $revision",
                                 enabled && canEnroll && reviewed?.ready == true && hostId in hosts) { editor.apply() }
                         }
-                        val saved = editor.orders.find { it.optString("id") == id }
+                        val saved = byId[id]
                         if (saved != null && model.supports("oporder:save")) {
                             val savedHost = saved.optString("hostId")
                             val target = "${hosts[savedHost] ?: savedHost} · ${saved.optString("repository")}"
@@ -137,9 +138,8 @@ private fun OrderField(label: String, value: String, enabled: Boolean, update: (
 private fun OpOrderPreview(response: JSONObject) {
     Text(if (response.optBoolean("ready")) "Ready to apply" else "Review required",
         style = MaterialTheme.typography.titleMedium)
-    response.optJSONArray("unsupported")?.let { items ->
-        repeat(items.length()) { index -> Text(items.optString(index), color = MaterialTheme.colorScheme.error) }
-    }
+    val unsupported = response.getJSONArray("unsupported")
+    repeat(unsupported.length()) { index -> Text(unsupported.optString(index), color = MaterialTheme.colorScheme.error) }
     response.optJSONArray("changes").rows().forEach { change ->
         Text("${change.optString("path")} · ${change.optString("status")}")
         (change.opt("reason") as? String)?.takeIf(String::isNotBlank)?.let { Text(it) }
@@ -148,11 +148,11 @@ private fun OpOrderPreview(response: JSONObject) {
     }
 }
 
-private data class OpOrderReview(val order: JSONObject, val response: JSONObject) {
+internal data class OpOrderReview(val order: JSONObject, val response: JSONObject) {
     val ready get() = response.optBoolean("ready")
 }
 
-private class OpOrderEditor(private val model: CompanionModel) {
+internal class OpOrderEditor(private val model: CompanionModel) {
     var active = true
     var busy by mutableStateOf(false)
         private set

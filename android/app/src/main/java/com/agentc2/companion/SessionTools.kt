@@ -3,7 +3,6 @@ package com.agentc2.companion
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -120,7 +119,8 @@ internal fun SessionTools(m: CompanionModel, row: JSONObject) {
     var notes by rememberSaveable(key) { mutableStateOf<String?>(null) }
     var project by rememberSaveable(key) { mutableStateOf("") }
     if (m.supports("metadata:read")) {
-        if (notes == null) Action("Notes & project") {
+        val currentNotes = notes
+        if (currentNotes == null) Action("Notes & project") {
             m.call("metadata:read", key) { result ->
                 if (m.current == key && result is JSONObject) {
                     project = result.optString("project")
@@ -129,7 +129,7 @@ internal fun SessionTools(m: CompanionModel, row: JSONObject) {
             }
         } else {
             Field("Project", project) { project = it.take(100) }
-            Field("Handoff notes", notes.orEmpty()) { notes = it.take(20000) }
+            Field("Handoff notes", currentNotes) { notes = it.take(20000) }
             Action("Save notes", m.connected && m.supports("metadata:update")) {
                 m.call("metadata:update", key, obj("notes" to notes, "project" to project)) {
                     if (m.current == key) { notes = null; m.refresh() }
@@ -187,19 +187,16 @@ private fun Handoff(m: CompanionModel, row: JSONObject) {
     var preview by remember(input.toString(), handle) { mutableStateOf<JSONObject?>(null) }
     val available = m.connected && handle.isNotEmpty() && !m.busy && hosts.any { it.optString("id") == host }
     Text("Send a reviewed patch from $source to $host")
-    Row(Modifier.horizontalScroll(rememberScrollState())) {
-        hosts.forEach { dest ->
-            Action(dest.optString("name"), !m.busy) { host = dest.optString("id"); checkout = "" }
-        }
+    ActionStrip(hosts, { it.optString("name") }, !m.busy) {
+        host = it.optString("id")
+        checkout = ""
     }
     if (host != source) Field("Recipient checkout", checkout) { checkout = it.take(4096) }
     Field("Objective", objective) { objective = it.take(2000) }
     Field("Summary", summary) { summary = it.take(4000) }
     Field("Next steps", next) { next = it.take(2000) }
     Text("$provider · gated permissions · no verification command")
-    Row(Modifier.horizontalScroll(rememberScrollState())) {
-        listOf("codex", "claude", "antigravity").forEach { Action(it) { provider = it } }
-    }
+    ActionStrip(listOf("codex", "claude", "antigravity"), { it }) { provider = it }
     Action("Review handoff", available && objective.isNotBlank() && summary.isNotBlank() &&
         (host == source || checkout.startsWith("/"))) {
         m.busy = true

@@ -50,6 +50,209 @@ class NativeGatewayTest {
         error("Expected connection transition did not occur")
     }
 
+    @org.robolectric.annotation.Implements(android.net.Network::class)
+    class LoopbackNetwork : org.robolectric.shadows.ShadowNetwork() {
+        @org.robolectric.annotation.Implementation
+        fun getAllByName(host: String): Array<InetAddress> {
+            check(host == "fixture.tail.ts.net")
+            return arrayOf(InetAddress.getLoopbackAddress())
+        }
+    }
+
+    @Test fun logoutCompletionOnlyAffectsTheDesktopThatRequestedIt() {
+        val origin = "https://desk.tail.ts.net:443"
+        val next = "https://another.tail.ts.net:443"
+        for (code in listOf(204, 503)) {
+            val release = java.util.concurrent.CountDownLatch(1)
+            val started = java.util.concurrent.CountDownLatch(1)
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                started.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+                Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(code).message("Fixture").body("".toResponseBody()).build()
+            }.build()
+            val model = CompanionModel(RuntimeEnvironment.getApplication()) { _, policy -> Gateway(credentials, policy, client) }
+            credentials.save(origin, "old")
+            credentials.save(next, "replacement")
+            model.leaveForeground()
+            model.connect("$origin/")
+            awaitMain { model.address == origin }
+            val logout = requireNotNull(model.logout())
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            model.connect("$next/")
+            awaitMain { model.address == next }
+            model.paired = true
+            model.status = "Replacement desktop"
+            release.countDown()
+            awaitMain { logout.isCompleted }
+            assertTrue(model.paired)
+            assertEquals("Replacement desktop", model.status)
+            assertEquals("replacement", credentials.read(next))
+            credentials.forget(next, "replacement")
+            val missing = requireNotNull(model.logout())
+            awaitMain { missing.isCompleted }
+            assertTrue(model.paired)
+        }
+    }
+
+    @Test fun delayedControlFramesCannotReviveAnObserverAfterLeavingTheForeground() {
+        MockWebServer().use { server ->
+            server.start()
+            val client = OkHttpClient.Builder().proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", server.port)))
+                .retryOnConnectionFailure(false).build()
+            val origin = "http://100.64.0.1:43127"
+            val peer = LinkedBlockingQueue<WebSocket>()
+            val closed = java.util.concurrent.CountDownLatch(1)
+            server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    peer.add(webSocket)
+                }
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { closed.countDown() }
+            }))
+            credentials.save(origin, "agenthq-tailnet=fixture")
+            val model = CompanionModel(RuntimeEnvironment.getApplication()) { _, policy ->
+                Gateway(credentials, policy, client)
+            }
+            model.connect("$origin/")
+            awaitMain { model.address == origin }
+            model.enterForeground()
+            val socket = requireNotNull(peer.poll(5, TimeUnit.SECONDS))
+            socket.send("invalid")
+            socket.send(obj("event" to "connected").toString())
+            socket.close(1000, "fixture")
+            // Keep the main looper paused until the peer acknowledges the close.
+            assertTrue(closed.await(5, TimeUnit.SECONDS))
+            model.leaveForeground()
+            shadowOf(Looper.getMainLooper()).idleFor(4, TimeUnit.SECONDS)
+            assertFalse(model.paired)
+            assertFalse(model.connected)
+            assertEquals(1, server.requestCount)
+        }
+    }
+
+    @Test fun disconnectDuringVpnSetupDoesNotScheduleABackgroundReconnect() {
+        val origin = "http://100.64.0.1:43127"
+        val app = RuntimeEnvironment.getApplication()
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        lateinit var model: CompanionModel
+        val delayed = object : DeviceCredentials by credentials {
+            override fun read(origin: String): String {
+                if (reads.incrementAndGet() == 2) {
+                    model.leaveForeground()
+                    model.status = "Paused"
+                    throw VpnRequired()
+                }
+                return "fixture"
+            }
+        }
+        model = CompanionModel(app) { _, policy -> Gateway(delayed, policy, app) }
+        model.connect(origin)
+        awaitMain { model.status == "Paused" }
+        shadowOf(Looper.getMainLooper()).idleFor(4, TimeUnit.SECONDS)
+        assertEquals(2, reads.get())
+        assertEquals("Paused", model.status)
+        assertFalse(model.connected)
+    }
+
+    @Test fun platformAlertConnectorUsesTheReceiveOnlyEndpointAndVpnRoute() {
+        val app = RuntimeEnvironment.getApplication()
+        val connectivity = app.getSystemService(ConnectivityManager::class.java)
+        val network = requireNotNull(connectivity.activeNetwork)
+        val vpn = ShadowNetworkCapabilities.newInstance()
+        shadowOf(vpn).addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+        shadowOf(connectivity).setNetworkCapabilities(network, vpn)
+        // No network is allowed to leave the fixture, even if the async
+        // WebSocket handshake starts before cancel().
+        shadowOf(network).setSocketFactory(object : SocketFactory() {
+            override fun createSocket(): Socket = throw java.io.IOException("Offline fixture")
+            override fun createSocket(host: String, port: Int) = createSocket()
+            override fun createSocket(host: InetAddress, port: Int) = createSocket()
+            override fun createSocket(host: String, port: Int, local: InetAddress, localPort: Int) = createSocket()
+            override fun createSocket(host: InetAddress, port: Int, local: InetAddress, localPort: Int) = createSocket()
+        })
+        val policy = requireNotNull(ConnectionPolicy.parse("http://100.64.0.1:43127"))
+        credentials.save(policy.origin, "agenthq-tailnet=fixture")
+        val controller = org.robolectric.Robolectric.buildService(AlertService::class.java).create()
+        try {
+            val service = controller.get()
+            val socket = service.openAlerts(service, credentials, policy, CompanionSocketListener({}, {}))
+            try {
+                assertEquals("/api/v1/alerts", socket.request().url.encodedPath)
+                assertEquals(credentials.read(policy.origin), socket.request().header("Cookie"))
+            } finally { socket.cancel() }
+        } finally { controller.destroy() }
+    }
+
+    @Test fun cancelledPairingAndLogoutDoNotReportTransportFailureOrRemoveTheDesktop() {
+        val app = RuntimeEnvironment.getApplication()
+        val origin = "https://desk.tail.ts.net:443"
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        val cancelled = object : DeviceCredentials by credentials {
+            override fun read(origin: String): String {
+                if (reads.incrementAndGet() != 2) throw kotlinx.coroutines.CancellationException("cancelled")
+                return "fixture"
+            }
+        }
+        val model = CompanionModel(app) { _, policy -> Gateway(cancelled, policy, OkHttpClient()) }
+        model.leaveForeground()
+        model.connect(origin)
+        awaitMain { reads.get() == 1 }
+        model.connect("$origin/")
+        awaitMain { model.address == origin }
+        model.paired = true
+        model.status = "Still paired"
+        val logout = requireNotNull(model.logout())
+        awaitMain { logout.isCompleted }
+        assertTrue(logout.isCancelled)
+        assertEquals("Still paired", model.status)
+        assertTrue(model.paired)
+        model.leaveForeground()
+    }
+
+    @Config(shadows = [LoopbackNetwork::class])
+    @Test fun routesAreBoundToTheActiveVpnAndMissingNetworksFailClosed() {
+        val app = RuntimeEnvironment.getApplication()
+        val connectivity = app.getSystemService(ConnectivityManager::class.java)
+        // Replace the network created during framework startup, before the
+        // per-test DNS shadow was installed.
+        val info = requireNotNull(connectivity.activeNetworkInfo)
+        val active = org.robolectric.shadows.ShadowNetwork.newInstance(info.type)
+        shadowOf(connectivity).addNetwork(active, info)
+        assertSame(active, connectivity.activeNetwork)
+        val http = requireNotNull(ConnectionPolicy.parse("http://100.64.0.1"))
+        val https = requireNotNull(ConnectionPolicy.parse("https://fixture.tail.ts.net"))
+        val vpn = ShadowNetworkCapabilities.newInstance()
+        shadowOf(vpn).addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+        shadowOf(connectivity).setNetworkCapabilities(active, vpn)
+        val routed = Gateway.routedClient(app, http)
+        assertEquals(Proxy.NO_PROXY, routed.proxy)
+        assertEquals(listOf(InetAddress.getLoopbackAddress()), routed.dns.lookup("fixture.tail.ts.net"))
+        shadowOf(connectivity).setNetworkCapabilities(active, null)
+        assertThrows(VpnRequired::class.java) { Gateway.routedClient(app, http) }
+        shadowOf(connectivity).setActiveNetworkInfo(null)
+        assertNull(connectivity.activeNetwork)
+        assertThrows(VpnRequired::class.java) { Gateway.routedClient(app, http) }
+        assertFalse(Gateway.routedClient(app, https).followRedirects)
+    }
+
+    @Test fun pairingIndexIgnoresMalformedEntriesAndMissingCookies() {
+        val app = RuntimeEnvironment.getApplication()
+        val keys = Pairings(app)
+        val origin = "https://fixture.tail.ts.net:443"
+        assertFalse(keys.knows(origin))
+        keys.prefs.edit().putStringSet("origins", setOf("broken", origin)).commit()
+        assertTrue(keys.knows(origin))
+        assertNull(keys.read(origin))
+        val missing = object : android.content.ContextWrapper(app) {
+            override fun getSharedPreferences(name: String, mode: Int) =
+                object : android.content.SharedPreferences by keys.prefs {
+                    // Another client can remove a cookie between contains and read.
+                    override fun contains(key: String?) = key == "device.$origin"
+                }
+        }
+        assertNull(Pairings(missing).read(origin))
+    }
+
     @Test fun productionHttpGatewayKeepsCredentialsOffTheDefaultNetworkWithoutVpn() {
         val app = RuntimeEnvironment.getApplication()
         val origin = "http://100.64.0.1:43127"
@@ -401,5 +604,78 @@ class NativeGatewayTest {
             assertThrows(IllegalArgumentException::class.java) { saved.pair() }
             assertEquals(4, server.requestCount)
         }
+    }
+
+    @Test fun foregroundPairingAndControlFailuresPreserveTheOriginalCredential() {
+        val app = RuntimeEnvironment.getApplication()
+        val origin = "http://100.64.0.1:43127"
+        val model = CompanionModel(app) { _, policy -> Gateway(credentials, policy, app) }
+        try {
+            model.logout()
+            model.connect(origin)
+            awaitMain { model.status.startsWith("Check Tailscale") }
+            model.enterForeground()
+            model.connect("$origin/#pair=fixture")
+            awaitMain { model.status.startsWith("Connect Tailscale") }
+            assertNull(credentials.read(origin))
+            credentials.save(origin, "agenthq-tailnet=fixture")
+            model.connect(origin)
+            awaitMain { model.status.startsWith("Connect Tailscale") }
+            model.enterForeground()
+            assertEquals("agenthq-tailnet=fixture", credentials.read(origin))
+            model.leaveForeground()
+            model.connect(origin)
+            model.enterForeground()
+            model.leaveForeground()
+            model.enterForeground()
+            assertFalse(model.connected)
+        } finally { model.leaveForeground() }
+    }
+
+    @Test fun logoutRequiresServerConfirmationAndOnlyClearsTheMatchingDesktop() {
+        val app = RuntimeEnvironment.getApplication()
+        val origin = "https://desk.tail.ts.net:443"
+        val other = "https://other.tail.ts.net:443"
+        var code = 503
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            check(request.url.encodedPath == "/api/v1/logout")
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(code)
+                .message("Fixture").body("".toResponseBody()).build()
+        }.build()
+        val model = CompanionModel(app) { _, policy -> Gateway(credentials, policy, client) }
+        model.address = origin
+        model.paired = true
+        model.monitor(true)
+        credentials.save(origin, "__Host-agenthq=fixture")
+        model.drafts["$origin/one"] = "this desktop"
+        model.drafts["$other/two"] = "another desktop"
+        try {
+            // Let pairing read the saved cookie without opening a real socket.
+            model.leaveForeground()
+            model.connect("$origin/")
+            awaitMain { model.address == origin }
+            model.logout()
+            awaitMain { model.status.startsWith("Logout failed") }
+            assertTrue(model.monitoring)
+            assertNotNull(credentials.read(origin))
+            assertTrue(model.paired)
+            code = 204
+            model.logout()
+            awaitMain { model.status.startsWith("Device disconnected") }
+            assertFalse(model.monitoring)
+            assertFalse(model.paired)
+            assertNull(credentials.read(origin))
+            assertEquals(mapOf("$other/two" to "another desktop"), model.drafts.toMap())
+            for (monitor in listOf(null, "malformed", other)) {
+                model.keys.prefs.edit().putString("monitor", monitor).commit()
+                credentials.save(origin, "__Host-agenthq=fixture")
+                model.connect("$origin/")
+                awaitMain { model.address == origin }
+                val logout = requireNotNull(model.logout())
+                awaitMain { logout.isCompleted }
+                assertEquals(monitor, model.keys.prefs.getString("monitor", null))
+            }
+        } finally { model.leaveForeground() }
     }
 }

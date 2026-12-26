@@ -78,6 +78,13 @@ internal fun Action(label: String, enabled: Boolean = true, click: () -> Unit) {
 }
 
 @Composable
+internal fun <T> ActionStrip(items: List<T>, label: (T) -> String, enabled: Boolean = true, select: (T) -> Unit) {
+    Row(Modifier.horizontalScroll(rememberScrollState())) {
+        items.forEach { item -> Action(label(item), enabled) { select(item) } }
+    }
+}
+
+@Composable
 internal fun Confirm(label: String, message: String, enabled: Boolean = true, submit: () -> Unit) {
     var shown by remember(message) { mutableStateOf(false) }
     Action(label, enabled) { shown = true }
@@ -120,17 +127,21 @@ private fun Companion(m: CompanionModel) {
                 Text("In Remote access on your desktop, choose Pair device. Paste the invitation here while connected to Tailscale.")
                 Field("Desktop address or pairing link", m.address) { m.address = it }
                 Button(onClick = { m.connect() }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Connect") }
-                m.keys.prefs.getStringSet("origins", emptySet()).orEmpty().forEach { Action(it) { m.address = it } }
+                m.keys.prefs.getStringSet("origins", null).orEmpty().forEach { Action(it) { m.address = it } }
             }
             return@Column
         }
-        if (m.selected != null) {
+        val selected = m.selected
+        if (selected != null) {
             BackHandler { m.detach() }
-            holder.SaveableStateProvider("session." + m.draftKey) { Session(m) }
+            holder.SaveableStateProvider("session." + m.draftKey) { Session(m, selected) }
             return@Column
         }
         LaunchedEffect(m.connected) {
-            while (m.connected) { delay(12000); if (m.selected == null) m.refresh() }
+            while (m.connected) {
+                delay(12000)
+                m.refreshRoster()
+            }
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(m.tab, style = MaterialTheme.typography.headlineSmall)
@@ -211,15 +222,33 @@ private fun Roster(m: CompanionModel) {
     }
 }
 
-@Composable
-private fun Launch(m: CompanionModel, row: JSONObject? = null) {
-    val settings = m.bootstrap.optJSONObject("settings")
+private val launchProviders = listOf("terminal", "codex", "claude", "antigravity", "opencode")
+
+private class LaunchOptions(settings: JSONObject?, row: JSONObject?, selectedHost: String, preset: String,
+    profileOverride: String) {
     val hosts = settings?.optJSONArray("hosts").rows().filter { it.optBoolean("enabled", true) }
-    var selectedHost by rememberSaveable { mutableStateOf("") }
     val host = row?.optString("hostId") ?: selectedHost.ifEmpty { hosts.firstOrNull()?.optString("id").orEmpty() }
     val hostRecord = hosts.find { it.optString("id") == host }
-    val hostName = hostRecord?.optString("name").orEmpty().ifEmpty { host }
+    private val hostName = hostRecord?.optString("name").orEmpty().ifEmpty { host }
     val hostLabel = if (hostName == host) host else "$hostName ($host)"
+    val profiles = listOf("gated", "provider-default", "full")
+    val presets = settings?.optJSONArray("presets").rows().filter { item ->
+        val route = item.optString("hostId")
+        route.isBlank() || hosts.any { it.optString("id") == route }
+    }
+    val chosen = presets.find { it.optString("id") == preset }
+    private val hostDefault = settings?.optJSONObject("roe")?.optJSONObject("hostDefaults")?.optString(host)
+    val profile = listOf(profileOverride, row?.optString("roeProfile"), chosen?.optString("roeProfile"), hostDefault)
+        .firstOrNull { it in profiles } ?: when {
+        chosen == null -> "gated"
+        chosen.optBoolean("fullPermissions", true) -> "full"
+        else -> "provider-default"
+    }
+}
+
+@Composable
+private fun Launch(m: CompanionModel, row: JSONObject? = null) {
+    var selectedHost by rememberSaveable { mutableStateOf("") }
     var selectedProvider by rememberSaveable { mutableStateOf("terminal") }
     val provider = row?.optString("provider") ?: selectedProvider
     var transport by rememberSaveable { mutableStateOf("terminal") }
@@ -228,14 +257,8 @@ private fun Launch(m: CompanionModel, row: JSONObject? = null) {
     var model by rememberSaveable { mutableStateOf("") }
     var preset by rememberSaveable { mutableStateOf("") }
     var title by rememberSaveable { mutableStateOf(row?.optString("title").orEmpty()) }
-    val profiles = listOf("gated", "provider-default", "full")
-    val providers = listOf("terminal", "codex", "claude", "antigravity", "opencode")
-    val presets = settings?.optJSONArray("presets").rows().filter { item ->
-        val route = item.optString("hostId")
-        route.isBlank() || hosts.any { it.optString("id") == route }
-    }
-    val chosen = presets.find { it.optString("id") == preset }
-    val resume = (row?.opt("providerSessionId") as? String)?.takeIf(String::isNotBlank)
+    val options = LaunchOptions(m.bootstrap.optJSONObject("settings"), row, selectedHost, preset, profileOverride)
+    val chosen = options.chosen
     fun clearPreset() {
         if (preset.isNotEmpty()) cwd = ""
         preset = ""
@@ -244,35 +267,25 @@ private fun Launch(m: CompanionModel, row: JSONObject? = null) {
         model = ""
     }
     if (row == null) {
-        Row(Modifier.horizontalScroll(rememberScrollState())) {
-            hosts.forEach { item ->
-                val target = item.optString("id")
-                Action(item.optString("name")) {
-                    if (target != host) {
-                        selectedHost = target
-                        clearPreset()
-                        cwd = ""
-                    }
-                }
+        ActionStrip(options.hosts, { it.optString("name") }) { item ->
+            val target = item.optString("id")
+            if (target != options.host) {
+                selectedHost = target
+                clearPreset()
+                cwd = ""
             }
         }
-        Row(Modifier.horizontalScroll(rememberScrollState())) {
-            providers.forEach { item -> Action(item) { clearPreset(); selectedProvider = item } }
-        }
-    }
-    if (row == null && presets.isNotEmpty()) {
-        Row(Modifier.horizontalScroll(rememberScrollState())) {
-            presets.forEach { item ->
-                Action(item.optString("name")) {
-                    clearPreset()
-                    preset = item.optString("id")
-                    item.optString("hostId").takeIf(String::isNotBlank)?.let { selectedHost = it }
-                    selectedProvider = item.optString("provider")
-                    cwd = item.optString("cwd")
-                }
+        ActionStrip(launchProviders, { it }) { clearPreset(); selectedProvider = it }
+        if (options.presets.isNotEmpty()) {
+            ActionStrip(options.presets, { it.optString("name") }) { item ->
+                clearPreset()
+                preset = item.optString("id")
+                item.optString("hostId").takeIf(String::isNotBlank)?.let { selectedHost = it }
+                selectedProvider = item.optString("provider")
+                cwd = item.optString("cwd")
             }
+            if (chosen != null) Action("Clear preset") { clearPreset() }
         }
-        if (chosen != null) Action("Clear preset") { clearPreset() }
     }
     Field("Title", title) { title = it.take(100) }
     Field("Working directory", cwd) { cwd = it }
@@ -283,33 +296,36 @@ private fun Launch(m: CompanionModel, row: JSONObject? = null) {
         row != null -> row.optString("transport", "terminal")
         else -> transport
     }
-    val hostDefault = settings?.optJSONObject("roe")?.optJSONObject("hostDefaults")?.optString(host)
-    val profile = listOf(profileOverride, row?.optString("roeProfile"), chosen?.optString("roeProfile"), hostDefault)
-        .firstOrNull { it in profiles } ?: when {
-        chosen == null -> "gated"
-        chosen.optBoolean("fullPermissions", true) -> "full"
-        else -> "provider-default"
-    }
     val modelId = model.trim()
     if (agent) {
-        Row(Modifier.horizontalScroll(rememberScrollState())) {
-            profiles.forEach { Action(it) { profileOverride = it } }
-        }
+        ActionStrip(options.profiles, { it }) { profileOverride = it }
         if (row == null && !requiresTerminal && m.supports("chat:open")) {
             Action(if (mode == "chat") "Use terminal" else "Use chat") { transport = if (mode == "chat") "terminal" else "chat" }
         }
         if (mode == "chat") Field("Launch model (optional)", model) { model = it.take(200) }
     }
+    val review = LaunchReview(row, chosen, options.host, options.hostLabel, provider, title, cwd, preset,
+        options.profile, mode, modelId)
+    ConfirmLaunch(m, review, options.hostRecord != null)
+}
+
+private class LaunchReview(
+    val row: JSONObject?, val chosen: JSONObject?, val host: String, val hostLabel: String,
+    val provider: String, val title: String, val cwd: String, val preset: String,
+    val profile: String, val mode: String, val modelId: String
+) {
+    val agent = provider != "terminal"
+    val resume = (row?.opt("providerSessionId") as? String)?.takeIf(String::isNotBlank)
     val effectiveDirectory = cwd.ifEmpty { chosen?.optString("cwd").orEmpty() }
     val input = obj("title" to title, "presetId" to preset.ifBlank { null }, "hostId" to host, "provider" to provider, "cwd" to cwd, "conversationId" to resume,
         "roeProfile" to if (agent) profile else null, "transport" to mode,
         "model" to modelId.takeIf { mode == "chat" && it.isNotEmpty() })
-    val permissions = when (profile) {
+    private val permissions = when (profile) {
         "full" -> "Full permissions · Provider can act without confirmation"
         "provider-default" -> "Provider default permissions"
         else -> "Gated permissions"
     }
-    val interaction = if (mode == "chat") "Structured chat" else "Terminal"
+    private val interaction = if (mode == "chat") "Structured chat" else "Terminal"
     val summary = buildString {
         appendLine("$hostLabel · $provider · $interaction")
         appendLine("Working directory · ${effectiveDirectory.ifEmpty { "Host home directory" }}")
@@ -319,11 +335,15 @@ private fun Launch(m: CompanionModel, row: JSONObject? = null) {
         if (mode == "chat" && modelId.isNotEmpty()) appendLine("Model · $modelId")
         if (row != null) append("Conversation · ${row.optString("title", resume.orEmpty())}")
     }.trimEnd()
-    Text(summary)
     val invalidDirectory = effectiveDirectory.isNotEmpty() && !effectiveDirectory.startsWith("/")
     val invalidModel = mode == "chat" && modelId.any { it.isWhitespace() || it.isISOControl() }
     val unavailableGated = agent && profile == "gated" &&
         (provider == "opencode" || (provider == "antigravity" && mode != "chat") || chosen?.optBoolean("gatedUnavailable") == true)
+}
+
+@Composable
+private fun ConfirmLaunch(m: CompanionModel, review: LaunchReview, hostAvailable: Boolean) = with(review) {
+    Text(summary)
     when {
         invalidDirectory -> Text("Enter an absolute working directory or leave it blank.")
         invalidModel -> Text("Use a model ID without spaces or control characters.")
@@ -331,7 +351,7 @@ private fun Launch(m: CompanionModel, row: JSONObject? = null) {
         row != null && resume == null -> Text("The original provider conversation is unavailable.")
     }
     val canLaunch = m.connected && !m.busy && !m.launchBusy && m.launchReview == null &&
-        hostRecord != null && provider in providers && (preset.isEmpty() || chosen != null) &&
+        hostAvailable && provider in launchProviders && (preset.isEmpty() || chosen != null) &&
         (row == null || (!row.optBoolean("stale") && resume != null)) &&
         (mode == "terminal" || (mode == "chat" && m.supports("chat:open"))) &&
         !invalidDirectory && !invalidModel && !unavailableGated
@@ -363,16 +383,32 @@ private fun Inbox(m: CompanionModel) {
         Text(item.optString("sessionKey") + " · " + item.optString("createdAt"))
         val row = m.attentionSession(item)
         Row {
-            Action("Open", row != null) { row?.let { m.open(it) } }
+            Action("Open", row != null) { m.open(row) }
             Action("Acknowledge") { m.call("acknowledge", item.optString("id")) { m.refresh() } }
         }
         HorizontalDivider()
     }
 }
 
+internal fun readAttachment(open: () -> java.io.InputStream?) = runCatching {
+    open()?.use { input -> input.readBounded(750001) }
+}.getOrNull()
+
+internal fun CompanionModel.uploadPng(id: String, key: String, bytes: ByteArray?) {
+    if (bytes == null || bytes.size > 750000 || !bytes.take(8).toByteArray().contentEquals(byteArrayOf(-119,80,78,71,13,10,26,10))) {
+        status = "Choose a PNG up to 750 KB."
+    } else if (id == handle && control) {
+        call("image:upload", id, Base64.encodeToString(bytes, Base64.NO_WRAP)) { path ->
+            if (path is String && id == handle && control) drafts[key] = drafts[key].orEmpty() + " '" + path.replace("'", "'\\''") + "'"
+        }
+    }
+}
+
+internal fun CompanionModel.canResize(viewport: IntSize) =
+    control && connected && handle.isNotEmpty() && viewport != IntSize.Zero
+
 @Composable
-private fun Session(m: CompanionModel) {
-    val row = m.selected ?: return
+private fun Session(m: CompanionModel, row: JSONObject) {
     val key = m.draftKey
     val draft = m.drafts[key].orEmpty()
     val id = m.handle
@@ -388,16 +424,8 @@ private fun Session(m: CompanionModel) {
     val scope = rememberCoroutineScope()
     val image = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) scope.launch {
-            val bytes = withContext(Dispatchers.IO) {
-                runCatching { context.contentResolver.openInputStream(uri)?.use { input -> input.readBounded(750001) } }.getOrNull()
-            }
-            if (bytes == null || bytes.size > 750000 || !bytes.take(8).toByteArray().contentEquals(byteArrayOf(-119,80,78,71,13,10,26,10))) {
-                m.status = "Choose a PNG up to 750 KB."
-            } else if (id == m.handle && m.control) {
-                m.call("image:upload", id, Base64.encodeToString(bytes, Base64.NO_WRAP)) { path ->
-                    if (path is String && id == m.handle && m.control) m.drafts[key] = m.drafts[key].orEmpty() + " '" + path.replace("'", "'\\''") + "'"
-                }
-            }
+            val bytes = withContext(Dispatchers.IO) { readAttachment { context.contentResolver.openInputStream(uri) } }
+            m.uploadPng(id, key, bytes)
         }
     }
     Column(Modifier.fillMaxSize()) {
@@ -412,7 +440,7 @@ private fun Session(m: CompanionModel) {
                 Action("Rename") { m.call("session:rename", m.current, rename) { m.refresh() } }
                 if (!m.chat) {
                     Action("History") { m.call("terminal:history", id) { m.detail = (it as? JSONObject)?.optString("text").orEmpty() } }
-                    Action("Resize", m.control && m.connected && id.isNotEmpty() && terminalViewport != IntSize.Zero) {
+                    Action("Resize", m.canResize(terminalViewport)) {
                         m.resizeTerminal(terminalViewport.width / cellWidth, terminalViewport.height / cellHeight)
                     }
                     Action("PNG", m.control && m.supports("image:upload")) { image.launch("image/png") }
@@ -501,6 +529,33 @@ private fun Session(m: CompanionModel) {
     }
 }
 
+private fun CompanionModel.command(action: String, vararg args: Any) {
+    if (!connected || busy) return
+    busy = true
+    call("centcom:$action", *args, onError = { refresh() }, onNoReply = ::refresh) {
+        if (it is JSONObject) commander = it
+        busy = false
+        refresh()
+    }
+}
+
+@Composable
+private fun CommanderHeader(state: JSONObject, cfg: JSONObject?, section: String, select: (String) -> Unit) {
+    val cost = if (state.optBoolean("costKnown")) "USD " + state.optDouble("costUsd") else "Cost unknown"
+    Text(listOf(state.optString("status"), cfg?.optString("authority").orEmpty(), cost)
+        .filter(String::isNotBlank).joinToString(" · "))
+    listOf("Command Deck", "Directives", "Automations", "Configuration & ROE").chunked(2).forEach { pair ->
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            pair.forEach { name ->
+                val size = Modifier.weight(1f).heightIn(min = 48.dp)
+                val padding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
+                if (section == name) Button({ select(name) }, size, contentPadding = padding) { Text(name) }
+                else OutlinedButton({ select(name) }, size, contentPadding = padding) { Text(name) }
+            }
+        }
+    }
+}
+
 @Composable
 private fun Commander(m: CompanionModel) {
     if (!m.supports("centcom:state")) {
@@ -508,7 +563,6 @@ private fun Commander(m: CompanionModel) {
         return
     }
     val state = m.commander
-    val revision = state.optString("revision")
     val cfg = state.optJSONObject("config")
     val paused = state.optBoolean("paused")
     var section by rememberSaveable(m.review, m.reviewSection) { mutableStateOf(m.reviewSection) }
@@ -523,28 +577,7 @@ private fun Commander(m: CompanionModel) {
         configurationDraft = null
         configurationBaseline = null
     }
-    fun command(action: String, vararg args: Any) {
-        if (!m.connected || m.busy) return
-        m.busy = true
-        m.call("centcom:$action", *args, onError = { m.refresh() }, onNoReply = m::refresh) {
-            if (it is JSONObject) m.commander = it
-            m.busy = false
-            m.refresh()
-        }
-    }
-    val cost = if (state.optBoolean("costKnown")) "USD " + state.optDouble("costUsd") else "Cost unknown"
-    Text(listOf(state.optString("status"), cfg?.optString("authority").orEmpty(), cost)
-        .filter(String::isNotBlank).joinToString(" · "))
-    listOf("Command Deck", "Directives", "Automations", "Configuration & ROE").chunked(2).forEach { pair ->
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            pair.forEach { name ->
-                val size = Modifier.weight(1f).heightIn(min = 48.dp)
-                val padding = PaddingValues(horizontal = 6.dp, vertical = 4.dp)
-                if (section == name) Button({ section = name }, size, contentPadding = padding) { Text(name) }
-                else OutlinedButton({ section = name }, size, contentPadding = padding) { Text(name) }
-            }
-        }
-    }
+    CommanderHeader(state, cfg, section) { section = it }
     when (section) {
         "Command Deck" -> {
             (state.opt("error") as? String)?.takeIf(String::isNotBlank)?.let {
@@ -556,11 +589,11 @@ private fun Commander(m: CompanionModel) {
             Field("Commander message", prompt) { prompt = it }
             Action("Quick prompt · Fleet status") { prompt = "Summarize the current fleet and pending decisions." }
             val action = if (state.isNull("session")) "start" else "submit"
-            Action(if (action == "start") "Initialize commander" else "Send", !m.busy && prompt.isNotBlank()) { command(action, prompt) }
+            Action(if (action == "start") "Initialize commander" else "Send", !m.busy && prompt.isNotBlank()) { m.command(action, prompt) }
             Row(Modifier.horizontalScroll(rememberScrollState())) {
-                Action(if (paused) "Resume" else "Pause") { command("pause", !paused) }
-                Action("Interrupt") { command("interrupt") }
-                Confirm("Reset", "Stop and retire this commander?") { command("reset") }
+                Action(if (paused) "Resume" else "Pause") { m.command("pause", !paused) }
+                Action("Interrupt") { m.command("interrupt") }
+                Confirm("Reset", "Stop and retire this commander?") { m.command("reset") }
             }
             CommanderOutcomes(state.optJSONObject("outcomes"))
         }
@@ -572,7 +605,8 @@ private fun Commander(m: CompanionModel) {
                 val formatted = cfg.toString(2)
                 val edit = configurationDraft ?: formatted
                 val edited = configurationDraft != null
-                val conflict = edited && configurationBaseline != current
+                fun baselineMatches() = configurationBaseline == current
+                val conflict = edited && !baselineMatches()
                 Field("Commander configuration", edit) {
                     if (it == formatted) clearConfigurationDraft()
                     else {
@@ -589,7 +623,7 @@ private fun Commander(m: CompanionModel) {
                     Confirm("Save configuration", edit, edited && !conflict && m.connected && !m.busy) {
                         val origin = m.address
                         fun currentReview() = origin == m.address && m.connected && configurationDraft == edit &&
-                            configurationBaseline == current && m.commander.optJSONObject("config")?.toString() == current
+                            baselineMatches() && m.commander.optJSONObject("config")?.toString() == current
                         if (!currentReview()) return@Confirm
                         val proposed = runCatching { JSONObject(edit) }.getOrElse {
                             m.status = "Invalid configuration."
@@ -622,57 +656,62 @@ private fun Commander(m: CompanionModel) {
                 }
             }
         }
-        else -> {
-            val directives = section == "Directives"
-            val canDecide = m.connected && !m.busy && revision.isNotEmpty()
-            val list = state.optJSONArray(if (directives) "directives" else "automations").rows()
-            if (list.isEmpty()) Text("No $section")
-            list.sortedByDescending { m.openedFromNotification(it, section) }.forEach { record ->
-                val id = record.optString("id")
-                val evidence = record.toString(2)
-                val stage = record.optString("state", record.optString("status"))
-                val input = record.optJSONObject("params")?.optJSONObject("input")
-                val targetKey = input?.optString("key").orEmpty()
-                val title = record.optString(if (directives) "summary" else "title").ifBlank {
-                    record.optString("kind").ifBlank { "Review request" }
+        else -> CommanderDecisions(m, section)
+    }
+}
+
+@Composable
+private fun CommanderDecisions(m: CompanionModel, section: String) {
+    val state = m.commander
+    val revision = state.optString("revision")
+    val directives = section == "Directives"
+    val canDecide = m.connected && !m.busy && revision.isNotEmpty()
+    val list = state.optJSONArray(if (directives) "directives" else "automations").rows()
+    if (list.isEmpty()) Text("No $section")
+    list.sortedByDescending { m.openedFromNotification(it, section) }.forEach { record ->
+        val id = record.optString("id")
+        val evidence = record.toString(2)
+        val stage = record.optString("state", record.optString("status"))
+        val input = record.optJSONObject("params")?.optJSONObject("input")
+        val targetKey = input?.optString("key").orEmpty()
+        val title = record.optString(if (directives) "summary" else "title").ifBlank {
+            record.optString("kind").ifBlank { "Review request" }
+        }
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (m.openedFromNotification(record, section)) Text("Opened from notification")
+                Text(stage, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                Text(title, style = MaterialTheme.typography.titleMedium)
+                record.optString("rationale").takeIf(String::isNotBlank)?.let { Text(it) }
+                if (targetKey.isNotBlank()) Text(targetKey)
+                input?.optString("text")?.takeIf(String::isNotBlank)?.let {
+                    SelectionContainer { Text(it, fontFamily = FontFamily.Monospace) }
                 }
-                Card(Modifier.fillMaxWidth()) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (m.openedFromNotification(record, section)) Text("Opened from notification")
-                        Text(stage, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                        Text(title, style = MaterialTheme.typography.titleMedium)
-                        record.optString("rationale").takeIf(String::isNotBlank)?.let { Text(it) }
-                        if (targetKey.isNotBlank()) Text(targetKey)
-                        input?.optString("text")?.takeIf(String::isNotBlank)?.let {
-                            SelectionContainer { Text(it, fontFamily = FontFamily.Monospace) }
-                        }
-                        var expanded by rememberSaveable(id, revision) { mutableStateOf(false) }
-                        Action(if (expanded) "Hide evidence" else "Review evidence") { expanded = !expanded }
-                        if (expanded) SelectionContainer { Text(evidence, fontFamily = FontFamily.Monospace) }
-                        if (stage in listOf("pending", "proposed")) {
-                            val confirmation = listOf(title, targetKey, evidence).filter(String::isNotBlank).joinToString("\n\n")
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                val actions = if (directives) listOf("deny", "approve") else listOf("dismiss", "apply")
-                                actions.forEach { action ->
-                                    key(revision, id, action) {
-                                        Confirm(action, confirmation, canDecide) {
-                                            command(if (directives) "decide-directive" else "apply-automation", id, action, revision)
-                                        }
-                                    }
+                var expanded by rememberSaveable(id, revision) { mutableStateOf(false) }
+                Action(if (expanded) "Hide evidence" else "Review evidence") { expanded = !expanded }
+                if (expanded) SelectionContainer { Text(evidence, fontFamily = FontFamily.Monospace) }
+                if (stage in listOf("pending", "proposed")) {
+                    val confirmation = listOf(title, targetKey, evidence).filter(String::isNotBlank).joinToString("\n\n")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val actions = if (directives) listOf("deny", "approve") else listOf("dismiss", "apply")
+                        actions.forEach { action ->
+                            key(revision, id, action) {
+                                Confirm(action, confirmation, canDecide) {
+                                    m.command(if (directives) "decide-directive" else "apply-automation", id, action, revision)
                                 }
                             }
                         }
                     }
                 }
             }
-            if (directives && m.pending.size > 1) {
-                val ids = JSONArray(m.pending.map { it.optString("id") })
-                listOf("approve", "deny").forEach { decision ->
-                    key(revision, decision) {
-                        Confirm("$decision reviewed set", JSONArray(m.pending).toString(2), canDecide) {
-                            command("decide-all-directives", decision, ids, revision)
-                        }
-                    }
+        }
+    }
+    if (directives && m.pending.size > 1) {
+        val ids = JSONArray(m.pending.map { it.optString("id") })
+        listOf("approve", "deny").forEach { decision ->
+            key(revision, decision) {
+                Confirm("$decision reviewed set", JSONArray(m.pending).toString(2), canDecide) {
+                    m.command("decide-all-directives", decision, ids, revision)
                 }
             }
         }

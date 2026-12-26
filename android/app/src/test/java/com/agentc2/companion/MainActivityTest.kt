@@ -15,6 +15,33 @@ import org.json.JSONObject
 @RunWith(RobolectricTestRunner::class)
 @org.robolectric.annotation.Config(sdk = [29, 33, 35])
 class MainActivityTest {
+    @Test fun onResumeRefreshesAndRestorationBoundsDraftsAcrossSessions() {
+        val first = Robolectric.buildActivity(MainActivity::class.java).setup()
+        val old = ViewModelProvider(first.get())[CompanionModel::class.java]
+        val wire = attachSocket(old)
+        old.keys.prefs.edit().putStringSet("origins", setOf(old.address)).apply()
+        first.newIntent(android.content.Intent().putExtra("origin", old.address))
+        assertEquals(1, wire.sent.count { it.getString("method") == "inventory" })
+        first.pause().resume()
+        assertEquals(2, wire.sent.count { it.getString("method") == "inventory" })
+        old.query = "x".repeat(600)
+        old.address = "not a desktop"
+        old.selected = obj("key" to "current")
+        old.drafts["large"] = "x".repeat(225000)
+        old.drafts["empty"] = ""
+        old.drafts[old.draftKey] = "keep active draft"
+        val key = old.draftKey
+        val bundle = Bundle()
+        first.pause().saveInstanceState(bundle).stop().destroy()
+        val second = Robolectric.buildActivity(MainActivity::class.java).setup(bundle)
+        try {
+            val restored = ViewModelProvider(second.get())[CompanionModel::class.java]
+            assertFalse(restored.pins)
+            assertEquals(512, restored.query.length)
+            assertEquals(mapOf(key to "keep active draft"), restored.drafts.toMap())
+        } finally { second.pause().stop().destroy() }
+    }
+
     @Test fun activityStateRestoresTheDraftAndWaitsForTheExactObserverIdentity() {
         val origin = "https://desk.tail.ts.net:443"
         val app = RuntimeEnvironment.getApplication()

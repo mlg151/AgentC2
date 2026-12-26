@@ -28,6 +28,19 @@ class CompanionSmokeTest {
         first.prefs.edit().clear().commit()
         try {
             assertNull(first.read(origin))
+            val storageFailure = object : ContextWrapper(context) {
+                override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
+                    object : SharedPreferences by first.prefs {
+                        override fun edit(): SharedPreferences.Editor =
+                            object : SharedPreferences.Editor by first.prefs.edit() {
+                                override fun putString(key: String?, value: String?) = this
+                                override fun putStringSet(key: String?, values: Set<String>?) = this
+                                override fun commit() = false
+                            }
+                    }
+            }
+            assertThrows(IllegalStateException::class.java) { Pairings(storageFailure).save(origin, "unsaved") }
+            assertFalse(first.hasCredential(origin))
             first.save(deployedOrigin, "fixture-cookie")
             val restored = Pairings(context)
             assertEquals("fixture-cookie", restored.read(origin))

@@ -83,14 +83,19 @@ Use Node 22, Java 21, Android SDK 36, and the checked-in Gradle wrapper:
 ```sh
 npm ci
 cd android
-./gradlew testDebugUnitTest connectedDebugAndroidTest coverageReport verifyCoverage assembleDebug
+./gradlew clean
+./gradlew --no-daemon testDebugUnitTest connectedDebugAndroidTest coverageReport verifyCoverage assembleDebug
+cd ..
 ```
 
-An emulator/device must be connected for instrumentation tests. `verifyCoverage` requires 100% production Kotlin lines and branches, combining unit and device execution data. Browser/Node reports and the Android XML are merged by:
+Connect an emulator or device for the instrumentation tests. Start from a clean build when reproducing CI locally. Incremental Kotlin builds can generate different branches for Compose callbacks after model changes. The `verifyCoverage` task combines unit and device execution data and requires 100% of production Kotlin lines and branches.
+
+From the repository root, merge the browser and Node results with the Android XML and check both baselines.
 
 ```sh
 AGENTC2_JACOCO_REPORT=android/app/build/reports/jacoco/coverageReport/coverageReport.xml npm run coverage:collect
-npm run coverage:check -- --base <comparison-commit>
+npm run coverage:check
+npm run coverage:check -- --release
 ```
 
 PR checks compare against their merge base; release checks compare against the preceding release tag. Missing reports and uncovered changed lines/branches fail the gate. Generated/vendor code, declarations, and non-executable assets are excluded.

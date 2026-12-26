@@ -17,7 +17,7 @@ import org.json.JSONObject
 import java.text.DateFormat
 import java.util.Date
 
-private enum class HostPanel(val title: String) { Configuration("Hosts & presets"), Health("Host health") }
+internal enum class HostPanel(val title: String) { Configuration("Hosts & presets"), Health("Host health") }
 
 @Composable
 internal fun HostTools(model: CompanionModel) {
@@ -26,8 +26,10 @@ internal fun HostTools(model: CompanionModel) {
     val panel = shown ?: return
     key(model.address, model.connected, panel) {
         val status = remember { HostReadings(model) }
-        LaunchedEffect(status) { if (model.connected) status.refresh(panel) }
-        DisposableEffect(status) { onDispose { status.active = false } }
+        DisposableEffect(status) {
+            status.refresh(panel)
+            onDispose { status.active = false }
+        }
         val settings = model.bootstrap.optJSONObject("settings")
         val configured = settings?.optJSONArray("hosts").rows().hostsBy("id")
         val inventory = model.inventory.optJSONArray("hosts").rows().hostsBy("id")
@@ -69,7 +71,7 @@ internal fun HostTools(model: CompanionModel) {
                                         else -> "Connection status unavailable"
                                     })
                                     if (panel == HostPanel.Health) HostMeasurements(sample, enabled && model.connected)
-                                    else if (host != null) ConfiguredHost(host, defaults?.optString(id).orEmpty())
+                                    else ConfiguredHost(configured.getValue(id), defaults?.optString(id).orEmpty())
                                 }
                             }
                         }
@@ -168,7 +170,7 @@ private fun HostMeasurements(sample: JSONObject?, available: Boolean) {
     if (error.isNotBlank()) Text(error)
 }
 
-private class HostReadings(private val model: CompanionModel) {
+internal class HostReadings(private val model: CompanionModel) {
     var active = true
     var loading by mutableStateOf(false)
         private set

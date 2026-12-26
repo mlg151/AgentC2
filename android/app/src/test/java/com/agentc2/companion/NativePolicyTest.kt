@@ -19,6 +19,14 @@ class NativePolicyTest {
         assertEquals(androidx.compose.ui.text.font.FontWeight.Bold, formatted.spanStyles[3].item.fontWeight)
     }
 
+    @Test fun markdownRejectsAmbiguousCodeAndHeadingDelimiters() {
+        val marker = "`".repeat(3)
+        val invalid = "$marker a`b"
+        val formatted = chatText("#literal\n$invalid\n~~~\n~~~text\n~~~\n# Title")
+        assertEquals("#literal\n$invalid\n~~~text\nTitle\n", formatted.text)
+        assertEquals(2, formatted.spanStyles.size)
+    }
+
     @Test fun activityUsesNoEmbeddedPage() {
         assertTrue(androidx.activity.ComponentActivity::class.java.isAssignableFrom(MainActivity::class.java))
     }
@@ -35,6 +43,22 @@ class NativePolicyTest {
         assertEquals(b, AlertDelta(a, b).raised)
         assertEquals(a, AlertDelta(a, b).resolved)
     }
+    @Test fun terminalDistinguishesPrivateModesAndUnicodeBoundaries() {
+        val first = TerminalScreen(12, 3)
+        first.write("a\u0301")
+        assertEquals("a\u0301", first.render())
+        val vt = TerminalScreen(12, 3)
+        vt.write("ab\u0301\u001b[1049h\u001b[2004h")
+        assertEquals("ab\u0301", vt.render())
+        assertEquals("x\ry", vt.paste("x\ny"))
+        // A non-final CSI byte above '~' must not end a command.
+        vt.write("\u001b[\u007fJx")
+        assertEquals("ab\u0301x", vt.render())
+        val narrow = TerminalScreen(3, 2)
+        narrow.write("a\uA500\uDBFF\uDFFFz")
+        assertEquals("a\uA500\uDBFF\uDFFF\nz", narrow.render())
+    }
+
     @Test fun terminalHandlesRedrawsAndOtherScreens() {
         val vt = TerminalScreen(12, 4)
         vt.write("a\rb\n\r中文\u001b[?1049hother")

@@ -23,7 +23,7 @@ internal const val REVIEW_SUMMARY_KIND = "review-summary"
 
 /** This connection has no control channel, request API or session handle. */
 class AlertService internal constructor(
-    private val openAlerts: (AlertService, DeviceCredentials, ConnectionPolicy, CompanionSocketListener) -> WebSocket
+    internal val openAlerts: (AlertService, DeviceCredentials, ConnectionPolicy, CompanionSocketListener) -> WebSocket
 ) : Service() {
     constructor() : this({ service, keys, policy, listener ->
         Gateway(keys, policy, service.applicationContext).socket(listener, true)
@@ -67,20 +67,20 @@ class AlertService internal constructor(
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val saved = keys.prefs.getString("monitor", null)?.let { ConnectionPolicy.parse(it)?.origin }
-        if (intent?.action == "stop" || saved.isNullOrBlank() || !manager.areNotificationsEnabled()) {
+        val saved = keys.prefs.getString("monitor", null)?.let(ConnectionPolicy::parse)
+        if (intent?.action == "stop" || saved == null || !manager.areNotificationsEnabled()) {
             // The system may have accepted a foreground start before the user
             // turned monitoring off or revoked notification permission.
             if (origin.isEmpty()) startForeground(1, status("Stopping monitoring…"))
             end()
             return START_NOT_STICKY
         }
-        if (origin != saved) {
+        if (origin != saved.origin) {
             disconnect()
             if (origin.isNotEmpty()) manager.cancelAll()
-            origin = saved
+            origin = saved.origin
             startForeground(1, status("Connecting to desktop…"))
-            connect()
+            connect(saved)
         }
         return START_STICKY
     }
@@ -106,9 +106,8 @@ class AlertService internal constructor(
         super.onDestroy()
     }
 
-    private fun connect() {
+    private fun connect(policy: ConnectionPolicy) {
         if (!manager.areNotificationsEnabled()) return end()
-        val policy = ConnectionPolicy.parse(origin) ?: return end()
         val attempt = ++generation
         val listener = CompanionSocketListener(
             message = { text ->
@@ -124,7 +123,7 @@ class AlertService internal constructor(
                     if (revoked && !keys.hasCredential(origin)) {
                         end()
                     } else {
-                        retry("Disconnected · retrying")
+                        retry(policy, "Disconnected · retrying")
                     }
                 }
             }
@@ -132,7 +131,7 @@ class AlertService internal constructor(
         active = try {
             openAlerts(this, keys, policy, listener)
         } catch (_: VpnRequired) {
-            retry("Waiting for Tailscale…")
+            retry(policy, "Waiting for Tailscale…")
             null
         } catch (_: Exception) {
             end()
@@ -140,9 +139,9 @@ class AlertService internal constructor(
         }
     }
 
-    private fun retry(text: String) {
+    private fun retry(policy: ConnectionPolicy, text: String) {
         manager.notify(1, status(text))
-        handler.postDelayed({ connect() }, backoff)
+        handler.postDelayed({ connect(policy) }, backoff)
         backoff = (backoff * 2).coerceAtMost(60000L)
     }
 
@@ -162,13 +161,13 @@ class AlertService internal constructor(
         delta.resolved.forEach { manager.cancel(it, 2) }
         val activeSummary = manager.activeNotifications.firstOrNull { it.id == SUMMARY_NOTIFICATION_ID }?.notification
         val retainedSummary = if (activeSummary == null) emptySet() else
-            keys.prefs.getStringSet("summary.$origin", emptySet()).orEmpty().intersect(remembered)
+            keys.prefs.getStringSet("summary.$origin", null).orEmpty().intersect(remembered)
         val newGroup = delta.raised.size > 1
         val summary = if (newGroup) retainedSummary + delta.raised else retainedSummary
         val visibleSummary = summary.intersect(rows.keys)
         val kinds = visibleSummary.map { rows.getValue(it).optString("kind") }.toSet()
         val summaryChannel = listOf("review", "failure", "input", "completion").firstOrNull { channel ->
-            channel in kinds && manager.getNotificationChannel(channel)?.importance?.let { it > NotificationManager.IMPORTANCE_NONE } == true
+            channel in kinds && (manager.getNotificationChannel(channel)?.importance ?: NotificationManager.IMPORTANCE_NONE) > NotificationManager.IMPORTANCE_NONE
         }
         if (summaryChannel == null) {
             if (activeSummary != null && (!truncated || summary.isEmpty())) manager.cancel(SUMMARY_NOTIFICATION_ID)

@@ -55,8 +55,10 @@ internal fun HistoryCleanupDialog(m: CompanionModel, target: JSONObject? = null,
     // A connection change discards a review. The persisted outcomes can be read on reconnect.
     key(m.address, m.connected) {
         val review = remember { HistoryReview(m) }
-        DisposableEffect(review) { onDispose { review.active = false } }
-        LaunchedEffect(m.connected) { if (m.connected) review.loadOutcomes() }
+        DisposableEffect(review) {
+            review.loadOutcomes()
+            onDispose { review.active = false }
+        }
         Dialog(onDismissRequest = { if (!review.busy) close() }, properties = DialogProperties(
             usePlatformDefaultWidth = false, dismissOnClickOutside = false)) {
             Surface(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
@@ -91,7 +93,7 @@ internal fun HistoryCleanupDialog(m: CompanionModel, target: JSONObject? = null,
                         key(hostId, provider) {
                             var days by remember { mutableStateOf("30") }
                             var allowPinned by remember { mutableStateOf(false) }
-                            val age = days.toIntOrNull()?.takeIf { it in 1..36500 }
+                            val age = days.toIntOrNull() ?: 0
                             if (target == null) HistoryAge("Minimum age in days", days, enabled) {
                                 review.clearPreview()
                                 days = it
@@ -101,8 +103,8 @@ internal fun HistoryCleanupDialog(m: CompanionModel, target: JSONObject? = null,
                                 allowPinned = it
                             }
                             Action(if (target == null) "Preview old histories" else "Preview selected history",
-                                enabled && age != null) {
-                                review.preview(hostId, provider, requireNotNull(age), allowPinned, target?.optString("id"))
+                                enabled && age in 1..36500) {
+                                review.preview(hostId, provider, age, allowPinned, target?.optString("id"))
                             }
                             if (target == null && settings != null && m.supports("cleanup:save-retention")) {
                                 RetentionEditor(review, settings, hostId, hosts[hostId].orEmpty(), provider, enabled)
@@ -194,6 +196,10 @@ private fun CleanupPreview(review: HistoryReview, host: String, enabled: Boolean
     }
 }
 
+private class RetentionPolicy(val hostId: String, val provider: String, val days: Int, val enabled: Boolean) {
+    fun toJson() = obj("hostId" to hostId, "provider" to provider, "days" to days, "enabled" to enabled)
+}
+
 @Composable
 private fun RetentionEditor(review: HistoryReview, settings: JSONObject, hostId: String, host: String,
     provider: String, enabled: Boolean) {
@@ -207,7 +213,8 @@ private fun RetentionEditor(review: HistoryReview, settings: JSONObject, hostId:
     val current = policies.find { it.optString("hostId") == hostId && it.optString("provider") == provider }
     var keepDays by remember(previous) { mutableStateOf((current?.optInt("days", 30) ?: 30).toString()) }
     var automatic by remember(previous) { mutableStateOf(current?.optBoolean("enabled") == true) }
-    val days = keepDays.toIntOrNull()?.takeIf { it in 1..36500 }
+    val days = keepDays.toIntOrNull() ?: 0
+    val valid = enabled && days in 1..36500
     Text("Automatic retention · $host · ${historyProviders[provider]}", style = MaterialTheme.typography.titleMedium)
     HistoryCheckbox("Automatically delete old, unpinned histories", automatic, enabled) {
         review.clearPreview()
@@ -219,15 +226,15 @@ private fun RetentionEditor(review: HistoryReview, settings: JSONObject, hostId:
     }
     Text("Enabled policies run daily while the desktop is running, up to 50 histories per host and provider. Pinned, live, ambiguous or unsupported histories are excluded.")
     Text("Last automatic run: ${review.lastRuns.optString("$hostId/$provider", "Never")}")
-    Action("Preview retention / run now", enabled && days != null) {
-        review.preview(hostId, provider, requireNotNull(days), false, null)
+    val policy = RetentionPolicy(hostId, provider, days, automatic)
+    Action("Preview retention / run now", valid) {
+        review.preview(policy.hostId, policy.provider, policy.days, false, null)
     }
     val summary = if (automatic) "Automatically delete eligible, unpinned histories at least $keepDays days old"
         else "Turn off automatic deletion"
-    Confirm("Save retention", "$summary on $host for ${historyProviders[provider]}?", enabled && days != null) {
-        val updated = obj("hostId" to hostId, "provider" to provider, "days" to days, "enabled" to automatic)
+    Confirm("Save retention", "$summary on $host for ${historyProviders[provider]}?", valid) {
         val otherPolicies = policies.filterNot { it === current }
-        review.saveRetention(previous, JSONArray(otherPolicies + updated)) { baseline = it }
+        review.saveRetention(previous, JSONArray(otherPolicies + policy.toJson())) { baseline = it }
     }
     Action("Close retention editor", !review.busy) { baseline = null }
 }
@@ -246,7 +253,7 @@ private fun CleanupOutcomes(review: HistoryReview, host: String, provider: Strin
     }
 }
 
-private class HistoryReview(private val model: CompanionModel) {
+internal class HistoryReview(private val model: CompanionModel) {
     var active = true
     var busy by mutableStateOf(false)
         private set
@@ -269,6 +276,7 @@ private class HistoryReview(private val model: CompanionModel) {
     }
 
     fun loadOutcomes() {
+        if (!active || !model.connected) return
         val read = ++outcomeRead
         fun current() = active && read == outcomeRead
         fun fail(error: String) {
@@ -294,6 +302,7 @@ private class HistoryReview(private val model: CompanionModel) {
 
     fun preview(host: String, provider: String, days: Int, pinned: Boolean, id: String?) {
         clearPreview()
+        if (days !in 1..36500) return
         val input = obj("hostId" to host, "provider" to provider, "days" to days, "allowPinned" to pinned)
         if (id != null) input.put("ids", JSONArray(listOf(id)))
         request("cleanup:preview", "No reply for the preview. Request a new review.", input) { result ->
