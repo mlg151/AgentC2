@@ -153,6 +153,21 @@ class NativeProtocolTest {
         assertEquals("Reviewed replacement draft", model.drafts[model.draftKey])
     }
 
+    @Test fun terminalStopKeepsTheLegacyRequestShapeForOlderDesktops() {
+        val wire = attachSocket(model)
+        model.bootstrap = obj("capabilities" to JSONArray().put("stop"))
+        model.open(obj("id" to "build", "hostId" to "desk", "key" to "desk/tmux:build", "canStop" to true))
+        wire.reply(model, "terminal:open", "view")
+        wire.reply(model, "terminal:ready", obj("state" to obj("canControl" to false)))
+        model.take()
+        wire.reply(model, "terminal:take", obj("canControl" to true))
+        model.reviewStop()
+        model.confirmStop(requireNotNull(model.stopReview))
+        val request = wire.sent.single()
+        assertEquals("stop", request.getString("method"))
+        assertEquals(JSONArray(listOf("build", "desk")).toString(), request.getJSONArray("args").toString())
+    }
+
     @Test fun failedObserverOpenReturnsToTheRosterWithoutRepeatingTheRequest() {
         val wire = attachSocket(model)
         val row = obj("id" to "build", "hostId" to "desk", "key" to "desk/tmux:build", "canAttach" to true)

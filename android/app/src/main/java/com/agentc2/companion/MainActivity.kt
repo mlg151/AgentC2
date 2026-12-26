@@ -19,10 +19,14 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -417,9 +421,11 @@ private fun Session(m: CompanionModel) {
                     if (m.chat) m.submit("interrupt", JSONObject())
                     else m.call("interrupt", row.optString("id"), row.optString("hostId"))
                 }
-                if (row.optBoolean("canStop")) Confirm("Stop", "End " + m.current + " and its running processes?", m.control) {
-                    if (m.chat) m.submit("stop", JSONObject()) else m.call("stop", row.optString("id"), row.optString("hostId")) { m.detach(); m.refresh() }
-                }
+            }
+            if (row.optBoolean("canStop")) {
+                HorizontalDivider()
+                if (m.stopNeedsRefresh) Action("Refresh session state") { m.refreshAfterStop() }
+                else Action("Stop", m.canReviewStop) { m.reviewStop() }
             }
             if (m.chat) {
                 Field("Model", model) { model = it }
@@ -469,6 +475,28 @@ private fun Session(m: CompanionModel) {
                     else m.sendTerminalDraft()
                 }
             }
+        }
+        m.stopReview?.let { review ->
+            AlertDialog(onDismissRequest = m::cancelStop, title = { Text("Stop session?") },
+                text = {
+                    Text("Stop ${review.title} on ${review.hostName}? This ends the managed session and its running processes.",
+                        Modifier.verticalScroll(rememberScrollState()))
+                },
+                dismissButton = {
+                    val focus = remember { FocusRequester() }
+                    val inputMode = LocalInputModeManager.current.inputMode
+                    OutlinedButton(onClick = m::cancelStop, modifier = Modifier.heightIn(min = 48.dp).focusRequester(focus)) {
+                        Text("Cancel")
+                    }
+                    LaunchedEffect(inputMode) { if (inputMode == InputMode.Keyboard) focus.requestFocus() }
+                },
+                confirmButton = {
+                    Button(onClick = { m.confirmStop(review) }, enabled = m.canReviewStop,
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) {
+                        Text("Stop session")
+                    }
+                })
         }
     }
 }

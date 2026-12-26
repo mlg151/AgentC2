@@ -1281,6 +1281,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http:
     const stoppedRequest = randomUUID();
     const stopResult = { name: lifecycleName, action: 'stop' };
     let reviewedGeneration;
+    let originalLifecycleView;
     await withPhone(async (connected, rpc, reply) => {
       assert.ok(connected.capabilities.includes('interrupt') && connected.capabilities.includes('stop'));
       const rows = (await rpc('inventory', [])).sessions;
@@ -1289,6 +1290,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http:
       reviewedGeneration = lifecycle.terminalGeneration;
       assert.match((await reply('stop', actionArgs)).error, /Open the terminal/);
       const handle = await rpc('terminal:open', [lifecycleName, 90, 25, 'local']);
+      originalLifecycleView = handle;
       assert.match((await rpc('terminal:ready', [handle])).text, /LIFECYCLE READY/);
       assert.match((await reply('interrupt', actionArgs)).error, /Take control/);
       await rpc('terminal:take', [handle]);
@@ -1310,7 +1312,10 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http:
     });
     const replacementLifecycleId = tmux('new-session', '-P', '-F', '#{session_id}', '-d', '-s', lifecycleName, 'sleep 600');
     tmux('set-option', '-t', replacementLifecycleId, '@hq_provider', 'terminal');
-    await withPhone(async (_connected, rpc, reply) => {
+    const boundStopRequest = randomUUID();
+    let replacementView;
+    await withPhone(async (connected, rpc, reply) => {
+      assert.ok(connected.capabilities.includes('terminal:stop'));
       assert.deepEqual(await rpc('stop', actionArgs, stoppedRequest), stopResult);
       const staleOpen = await reply('terminal:open', [lifecycleName, 90, 25, 'local', reviewedGeneration || '0'.repeat(64)]);
       assert.match(staleOpen.error ?? '', /Terminal session changed/, 'A reviewed name must not open a replacement terminal');
@@ -1321,12 +1326,20 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http:
       });
       assert.match(replacement.terminalGeneration, /^[0-9a-f]{64}$/);
       const current = await rpc('terminal:open', [lifecycleName, 90, 25, 'local', replacement.terminalGeneration]);
+      replacementView = current;
       assert.equal((await rpc('terminal:ready', [current])).state.controller, null);
-      await rpc('terminal:close', [current]);
+      assert.match((await reply('terminal:stop', [current])).error, /Take control/);
+      await rpc('terminal:take', [current]);
+      assert.match((await reply('terminal:stop', [originalLifecycleView])).error, /Open the terminal/);
+      assert.equal(tmux('display-message', '-p', '-t', replacementLifecycleId, '#{session_name}'), lifecycleName);
+      assert.deepEqual(await rpc('terminal:stop', [current], boundStopRequest), stopResult);
+      assert.ok(!tmux('list-sessions', '-F', '#{session_name}').split('\n').includes(lifecycleName));
     });
-    assert.equal(tmux('display-message', '-p', '-t', replacementLifecycleId, '#{session_name}'), lifecycleName);
+    await withPhone(async (_connected, rpc) => {
+      assert.deepEqual(await rpc('terminal:stop', [replacementView], boundStopRequest), stopResult);
+    });
     console.log('PASS production phone interrupt, managed stop and hook cleanup, and receipt replay with same-name replacement');
-    console.log('PASS phone attachment refuses an obsolete terminal generation and opens the reviewed replacement');
+    console.log('PASS an obsolete terminal view cannot stop the replacement, and a reviewed stop receipt survives reconnect');
     const loopRequest = [loopName, 'local', loopFaultId];
     const loopReceipt = randomUUID();
     let loopOutcome;

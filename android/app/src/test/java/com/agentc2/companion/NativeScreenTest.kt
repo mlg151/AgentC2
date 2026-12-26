@@ -2,7 +2,9 @@ package com.agentc2.companion
 
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.lifecycle.ViewModelProvider
+import androidx.test.platform.app.InstrumentationRegistry
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -1099,6 +1101,90 @@ class NativeScreenTest {
             assertEquals("preserved during refresh", model.drafts[model.draftKey])
         }
         sendAndCheck("\u001b[200~first line\rsecond line\u001b[201~\r")
+    }
+
+    @Test fun aLateStopReplyDoesNotDetachTheNextTerminal() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        fun row(host: String) = obj("id" to "fixture", "key" to "$host/tmux:fixture", "title" to "Build terminal",
+            "hostId" to host, "hostName" to host, "canStop" to true, "transport" to "terminal",
+            "terminalGeneration" to (if (host == "Build") "a" else "b").repeat(64))
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.bootstrap = obj("capabilities" to JSONArray().put("terminal:stop"))
+            attachSocket(model).also {
+                model.selected = row("Build")
+                model.handle = "reviewed-view"
+                model.control = true
+            }
+        }
+        compose.onNodeWithText("Tools").performClick()
+        compose.onNodeWithText("Stop", substring = false).performScrollTo().assertIsDisplayed()
+        capture("terminal-stop-controls")
+        InstrumentationRegistry.getInstrumentation().setInTouchMode(false)
+        compose.onNodeWithText("Stop", substring = false).performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
+        compose.onNodeWithText("Stop Build terminal on Build?", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Cancel").assertIsFocused()
+        capture("terminal-stop-review", requireNotNull(ShadowDialog.getLatestDialog().window))
+        compose.onNodeWithText("Stop session", substring = false).performClick()
+        compose.runOnIdle {
+            val stop = wire.sent.single { it.getString("method") in listOf("stop", "terminal:stop") }
+            assertEquals("terminal:stop", stop.getString("method"))
+            assertEquals(JSONArray(listOf("reviewed-view")).toString(), stop.getJSONArray("args").toString())
+            model.open(row("QA"))
+            wire.reply(model, "terminal:open", "next-view")
+            wire.reply(model, "terminal:ready", obj("sequence" to 1, "text" to "QA output"))
+            model.receive(obj("id" to stop.getString("id"), "result" to obj("action" to "stop")))
+            assertEquals("next-view", model.handle)
+            assertEquals("QA/tmux:fixture", model.current)
+            assertEquals("QA output", model.transcript)
+        }
+    }
+
+    @Test fun stopReviewIsCancelledByControlLossAndAnUnconfirmedStopOnlyOffersRefresh() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.bootstrap = obj("capabilities" to JSONArray().put("terminal:stop"))
+            attachSocket(model).also {
+                model.selected = obj("id" to "fixture", "key" to "Build/tmux:fixture", "title" to "Managed build",
+                    "hostId" to "Build", "hostName" to "Build", "canStop" to true, "transport" to "terminal")
+                model.handle = "reviewed-view"
+                model.control = true
+            }
+        }
+        compose.onNodeWithText("Tools").performClick()
+        val stop = compose.onNodeWithText("Stop", substring = false)
+        val confirm = compose.onNodeWithText("Stop session", substring = false)
+        stop.performScrollTo().performClick()
+        compose.onNodeWithText("Cancel").performClick()
+        confirm.assertDoesNotExist()
+
+        stop.performClick()
+        compose.runOnIdle {
+            val obsolete = requireNotNull(model.stopReview)
+            for (granted in listOf(false, true)) {
+                model.receive(obj("event" to "terminal:state", "value" to obj("id" to "reviewed-view", "canControl" to granted)))
+            }
+            model.confirmStop(obsolete)
+            assertTrue(wire.sent.isEmpty())
+        }
+        confirm.assertDoesNotExist()
+
+        stop.performClick()
+        compose.runOnIdle {
+            val reviewed = requireNotNull(model.stopReview)
+            model.confirmStop(reviewed)
+            model.confirmStop(reviewed)
+            val sent = wire.sent.single()
+            assertEquals("terminal:stop", sent.getString("method"))
+            model.receive(obj("id" to sent.getString("id"), "error" to "The stop outcome could not be confirmed"))
+        }
+        stop.assertDoesNotExist()
+        compose.onNodeWithText("Refresh session state").performScrollTo().performClick()
+        compose.runOnIdle {
+            assertEquals(1, wire.sent.count { it.getString("method") == "terminal:stop" })
+            assertTrue(wire.sent.any { it.getString("method") == "inventory" })
+        }
     }
 
     @Test fun unavailableChatReceiptCanBeClearedAfterReviewWithoutResendingTheDraft() {

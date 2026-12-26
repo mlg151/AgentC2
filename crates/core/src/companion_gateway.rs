@@ -3379,8 +3379,10 @@ async fn terminal_lifecycle_outcome(
             })
             .await;
         if result.is_ok()
-            && (matches!(request.method.as_str(), "stop" | "interrupt")
-                || terminals::LOOP_RPCS.contains(&request.method.as_str()))
+            && (matches!(
+                request.method.as_str(),
+                "stop" | "terminal:stop" | "interrupt"
+            ) || terminals::LOOP_RPCS.contains(&request.method.as_str()))
         {
             let _ = events.send(("state:updated".into(), Value::Null));
         }

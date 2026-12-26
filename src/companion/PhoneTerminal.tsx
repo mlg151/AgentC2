@@ -22,6 +22,7 @@ export function PhoneTerminal({ client, session, fault, connected, onResume, onR
   const fit = useRef<FitAddon | null>(null);
   const handle = useRef<string | null>(null);
   const writable = useRef(false);
+  const lifecyclePending = useRef(false);
   const [control, setControl] = useState<TerminalState | null>(null);
   const [draft, setDraft] = useState('');
   const [previewLink, setPreviewLink] = useState('');
@@ -98,10 +99,18 @@ export function PhoneTerminal({ client, session, fault, connected, onResume, onR
     } catch (cause) { showError(cause); }
   }
   async function action(kind: 'interrupt' | 'stop') {
+    const target = handle.current;
+    if (!target || !writable.current || busy || lifecyclePending.current) return;
     if (kind === 'stop' && !window.confirm(`Stop “${session.title}” on ${session.hostName}? This ends the session process and removes its tmux session.`)) return;
+    if (target !== handle.current || !writable.current) return;
+    lifecyclePending.current = true;
     setBusy(true); setError('');
-    try { await client.request(kind, session.id, session.hostId); onRefresh(); }
-    catch (cause) { showError(cause); } finally { setBusy(false); }
+    try {
+      if (kind === 'stop' && capabilities?.includes('terminal:stop')) await client.request('terminal:stop', target);
+      else await client.request(kind, session.id, session.hostId);
+      onRefresh();
+    } catch (cause) { if (handle.current === target) showError(cause); }
+    finally { lifecyclePending.current = false; setBusy(false); }
   }
   async function loopAction(kind: 'loop:review' | 'loop:interrupt' | 'loop:reset', faultId?: string) {
     if (!canControl || busy) return;

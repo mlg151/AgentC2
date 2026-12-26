@@ -18,6 +18,8 @@ import kotlin.random.Random
 
 private val sessionIdentityFields = listOf("key", "hostId", "id", "transport", "chatSessionId", "terminalGeneration")
 
+internal data class SessionStopReview(val handle: String, val id: String, val hostId: String, val title: String, val hostName: String)
+
 internal class CompanionModel(
     app: Application,
     savedState: SavedStateHandle? = null,
@@ -41,7 +43,20 @@ internal class CompanionModel(
     var commander by mutableStateOf(JSONObject())
     var selected by mutableStateOf<JSONObject?>(null)
     var handle by mutableStateOf("")
-    var control by mutableStateOf(false)
+    private var hasControl by mutableStateOf(false)
+    var control: Boolean
+        get() = hasControl
+        set(value) {
+            hasControl = value
+            if (!value) stopReview = null
+        }
+    var stopReview by mutableStateOf<SessionStopReview?>(null)
+        private set
+    private var stoppingTerminal by mutableStateOf(false)
+    var stopNeedsRefresh by mutableStateOf(false)
+        private set
+    val canReviewStop get() = connected && control && handle.isNotEmpty() && !busy && !unresolved &&
+        !stoppingTerminal && !stopNeedsRefresh && selected?.optBoolean("canStop") == true && selected?.optBoolean("stale") != true
     var transcript by mutableStateOf("")
     var requests by mutableStateOf(emptyList<JSONObject>())
     var turn by mutableStateOf("")
@@ -213,6 +228,8 @@ internal class CompanionModel(
         handle = ""
         terminalSnapshotReady = false
         writingTerminalDraft = false
+        stoppingTerminal = false
+        stopNeedsRefresh = false
         forgettableReceipt = ""
         callbacks.clear()
         launchRunning = false
@@ -569,6 +586,8 @@ internal class CompanionModel(
         terminalSize = 80 to 24
         terminalSnapshotReady = false
         writingTerminalDraft = false
+        stoppingTerminal = false
+        stopNeedsRefresh = false
     }
 
     fun canObserve(row: JSONObject): Boolean =
@@ -655,6 +674,48 @@ internal class CompanionModel(
         if (connected && control && handle.isNotEmpty() && !chat) {
             call("terminal:resize", handle, columns.coerceIn(20, 400), lines.coerceIn(3, 150))
         }
+    }
+
+    fun reviewStop() {
+        if (!canReviewStop) return
+        val session = selected ?: return
+        val id = session.optString("id")
+        val host = session.optString("hostId")
+        stopReview = SessionStopReview(handle, id, host, session.optString("title").ifBlank { id },
+            session.optString("hostName").ifBlank { host })
+    }
+
+    fun cancelStop() { stopReview = null }
+
+    fun confirmStop(review: SessionStopReview) {
+        if (stopReview !== review || !canReviewStop || handle != review.handle) return
+        stopReview = null
+        if (chat) {
+            submit("stop", JSONObject())
+            return
+        }
+
+        val version = view
+        val bound = supports("terminal:stop")
+        val args = if (bound) arrayOf(review.handle) else arrayOf(review.id, review.hostId)
+        fun isCurrent() = view == version && handle == review.handle
+        fun refreshRequired() {
+            stoppingTerminal = false
+            stopNeedsRefresh = true
+        }
+        stoppingTerminal = true
+        call(if (bound) "terminal:stop" else "stop", *args, onError = { refreshRequired() },
+            onNoReply = ::refreshRequired, failureIsCurrent = ::isCurrent) {
+            if (!isCurrent()) return@call
+            detach()
+            refresh()
+        }
+    }
+
+    fun refreshAfterStop() {
+        if (!stopNeedsRefresh) return
+        detach()
+        refresh()
     }
 
     fun sendTerminalDraft() {

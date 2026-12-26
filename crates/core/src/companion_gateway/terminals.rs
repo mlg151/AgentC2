@@ -58,7 +58,13 @@ pub(super) const RPCS: [&str; 11] = [
     "terminal:resize",
     "terminal:close",
 ];
-pub(super) const LIFECYCLE_RPCS: [&str; 4] = ["stop", "interrupt", "flash:decide", "image:upload"];
+pub(super) const LIFECYCLE_RPCS: [&str; 5] = [
+    "stop",
+    "terminal:stop",
+    "interrupt",
+    "flash:decide",
+    "image:upload",
+];
 pub(super) const LOOP_RPCS: [&str; 3] = ["loop:review", "loop:interrupt", "loop:reset"];
 const VIEWS_PER_SOCKET: usize = 4;
 
@@ -762,7 +768,10 @@ impl Terminals {
         request: &Request,
         authority: &DeviceAuthority,
     ) -> Result<Option<Value>, String> {
-        let operation = request.method.as_str();
+        let operation = match request.method.as_str() {
+            "terminal:stop" => "stop",
+            method => method,
+        };
         if matches!(operation, "flash:decide" | "image:upload") || LOOP_RPCS.contains(&operation) {
             return self
                 .tool_action(source, client_id, request, authority)
@@ -965,11 +974,13 @@ impl TerminalViews {
         request: &Request,
     ) -> Result<Option<Arc<LiveTerminal>>, &'static str> {
         let target = match (request.method.as_str(), request.args.as_slice()) {
-            ("image:upload", [Value::String(id), Value::String(_)]) => self
+            ("terminal:stop", [Value::String(id)])
+            | ("image:upload", [Value::String(id), Value::String(_)]) => self
                 .views
                 .iter()
                 .find(|(_, view)| view.id() == Some(id.as_str()))
                 .map(|(source, _)| source),
+            ("terminal:stop", _) => return Err("Invalid terminal stop request"),
             ("image:upload", _) => return Err("Invalid terminal image upload"),
             ("flash:decide", [decision]) => {
                 let host = decision["hostId"]
