@@ -31,6 +31,108 @@ class NativeScreenTest {
         }
     }
 
+    @Test fun loopBreakerRequiresControlledReviewAndTheExactFaultForActions() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val name = "hq-112233445566"
+        val faultId = "c".repeat(32)
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.selected = obj("key" to "qa/tmux:$name", "id" to name, "title" to "Test Claude", "hostId" to "qa",
+                "hostName" to "QA", "transport" to "terminal", "provider" to "claude", "managed" to true, "loopBreaker" to true)
+            model.handle = "qa-observer"
+            model.bootstrap = obj("capabilities" to JSONArray(listOf("loop:review", "loop:interrupt", "loop:reset")))
+            attachSocket(model)
+        }
+        fun tap(label: String) = compose.onNodeWithText(label).performScrollTo().performClick()
+        fun reply(method: String, result: Any) = compose.runOnIdle { wire.reply(model, method, result) }
+        fun confirm(label: String) {
+            tap(label)
+            compose.onNodeWithText("Confirm").performClick()
+        }
+        fun fault(status: String, host: String = "qa", result: String = "") = obj("id" to faultId,
+            "sessionKey" to "$host/tmux:$name", "label" to "Repeated tool failure", "count" to 3, "status" to status,
+            "detail" to "The same build command failed three times.", "at" to "2026-06-01T10:00:00Z", "result" to result)
+        compose.onNodeWithText("Tools").performClick()
+        compose.onNodeWithText("Review current fault").performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithText("Take control").performClick()
+        reply("terminal:take", obj("canControl" to true))
+        tap("Review current fault")
+        compose.onNodeWithText("the configured auto-interrupt", substring = true).assertExists()
+        compose.onNodeWithText("Cancel").performClick()
+        compose.runOnIdle { assertTrue(wire.sent.none { it.optString("method") == "loop:review" }) }
+        confirm("Review current fault")
+        compose.runOnIdle {
+            val args = wire.sent.single { it.optString("method") == "loop:review" }.getJSONArray("args")
+            assertEquals(listOf(name, "qa"), (0 until args.length()).map(args::getString))
+        }
+        reply("loop:review", fault("review", host = "build"))
+        compose.onNodeWithText("Interrupt reviewed pane").assertDoesNotExist()
+        confirm("Review current fault")
+        reply("loop:review", fault("review"))
+        compose.onNodeWithText("The same build command failed three times.").performScrollTo().assertExists()
+        tap("Interrupt reviewed pane")
+        compose.onNodeWithText("QA (qa) / $name", substring = true).assertExists()
+        capture("loop-breaker-review", requireNotNull(ShadowDialog.getLatestDialog().window))
+        compose.onNodeWithText("Cancel").performClick()
+        compose.runOnIdle { assertTrue(wire.sent.none { it.optString("method") == "loop:interrupt" }) }
+        confirm("Interrupt reviewed pane")
+        compose.runOnIdle {
+            val args = wire.sent.single { it.optString("method") == "loop:interrupt" }.getJSONArray("args")
+            assertEquals(listOf(name, "qa", faultId), (0 until args.length()).map(args::getString))
+        }
+        reply("loop:interrupt", fault("unknown", result = "Could not verify the interrupt outcome."))
+        compose.onNodeWithText("Could not verify the interrupt outcome.").performScrollTo().assertExists()
+        compose.onNodeWithText("Interrupt reviewed pane").assertIsNotEnabled()
+        compose.onNodeWithText("Reset reviewed fault").assertIsNotEnabled()
+        confirm("Review current fault")
+        reply("loop:review", fault("interrupted", result = "One scoped interrupt was accepted."))
+        confirm("Reset reviewed fault")
+        compose.runOnIdle {
+            val args = wire.sent.single { it.optString("method") == "loop:reset" }.getJSONArray("args")
+            assertEquals(listOf(name, "qa", faultId), (0 until args.length()).map(args::getString))
+        }
+        reply("loop:reset", org.json.JSONObject.NULL)
+        compose.onNodeWithText("Fault reset.").performScrollTo().assertExists()
+        compose.onNodeWithText("Reset reviewed fault").assertDoesNotExist()
+    }
+
+    @Test fun loopFaultQueueOpensTheRecordedHostWithoutTakingControl() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val name = "hq-112233445566"
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.tab = "Tools"
+            model.bootstrap = obj("capabilities" to JSONArray(listOf("loop:review", "loop:interrupt", "loop:reset")))
+            attachSocket(model)
+        }
+        compose.onNodeWithText("Faults").performScrollTo().performClick()
+        compose.runOnIdle {
+            val sessions = JSONArray(listOf("build" to "b", "qa" to "a").map { (host, marker) ->
+                obj("key" to "$host/tmux:$name", "id" to name, "hostId" to host, "hostName" to host,
+                    "transport" to "terminal", "provider" to "claude", "managed" to true,
+                    "canAttach" to true, "terminalGeneration" to marker.repeat(64))
+            })
+            val faults = JSONArray(listOf("qa", "offline").map { host ->
+                obj("id" to "d".repeat(32), "sessionKey" to "$host/tmux:$name", "label" to "Repeated failure",
+                    "count" to 2, "status" to "review", "detail" to "Check $host output")
+            })
+            wire.reply(model, "inventory", obj("sessions" to sessions, "faults" to faults))
+            assertTrue(wire.sent.none { it.optString("method") in listOf("terminal:open", "terminal:take", "loop:review") })
+        }
+        val list = compose.onNode(hasAnyAncestor(isDialog()) and hasScrollAction())
+        list.performScrollToNode(hasText("Observe offline/tmux:$name"))
+        compose.onNodeWithText("Observe offline/tmux:$name").assertIsNotEnabled()
+        list.performScrollToNode(hasText("Observe qa / $name"))
+        compose.onNodeWithText("Observe qa / $name").performClick()
+        compose.runOnIdle {
+            val args = wire.sent.single { it.optString("method") == "terminal:open" }.getJSONArray("args")
+            assertEquals(name, args.getString(0))
+            assertEquals("qa", args.getString(3))
+            assertEquals("a".repeat(64), args.getString(4))
+            assertTrue(wire.sent.none { it.optString("method").startsWith("loop:") || it.optString("method") == "terminal:take" })
+        }
+    }
+
     @Test fun flashQueueJumpsOnlyToTheRequestingHostAndTerminalGeneration() {
         val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
         val wire = compose.runOnIdle {

@@ -156,6 +156,7 @@ internal fun SessionTools(m: CompanionModel, row: JSONObject) {
         }
     }
     if (!m.chat && m.supports("flash:list")) TerminalFlashTraffic(m, row)
+    if (!m.chat && row.optBoolean("loopBreaker") && m.supports("loop:review")) TerminalLoopBreaker(m, row)
     if (!row.isNull("worktreeOperation") && listOf("sitrep:preview", "sitrep:launch", "sitrep:cancel").all(m::supports)) {
         key(handle) { Handoff(m, row) }
     }

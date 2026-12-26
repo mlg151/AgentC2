@@ -24,6 +24,8 @@ Open **Attention** and choose **Enable live alerts** to allow notifications and 
 
 From the main **Tools** tab, open **Flash Traffic** to review verified Claude permission requests, their hosts, requested actions and expiry times. Choose **Observe** on an available request to open its terminal without taking control. In the terminal, choose **Tools → Flash Traffic** to refresh pending requests for that host and terminal. Take control and confirm the exact request to approve it once or deny it. If the decision reply is lost, refresh Flash Traffic to check the outcome.
 
+Open **Faults** in the main **Tools** tab to find the terminal for a Loop Breaker fault. **Observe** opens the terminal in read-only mode. Take control and confirm **Review current fault** in the terminal's tools. The desktop applies the preset's auto-interrupt policy if review detects a new fault. Review the named target and fault evidence before confirming an interrupt or reset. When an interrupt's outcome is uncertain, inspect the terminal and refresh the fault before acting again.
+
 On a managed worktree choose **Send SitRep**, select the destination, and enter the objective and summary. A different host needs an absolute path to its primary checkout. Review the patch, destination and gated permissions before confirming. Run verification commands on the desktop. A changed, incompatible or truncated patch requires further review.
 
 After taking control of a terminal, choose **Tools → Resize** to fit it to the phone’s current terminal area. Observer views redraw when the controller changes the terminal size.

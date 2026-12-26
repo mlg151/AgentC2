@@ -584,7 +584,7 @@ private fun Tools(m: CompanionModel) {
     Action("Hosts & presets") { m.detail = m.bootstrap.optJSONObject("settings")?.toString(2).orEmpty() }
     Overwatch(m)
     HistorySearch(m)
-    Action("Faults") { m.detail = m.inventory.optJSONArray("faults")?.toString(2) ?: "No faults" }
+    FaultQueue(m)
     HistoryCleanupAction(m)
     OpOrders(m)
     FlashQueue(m)
