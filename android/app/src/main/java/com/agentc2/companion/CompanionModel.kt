@@ -48,6 +48,7 @@ internal class CompanionModel(
     var detail by mutableStateOf("")
     var review by mutableStateOf("")
     var reviewSection by mutableStateOf("Command Deck")
+    private var notificationReview by mutableStateOf("")
     var busy by mutableStateOf(false)
     var alert by mutableStateOf("")
     private var monitoredOrigin by mutableStateOf(keys.prefs.getString("monitor", null))
@@ -99,6 +100,7 @@ internal class CompanionModel(
     val inbox get() = (inventory.optJSONArray("attention") ?: bootstrap.optJSONArray("attention")).rows().filterNot { it.optBoolean("acknowledged") }
     val pending get() = commander.optJSONArray("directives").rows().filter { it.optString("state") == "pending" }
     val proposals get() = commander.optJSONArray("automations").rows().filter { it.optString("state") == "proposed" }
+    val checkingReviewAlert get() = tab == "CENTCOM" && alert.isNotEmpty()
     val draftKey get(): String {
         val key = address + "/" + current + "/" + selected?.optString("chatSessionId").orEmpty()
         val generation = (selected?.opt("terminalGeneration") as? String).orEmpty()
@@ -219,6 +221,7 @@ internal class CompanionModel(
         alert = ""
         review = ""
         reviewSection = "Command Deck"
+        notificationReview = ""
     }
 
     private fun forgetDesktop(origin: String) {
@@ -385,7 +388,7 @@ internal class CompanionModel(
                 refresh()
             }
             "state:updated", "session:pinned", "sessions:deleted" -> refresh()
-            "centcom:updated" -> updateCommander(value)
+            "centcom:updated" -> commander = value
             "terminal:data" -> if (value.optString("id") == handle && handle.isNotEmpty()) {
                 val next = value.optLong("sequence")
                 if (next == sequence + 1) {
@@ -456,21 +459,29 @@ internal class CompanionModel(
             }
         }
         if (supports("centcom:state")) call("centcom:state") { result ->
-            if (currentRefresh != refreshing) return@call
-            if (result is JSONObject) updateCommander(result)
+            if (currentRefresh != refreshing || result !is JSONObject) return@call
+            commander = result
+            if (checkingReviewAlert) resolveReviewAlert()
         }
     }
 
-    private fun updateCommander(state: JSONObject) {
-        commander = state
-        if (tab != "CENTCOM" || alert.isEmpty()) return
-        fun matches(record: JSONObject) =
-            record.optString("id") + ":" + record.optString("generation") == alert
+    private fun reviewIdentity(record: JSONObject): String? {
+        val id = (record.opt("id") as? String)?.takeIf(String::isNotBlank) ?: return null
+        val generation = (record.opt("generation") as? String)?.takeIf(String::isNotBlank) ?: return null
+        return "$id:$generation"
+    }
+
+    fun openedFromNotification(record: JSONObject, section: String) =
+        notificationReview.isNotEmpty() && section == reviewSection && reviewIdentity(record) == notificationReview
+
+    private fun resolveReviewAlert() {
+        fun matches(record: JSONObject) = reviewIdentity(record) == alert
         val directive = pending.singleOrNull(::matches)
         val proposal = proposals.singleOrNull(::matches)
         val target = listOfNotNull(directive, proposal).singleOrNull()
         review = target?.optString("id").orEmpty()
         reviewSection = if (target != null && proposal != null) "Automations" else "Directives"
+        notificationReview = if (target == null) "" else alert
         if (target == null) status = "Review changed or resolved. Check the current list."
         alert = ""
     }
@@ -492,11 +503,14 @@ internal class CompanionModel(
             status = "Pair with the desktop that sent this alert."
             return
         }
+        val reviewAlert = intent.getStringExtra("kind") == "review"
+        if (reviewAlert) status = ""
         if (switching) connect(target) else detach()
         review = ""
         reviewSection = "Command Deck"
+        notificationReview = ""
         alert = pendingAlert
-        tab = if (intent.getStringExtra("kind") == "review") "CENTCOM" else "Attention"
+        tab = if (reviewAlert) "CENTCOM" else "Attention"
         if (!switching) {
             if (connected) refresh() else if (foreground) enterForeground()
         }

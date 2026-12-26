@@ -133,7 +133,11 @@ private fun Companion(m: CompanionModel) {
             Action("Refresh", m.connected) { m.refresh() }
         }
         holder.SaveableStateProvider(m.address + "/" + m.tab) {
-            Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
+            val scroll = rememberScrollState()
+            LaunchedEffect(m.alert, m.review) {
+                if (m.tab == "CENTCOM" && (m.checkingReviewAlert || m.review.isNotEmpty())) scroll.scrollTo(0)
+            }
+            Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 when (m.tab) {
                     "Sessions" -> Roster(m)
@@ -483,12 +487,16 @@ private fun Commander(m: CompanionModel) {
     var prompt by rememberSaveable { mutableStateOf("") }
     var configurationDraft by rememberSaveable(m.address) { mutableStateOf<String?>(null) }
     var configurationBaseline by rememberSaveable(m.address) { mutableStateOf<String?>(null) }
+    if (m.checkingReviewAlert) {
+        Text("Checking the current CENTCOM review…")
+        return
+    }
     fun clearConfigurationDraft() {
         configurationDraft = null
         configurationBaseline = null
     }
     fun command(action: String, vararg args: Any) {
-        if (m.busy) return
+        if (!m.connected || m.busy) return
         m.busy = true
         m.call("centcom:$action", *args) {
             if (it is JSONObject) m.commander = it
@@ -588,34 +596,38 @@ private fun Commander(m: CompanionModel) {
         }
         else -> {
             val directives = section == "Directives"
+            val canDecide = m.connected && !m.busy && revision.isNotEmpty()
             val list = state.optJSONArray(if (directives) "directives" else "automations").rows()
             if (list.isEmpty()) Text("No $section")
-            list.sortedByDescending { it.optString("id") == m.review }.forEach { record ->
+            list.sortedByDescending { m.openedFromNotification(it, section) }.forEach { record ->
                 val id = record.optString("id")
                 val evidence = record.toString(2)
                 val stage = record.optString("state", record.optString("status"))
                 val input = record.optJSONObject("params")?.optJSONObject("input")
+                val targetKey = input?.optString("key").orEmpty()
                 val title = record.optString(if (directives) "summary" else "title").ifBlank {
                     record.optString("kind").ifBlank { "Review request" }
                 }
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (m.openedFromNotification(record, section)) Text("Opened from notification")
                         Text(stage, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                         Text(title, style = MaterialTheme.typography.titleMedium)
                         record.optString("rationale").takeIf(String::isNotBlank)?.let { Text(it) }
-                        if (input != null) {
-                            input.optString("key").takeIf(String::isNotBlank)?.let { Text(it) }
-                            input.optString("text").takeIf(String::isNotBlank)?.let { SelectionContainer { Text(it, fontFamily = FontFamily.Monospace) } }
+                        if (targetKey.isNotBlank()) Text(targetKey)
+                        input?.optString("text")?.takeIf(String::isNotBlank)?.let {
+                            SelectionContainer { Text(it, fontFamily = FontFamily.Monospace) }
                         }
                         var expanded by rememberSaveable(id, revision) { mutableStateOf(false) }
                         Action(if (expanded) "Hide evidence" else "Review evidence") { expanded = !expanded }
                         if (expanded) SelectionContainer { Text(evidence, fontFamily = FontFamily.Monospace) }
                         if (stage in listOf("pending", "proposed")) {
+                            val confirmation = listOf(title, targetKey, evidence).filter(String::isNotBlank).joinToString("\n\n")
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 val actions = if (directives) listOf("deny", "approve") else listOf("dismiss", "apply")
                                 actions.forEach { action ->
                                     key(revision, id, action) {
-                                        Confirm(action, evidence, !m.busy && revision.isNotEmpty()) {
+                                        Confirm(action, confirmation, canDecide) {
                                             command(if (directives) "decide-directive" else "apply-automation", id, action, revision)
                                         }
                                     }
@@ -629,7 +641,7 @@ private fun Commander(m: CompanionModel) {
                 val ids = JSONArray(m.pending.map { it.optString("id") })
                 listOf("approve", "deny").forEach { decision ->
                     key(revision, decision) {
-                        Confirm("$decision reviewed set", JSONArray(m.pending).toString(2), !m.busy) {
+                        Confirm("$decision reviewed set", JSONArray(m.pending).toString(2), canDecide) {
                             command("decide-all-directives", decision, ids, revision)
                         }
                     }

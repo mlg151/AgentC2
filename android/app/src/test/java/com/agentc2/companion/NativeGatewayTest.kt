@@ -227,16 +227,25 @@ class NativeGatewayTest {
                 val methods = LinkedBlockingQueue<String>()
                 server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                     override fun onOpen(webSocket: WebSocket, response: Response) {
-                        webSocket.send(obj("event" to "connected").toString())
+                        webSocket.send(obj("event" to "connected", "value" to obj(
+                            "capabilities" to org.json.JSONArray().put("centcom:state")
+                        )).toString())
                         webSocket.send(obj("event" to "centcom:updated", "value" to obj(
                             "directives" to org.json.JSONArray().put(obj(
-                                "id" to "review-1", "generation" to "g1", "state" to "pending"
+                                "id" to "review-1", "generation" to "old", "state" to "pending"
                             ))
                         )).toString())
                     }
 
                     override fun onMessage(webSocket: WebSocket, text: String) {
-                        methods.add(JSONObject(text).getString("method"))
+                        val request = JSONObject(text)
+                        val method = request.getString("method")
+                        methods.add(method)
+                        if (method == "centcom:state") webSocket.send(obj("id" to request.getString("id"),
+                            "result" to obj("directives" to org.json.JSONArray().put(obj(
+                                "id" to "review-1", "generation" to "g1", "state" to "pending"
+                            )))
+                        ).toString())
                     }
                 }))
                 model.route(intent())
@@ -247,6 +256,7 @@ class NativeGatewayTest {
                 assertTrue(previous.sent.isEmpty())
                 assertEquals("state", methods.poll(5, TimeUnit.SECONDS))
                 assertEquals("inventory", methods.poll(5, TimeUnit.SECONDS))
+                assertEquals("centcom:state", methods.poll(5, TimeUnit.SECONDS))
                 assertNull(methods.poll(100, TimeUnit.MILLISECONDS))
             } finally {
                 model.leaveForeground()

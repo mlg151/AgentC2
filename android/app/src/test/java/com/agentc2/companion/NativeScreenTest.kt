@@ -1417,12 +1417,15 @@ class NativeScreenTest {
             "status" to "idle", "automations" to JSONArray().put(
             obj("id" to "event-1", "generation" to "a", "state" to "proposed", "title" to "Schedule daily report",
                 "rationale" to "Send the build status to the morning shift.")))
-        compose.runOnIdle {
+        val wire = compose.runOnIdle {
             model.paired = true
             model.bootstrap = obj("capabilities" to JSONArray(listOf("centcom:state")))
             model.tab = "CENTCOM"
             model.alert = "event-1:a"
-            model.receive(obj("event" to "centcom:updated", "value" to state))
+            attachSocket(model).also { socket ->
+                model.refresh()
+                socket.reply(model, "centcom:state", state)
+            }
         }
         compose.onNodeWithText("apply").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("Schedule daily report").assertIsDisplayed()
@@ -1434,11 +1437,71 @@ class NativeScreenTest {
         compose.onNodeWithText("Confirm").assertIsDisplayed()
         compose.runOnIdle {
             model.alert = "event-1:old"
-            model.receive(obj("event" to "centcom:updated", "value" to obj("revision" to "revision-b",
-                "automations" to state.getJSONArray("automations"))))
+            model.refresh()
+            wire.reply(model, "centcom:state", obj("revision" to "revision-b",
+                "automations" to state.getJSONArray("automations")))
         }
         compose.onNodeWithText("Confirm").assertDoesNotExist()
         compose.onNodeWithText("Review changed or resolved. Check the current list.").assertExists()
+    }
+
+    @Test fun reviewNotificationWaitsForReadbackAndBindsTheDecisionToTheExactHost() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val name = "hq-123456789abc"
+        fun directive(id: String, host: String, generation: String) = obj("id" to id, "state" to "pending",
+            "generation" to generation, "summary" to "Check the $host build",
+            "params" to obj("input" to obj("key" to "$host/tmux:$name", "text" to "npm test")))
+        val other = directive("one", "build", "build-generation")
+        val before = obj("revision" to "old-revision", "config" to obj("authority" to "gated"),
+            "directives" to JSONArray(listOf(other, directive("two", "qa", "qa-old"))))
+        val fresh = obj("revision" to "verified-revision", "config" to obj("authority" to "gated"),
+            "directives" to JSONArray(listOf(other, directive("two", "qa", "qa-current"))))
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.tab = "CENTCOM"
+            model.bootstrap = obj("capabilities" to JSONArray().put("centcom:state"))
+            model.commander = before
+            attachSocket(model).also {
+                model.keys.prefs.edit().putStringSet("origins", setOf(model.address)).apply()
+            }
+        }
+        fun tapNotification(generation: String) = compose.runOnIdle {
+            model.route(android.content.Intent().putExtra("origin", model.address)
+                .putExtra("alert", "two:$generation").putExtra("kind", "review"))
+            model.receive(obj("event" to "centcom:updated", "value" to before))
+        }
+
+        compose.onNodeWithText("Directives").performClick()
+        compose.onAllNodesWithText("approve").assertCountEquals(2)
+        tapNotification("qa-old")
+        compose.onNodeWithText("Checking the current CENTCOM review…").assertIsDisplayed()
+        compose.onAllNodesWithText("approve").assertCountEquals(0)
+        compose.runOnIdle { wire.reply(model, "centcom:state", fresh) }
+        compose.onNodeWithText("Review changed or resolved. Check the current list.").assertExists()
+        compose.onNodeWithText("Opened from notification").assertDoesNotExist()
+
+        tapNotification("qa-current")
+        compose.onNodeWithText("Checking the current CENTCOM review…").assertIsDisplayed()
+        compose.runOnIdle { wire.reply(model, "centcom:state", fresh) }
+        compose.onNodeWithText("Opened from notification").assertIsDisplayed()
+        compose.onNodeWithText("Check the qa build").assertIsDisplayed()
+        capture("centcom-notification-review")
+        val approve = compose.onAllNodesWithText("approve").onFirst()
+        approve.performScrollTo().performClick()
+        val dialog = compose.onNode(isDialog())
+        dialog.assertExists()
+        compose.onNode(hasAnyAncestor(isDialog()) and hasText("qa/tmux:$name", substring = true)).assertExists()
+        compose.onNode(hasAnyAncestor(isDialog()) and hasText("build/tmux:$name", substring = true)).assertDoesNotExist()
+        compose.onNodeWithText("Cancel").performClick()
+        compose.runOnIdle { assertTrue(wire.sent.all { it.getString("method") in listOf("state", "inventory") }) }
+        approve.performClick()
+        compose.onNodeWithText("Confirm").performClick()
+        compose.runOnIdle {
+            val writes = wire.sent.filter { it.getString("method") == "centcom:decide-directive" }
+            assertEquals(1, writes.size)
+            assertEquals(JSONArray(listOf("two", "approve", "verified-revision")).toString(), writes.single().getJSONArray("args").toString())
+            assertTrue(wire.sent.none { it.getString("method") in listOf("terminal:open", "terminal:take", "attention:ack") })
+        }
     }
 
     @Test fun opensReviewsWithoutTakingControlOrSendingDecisions() {
@@ -1460,6 +1523,7 @@ class NativeScreenTest {
                     "summary" to "Run the release checks", "rationale" to "Verify the candidate before review.",
                     "params" to obj("operation" to "unit.send", "input" to obj("key" to "build/tmux:alpha", "text" to "npm test")))))
             model.paired = true
+            attachSocket(model)
         }
         compose.onAllNodesWithText("alpha").assertCountEquals(2)
         capture("sessions")
