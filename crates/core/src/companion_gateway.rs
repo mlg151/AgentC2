@@ -209,7 +209,7 @@ fn seed_attention(items: &[Item], host_id: &str) -> Value {
             .filter_map(|item| {
                 let (host_id,name)=item.session.split_once("/tmux:").unwrap_or((host_id,item.session.as_str()));
                 if host_id.is_empty() || name.is_empty() {return None;}
-                let id=if item.id.is_empty() { format!("legacy:{}", item.signature) } else { item.id.clone() };
+                let id=item.inbox_id();
                 let key=format!("{host_id}/tmux:{name}");
                 let mut entry = json!({
                     "generation":crate::centcom::fingerprint(&json!([id,key,item.signature,item.at])),

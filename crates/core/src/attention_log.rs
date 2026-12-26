@@ -112,6 +112,18 @@ pub struct Item {
     pub session_identity: Option<SessionIdentity>,
 }
 
+impl Item {
+    pub(crate) fn inbox_id(&self) -> String {
+        if !self.id.is_empty() {
+            return self.id.clone();
+        }
+        // Older rows have no persisted id. Scope their public identity to the
+        // original session without exposing the stored signature.
+        let identity = serde_json::json!([self.session, self.signature, self.at]);
+        format!("legacy-v1:{}", crate::centcom::fingerprint(&identity))
+    }
+}
+
 /// A session's replay resume point: the newest event id reduced, plus the
 /// newest event time seen, as the deployed `attentionCursors` entry.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -350,7 +362,7 @@ impl AttentionLog {
     /// Acknowledge inbox items by their stable ids — the phone's `acknowledge`
     /// vocabulary. Each matched item is flagged and its signature recorded, so
     /// replay never raises it again even after the item leaves the capped
-    /// inbox. Returns how many items matched; unknown ids are not errors, as
+    /// inbox. Returns the matched ids; unknown ids are not errors, as
     /// the deployed `acknowledge` is idempotent.
     pub fn acknowledge_item_ids(&self, ids: &[String]) -> io::Result<Vec<String>> {
         for id in ids {
@@ -364,16 +376,27 @@ impl AttentionLog {
         self.transaction(|state| {
             let at = now_iso_millis();
             let mut matched = Vec::new();
+            let mut by_id = BTreeMap::new();
+            for (index, item) in state.items.iter().enumerate() {
+                by_id.entry(item.inbox_id()).or_insert(index);
+            }
             for id in ids {
-                let target = state
-                    .items
-                    .iter()
-                    .find(|item| &item.id == id)
-                    .map(|item| (item.session.clone(), item.signature.clone()));
-                if let Some((session, signature)) = target {
-                    if let Some(item) = state.items.iter_mut().find(|item| &item.id == id) {
-                        item.acknowledged = true;
-                    }
+                let index = by_id.get(id).copied().or_else(|| {
+                    // A previously displayed legacy id is usable only when
+                    // it identifies a single row across all hosts.
+                    let signature = id.strip_prefix("legacy:")?;
+                    let mut candidates = state
+                        .items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, item)| item.id.is_empty() && item.signature == signature);
+                    let (index, _) = candidates.next()?;
+                    candidates.next().is_none().then_some(index)
+                });
+                if let Some(index) = index {
+                    let item = &mut state.items[index];
+                    item.acknowledged = true;
+                    let (session, signature) = (item.session.clone(), item.signature.clone());
                     record_acknowledgement(state, &session, &signature, &at);
                     matched.push(id.clone());
                 }

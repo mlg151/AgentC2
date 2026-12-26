@@ -3247,6 +3247,135 @@ async fn alerts_require_pairing_and_are_strictly_receive_only() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn legacy_alert_ids_hide_signatures_and_acknowledge_the_reviewed_host() {
+    use agentc2_core::attention_log::{AttentionLog, FILE};
+    use std::{io::Write, os::unix::fs::OpenOptionsExt, time::Duration};
+
+    let directory = private_attention_dir();
+    // The deployed v1 reader accepted persisted items without an id.
+    let items = [
+        ("alpha", "hook:shared"),
+        ("beta", "hook:shared"),
+        ("gamma", "hook:unique"),
+    ]
+    .map(|(host, signature)| {
+        json!({
+            "session":format!("{host}/tmux:hq-aaaaaaaaaaaa"), "signature":signature,
+            "kind":"completed", "confidence":"confirmed", "detail":"Private fixture output",
+            "at":"2026-01-01T00:00:00Z"
+        })
+    });
+    std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(directory.path().join(FILE))
+        .unwrap()
+        .write_all(&to_vec(&json!({"acknowledged":{}, "items":items})).unwrap())
+        .unwrap();
+
+    let log = Arc::new(AttentionLog::open(directory.path()).unwrap());
+    let (access, cookie) = access_fixture();
+    let (addr, task) = start_listener(access, Some(log.clone())).await;
+    let server = Fixture { addr, cookie, task };
+    let mut request = format!("ws://{addr}/api/v1/alerts")
+        .into_client_request()
+        .unwrap();
+    for (key, value) in [
+        ("host", HOST),
+        ("origin", ORIGIN),
+        ("cookie", server.cookie.as_str()),
+    ] {
+        request.headers_mut().insert(key, value.parse().unwrap());
+    }
+    let (mut stream, _) = connect_async(request.clone()).await.unwrap();
+    let snapshot = message(&mut stream).await;
+    assert_eq!(snapshot["items"].as_array().unwrap().len(), 3);
+    for private in ["hook:shared", "hook:unique", "Private fixture output"] {
+        assert!(
+            !snapshot.to_string().contains(private),
+            "legacy alert leaked a stored field"
+        );
+    }
+    let (gamma, beta, alpha) = (
+        &snapshot["items"][0],
+        &snapshot["items"][1],
+        &snapshot["items"][2],
+    );
+    assert_eq!(alpha["target"], "alpha/tmux:hq-aaaaaaaaaaaa");
+    assert_eq!(beta["target"], "beta/tmux:hq-aaaaaaaaaaaa");
+    assert_ne!(alpha["id"], beta["id"]);
+
+    let mut control = server.ws(Some(ORIGIN), Some(&server.cookie)).await.unwrap();
+    assert_eq!(message(&mut control).await["event"], "connected");
+    let inventory = rpc(
+        &mut control,
+        json!({"id":"inventory", "method":"inventory", "args":[]}),
+    )
+    .await;
+    assert_eq!(inventory["result"]["attention"][0]["id"], alpha["id"]);
+    assert_eq!(
+        inventory["result"]["attention"][0]["generation"],
+        alpha["generation"]
+    );
+
+    let ambiguous = rpc(
+        &mut control,
+        json!({"id":"ambiguous", "method":"acknowledge", "args":["legacy:hook:shared"]}),
+    )
+    .await;
+    assert!(ambiguous["error"].is_null());
+    assert!(
+        log.load()
+            .unwrap()
+            .items
+            .iter()
+            .all(|item| !item.acknowledged)
+    );
+    let exact = rpc(
+        &mut control,
+        json!({"id":"exact", "method":"acknowledge", "args":[alpha["id"]]}),
+    )
+    .await;
+    assert!(exact["error"].is_null());
+    let update = tokio::time::timeout(Duration::from_secs(3), message(&mut stream))
+        .await
+        .unwrap();
+    assert_eq!(update["items"], json!([gamma, beta]));
+
+    let old = rpc(
+        &mut control,
+        json!({"id":"old", "method":"acknowledge", "args":["legacy:hook:unique"]}),
+    )
+    .await;
+    assert!(old["error"].is_null());
+    drop(stream);
+    let (mut stream, _) = connect_async(request).await.unwrap();
+    assert_eq!(message(&mut stream).await["items"], json!([beta]));
+    let state = log.load().unwrap();
+    assert_eq!(
+        state
+            .items
+            .iter()
+            .map(|item| item.acknowledged)
+            .collect::<Vec<_>>(),
+        [true, false, true]
+    );
+    assert!(state.items.iter().all(|item| item.id.is_empty()));
+    assert!(
+        state
+            .acknowledged
+            .contains_key("alpha/tmux:hq-aaaaaaaaaaaa")
+    );
+    assert!(
+        state
+            .acknowledged
+            .contains_key("gamma/tmux:hq-aaaaaaaaaaaa")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn alerts_recover_without_a_control_socket_and_stop_on_logout() {
     let directory = private_attention_dir();
     let log = Arc::new(agentc2_core::attention_log::AttentionLog::open(directory.path()).unwrap());
