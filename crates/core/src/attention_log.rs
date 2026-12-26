@@ -50,7 +50,7 @@ const MAX_CURSORS: usize = 512;
 /// The canonical empty state, seeded when the file is first created.
 const EMPTY_STATE: &[u8] = b"{\"acknowledged\":{},\"items\":[],\"cursors\":{}}";
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AttentionState {
     /// Session key to the set of signatures the user has acknowledged.
     #[serde(default)]
@@ -74,6 +74,17 @@ pub struct Record {
 /// fields only — never message text — and it serialises exactly as the
 /// renderer's `AttentionItem` parses it.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(
+    tag = "transport",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
+pub enum SessionIdentity {
+    Terminal { terminal_generation: String },
+    Chat { chat_session_id: String },
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Item {
     /// Stable item identity, as the deployed store's `crypto.randomUUID()`
@@ -95,6 +106,22 @@ pub struct Item {
     /// The provider that raised the signal, when the hook log names one.
     #[serde(default)]
     pub provider: String,
+    /// The live session observed when the signal was recorded. Legacy rows
+    /// stay unbound, since their original target cannot be verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_identity: Option<SessionIdentity>,
+}
+
+impl Item {
+    pub(crate) fn inbox_id(&self) -> String {
+        if !self.id.is_empty() {
+            return self.id.clone();
+        }
+        // Older rows have no persisted id. Scope their public identity to the
+        // original session without exposing the stored signature.
+        let identity = serde_json::json!([self.session, self.signature, self.at]);
+        format!("legacy-v1:{}", crate::centcom::fingerprint(&identity))
+    }
 }
 
 /// A session's replay resume point: the newest event id reduced, plus the
@@ -295,10 +322,14 @@ impl AttentionLog {
         apply: impl FnOnce(&mut AttentionState) -> Result<T, io::Error>,
     ) -> Result<T, io::Error> {
         let _guard = self.locked()?;
-        let mut state = read_state(&self.directory)?;
+        let previous = read_state(&self.directory)?;
+        let mut state = previous.clone();
         let result = apply(&mut state)?;
         bound(&mut state);
-        write_state(&self.directory, &state)?;
+        // Unattended inventory may observe the same snapshot for hours.
+        if state != previous {
+            write_state(&self.directory, &state)?;
+        }
         Ok(result)
     }
 
@@ -331,7 +362,7 @@ impl AttentionLog {
     /// Acknowledge inbox items by their stable ids — the phone's `acknowledge`
     /// vocabulary. Each matched item is flagged and its signature recorded, so
     /// replay never raises it again even after the item leaves the capped
-    /// inbox. Returns how many items matched; unknown ids are not errors, as
+    /// inbox. Returns the matched ids; unknown ids are not errors, as
     /// the deployed `acknowledge` is idempotent.
     pub fn acknowledge_item_ids(&self, ids: &[String]) -> io::Result<Vec<String>> {
         for id in ids {
@@ -345,16 +376,27 @@ impl AttentionLog {
         self.transaction(|state| {
             let at = now_iso_millis();
             let mut matched = Vec::new();
+            let mut by_id = BTreeMap::new();
+            for (index, item) in state.items.iter().enumerate() {
+                by_id.entry(item.inbox_id()).or_insert(index);
+            }
             for id in ids {
-                let target = state
-                    .items
-                    .iter()
-                    .find(|item| &item.id == id)
-                    .map(|item| (item.session.clone(), item.signature.clone()));
-                if let Some((session, signature)) = target {
-                    if let Some(item) = state.items.iter_mut().find(|item| &item.id == id) {
-                        item.acknowledged = true;
-                    }
+                let index = by_id.get(id).copied().or_else(|| {
+                    // A previously displayed legacy id is usable only when
+                    // it identifies a single row across all hosts.
+                    let signature = id.strip_prefix("legacy:")?;
+                    let mut candidates = state
+                        .items
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, item)| item.id.is_empty() && item.signature == signature);
+                    let (index, _) = candidates.next()?;
+                    candidates.next().is_none().then_some(index)
+                });
+                if let Some(index) = index {
+                    let item = &mut state.items[index];
+                    item.acknowledged = true;
+                    let (session, signature) = (item.session.clone(), item.signature.clone());
                     record_acknowledgement(state, &session, &signature, &at);
                     matched.push(id.clone());
                 }
@@ -486,6 +528,7 @@ pub fn replay(state: &mut AttentionState, session: &str, events: &[HookEvent]) -
             acknowledged: false,
             request_id: candidate.request_id,
             provider: candidate.provider.clone().unwrap_or_default(),
+            session_identity: None,
         });
     }
     // The deployed cursor advance: the newest retained event id, with the
@@ -769,8 +812,13 @@ mod tests {
             .unwrap();
         let before = std::fs::read(directory.path().join(FILE)).unwrap();
         set_write_fault(1);
+        let unchanged = log.transaction(|_| Ok(()));
         let error = log.acknowledge("s", "hook:new", "2026-01-01T00:00:01.000Z");
         set_write_fault(0);
+        assert!(
+            unchanged.is_ok(),
+            "idle monitoring should not replace the log"
+        );
         assert!(
             error.is_err(),
             "the interrupted write must fail, not half-land"

@@ -2,7 +2,7 @@
 
 ## CI and artifacts
 
-The Desktop CI and releases workflow tests the Rust workspace, Python workers, companion and Android client. Linux package tests run in terminal, workspace and companion shards. Windows NSIS and Linux Debian and AppImage installers use Rust v0.5.1 as the upgrade baseline. The manual macOS candidate job uses the same release. Installer checks verify checksums before running downloaded packages. See [test coverage](testing-coverage.md) for the six required coverage shards.
+The Desktop CI and releases workflow tests the Rust workspace, Python workers, companion and Android client. Linux package tests run in terminal, workspace and companion shards. Windows NSIS, Linux Debian and AppImage, and macOS candidate checks use Rust v0.5.1 as the upgrade baseline. The release gate also requires a universal DMG runtime check on Apple Silicon and Intel. The Intel runner mounts the same checksum-verified artifact built by the Apple Silicon runner. Installer checks verify checksums before running downloaded packages. See [test coverage](testing-coverage.md) for the six required coverage shards.
 
 ## Automatic versions
 
@@ -12,7 +12,13 @@ The workflow runs code from the trusted base revision, never from the PR. It ski
 
 ## Publication
 
+For v1.0.0, complete the [release review](v1-review.md) before tagging. The publisher checks all 30 reviewed issue numbers before creating a draft and again before publishing. A missing or open issue, an unexpected pull request, or a failed API read blocks publication. This check has no authority to close an issue. The separate Quality gate still applies.
+
 Merging to main runs the full build. A matching version tag at a commit on main runs the signed release workflow. **Publish verified release** requires the Quality gate. Existing tags are immutable.
+
+Fresh workspace files request the native Rust onboarding checks; existing v1 files are treated as already configured. Discovery reads SSH configuration, and verification uses bounded, read-only probes without starting sessions or providers. Saving settings or completing the wizard persists the completion flag without changing the workspace layout.
+
+When `LINUX_GPG_PRIVATE_KEY` and optionally `LINUX_GPG_KEY_PASSWORD` are configured on protected release pushes, the native Linux candidate job creates detached `.asc` publisher signatures for the AppImage and DEB. The publishing job verifies both signatures against the exported `LINUX_PUBLISHER_KEY.gpg` before creating a release draft. These are separate from the Tauri `.sig` update signatures. The signing subprocess receives neither secret as an environment variable.
 
 ## Rust upgrade rehearsals
 
@@ -65,7 +71,7 @@ After the cutover criteria pass, push the matching version tag from `main`. The 
 
 The workflow builds with `--features preview,signed-updater` and sets `bundle.createUpdaterArtifacts` to `true`. Tauri embeds the public key and signs each updater package together with its version. The publisher verifies every signature and signed version before generating the feeds. Use the `signed_rehearsal` dispatch input to test native signing and staging with one disposable key per runner. Use the packaged application for upgrade checks. A source binary may lack the installer metadata that selects the correct download.
 
-Stage the AppImage, DEB, NSIS, and both macOS `.app.tar.gz` archives with their matching `.sig` files. Keep both DMGs, both ZIPs, the Android APK, and the platform signing reports in the same release directory. Run `node scripts/prepare-release.cjs release-assets` to generate `latest.json` and `SHA256SUMS.txt`. The Rust feed uses the installer-specific targets.
+Stage the AppImage, DEB, NSIS, and both macOS `.app.tar.gz` archives with their matching `.sig` files. Keep the Intel, Apple Silicon and universal DMGs, both ZIPs, the Android APK, and the platform signing reports in the same release directory. Run `node scripts/prepare-release.cjs release-assets` to generate `latest.json` and `SHA256SUMS.txt`. The Rust feed uses the installer-specific targets.
 
 In the Rust desktop, **Updates** checks the repository’s latest published release. **Download update** verifies the signed package and its announced version, and **Restart and install** applies the package. Windows publisher signing and macOS Developer ID signing and notarization are separate from the Tauri update signature. [Tauri updater documentation](https://v2.tauri.app/plugin/updater/)
 

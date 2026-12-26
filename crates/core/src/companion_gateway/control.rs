@@ -51,6 +51,8 @@ impl RevocationRegistry {
 }
 
 pub struct RemoteControl {
+    pub(super) commander: OnceLock<Arc<dyn super::Commander>>,
+    pub(super) reviews: Mutex<Vec<Value>>,
     pub(super) oporders: OnceLock<Arc<oporders::Handler>>,
     store: Arc<RemoteAccessStore>,
     invitation_dir: PathBuf,
@@ -85,6 +87,8 @@ impl RemoteControl {
     ) -> Self {
         let claim_pending = store.access().enabled();
         Self {
+            commander: OnceLock::new(),
+            reviews: Mutex::default(),
             oporders: OnceLock::new(),
             store,
             invitation_dir,

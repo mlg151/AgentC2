@@ -1,12 +1,14 @@
 # AgentC2 Rust preview
 
-This is a working port of the deployed Electron application's core surface to Rust, Tauri, and Leptos, kept intentionally separate from production. It is not a drop-in replacement yet: Electron stays until the gaps listed under Status are closed, and the preview never touches a live journal or a running worker in place.
+For the current cutover status, remaining device checks and rollback steps, see [v1.0.0 review](v1-review.md). The progress entries below describe individual stages of the port.
+
+The Rust, Tauri and Leptos preview was used to port the deployed Electron application. The preview remains available for isolated development. Production-identity Rust packages have their own installer, upgrade and rollback checks.
 
 The Tauri preview uses the separate `com.agentc2.rust-preview` application identifier. Default startup does not open the Electron workspace, publish updates, or discover sessions. On Linux install `pkg-config` and `libwebkit2gtk-4.1-dev`; Cargo uses the repository's pinned toolchain.
 
-### CI platform deferral
+### Platform checks
 
-The required Quality gate uses Windows and Linux desktop runners. The `macos_candidate` dispatch input tests installers with the production app identity on Windows, Intel macOS, and Apple Silicon. These rehearsals retain their NSIS, DMG, and ZIP packages and native runtime evidence alongside the workflow run.
+The coverage gate uses Windows and Linux desktop runners. The v1.0.0 Quality gate additionally requires native Intel and Apple Silicon packages and a universal DMG runtime check on both architectures. The `macos_candidate` dispatch input can run candidate packaging checks separately. The workflow retains the installers and native runtime evidence alongside the run.
 
 ### Opt in to the deployed companion lifecycle
 

@@ -343,6 +343,40 @@ fn reconcile(
     }
 }
 
+/// Validate the UUID shape used by persisted queue entries and v1 commands.
+pub fn valid_command_id(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+            }
+        })
+}
+
+/// Match the v1 text boundary for persisted prompt entries. Rust strings are
+/// UTF-8, so the UTF-16 surrogate check also documents the wire invariant.
+pub fn valid_prompt_text(value: &str) -> bool {
+    if value.trim().is_empty() || value.encode_utf16().count() > 200_000 || value.contains('\0') {
+        return false;
+    }
+    let mut units = value.encode_utf16();
+    while let Some(unit) = units.next() {
+        if (0xD800..=0xDBFF).contains(&unit) {
+            if !units
+                .next()
+                .is_some_and(|next| (0xDC00..=0xDFFF).contains(&next))
+            {
+                return false;
+            }
+        } else if (0xDC00..=0xDFFF).contains(&unit) {
+            return false;
+        }
+    }
+    true
+}
+
 /// A fresh v4 command ID. The gateway validates the UUID shape before
 /// dispatch, so every action carries a protocol-shaped ID from birth.
 pub fn new_command_id() -> String {
@@ -500,6 +534,284 @@ pub fn pending_commands(page: &Value) -> Vec<Value> {
         .as_array()
         .cloned()
         .unwrap_or_default()
+}
+
+/// Merge unresolved receipts without treating page absence as settlement.
+pub fn merge_pending_commands(current: &mut Vec<Value>, page: &Value) {
+    for command in pending_commands(page) {
+        if !matches!(
+            command["state"].as_str(),
+            Some("accepted") | Some("dispatching") | Some("unknown")
+        ) {
+            continue;
+        }
+        let command_id = command["commandId"].as_str().unwrap_or_default().to_owned();
+        if let Some(existing) = current
+            .iter_mut()
+            .find(|existing| existing["commandId"].as_str() == Some(command_id.as_str()))
+        {
+            // Journal pages are not a retry authorization. Once unknown, an
+            // accepted/dispatching page must not make the action retryable.
+            if existing["state"].as_str() != Some("unknown") {
+                *existing = command;
+            }
+        } else {
+            current.push(command);
+        }
+    }
+}
+
+/// One locally persisted prompt awaiting a later idle turn.
+pub fn queued_prompt(command_id: &str, text: &str) -> Value {
+    json!({"commandId": command_id, "text": text, "status": "queued"})
+}
+
+/// The existing v1 send command; queueing never introduces a new wire operation.
+pub fn prompt_command(session_id: &str, entry: &Value) -> Value {
+    send_command(
+        entry["commandId"].as_str().unwrap_or_default(),
+        session_id,
+        entry["text"].as_str().unwrap_or_default(),
+    )
+}
+
+pub fn can_move_prompt(queue: &[Value], from: usize, to: usize) -> bool {
+    from != to
+        && queue
+            .get(from.min(to)..=from.max(to))
+            .is_some_and(|range| range.iter().all(|entry| entry["status"] == "queued"))
+}
+
+pub fn move_prompt(queue: &mut Vec<Value>, from: usize, to: usize) -> bool {
+    if !can_move_prompt(queue, from, to) {
+        return false;
+    }
+    let entry = queue.remove(from);
+    queue.insert(to, entry);
+    true
+}
+
+pub fn cancel_prompt(queue: &mut Vec<Value>, command_id: &str, _review_confirmed: bool) -> bool {
+    let mut matches = queue
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry["commandId"].as_str() == Some(command_id));
+    let Some((index, entry)) = matches.next() else {
+        return false;
+    };
+    if matches.next().is_some() {
+        return false;
+    }
+    if entry["status"].as_str() != Some("queued") {
+        return false;
+    }
+    queue.remove(index);
+    true
+}
+
+/// Remove one duplicate only after the caller's explicit confirmation.
+pub fn cancel_prompt_at(
+    queue: &mut Vec<Value>,
+    index: usize,
+    command_id: &str,
+    review_confirmed: bool,
+) -> bool {
+    let Some(entry) = queue.get(index) else {
+        return false;
+    };
+    if entry["commandId"].as_str() != Some(command_id)
+        || entry["status"].as_str() == Some("dispatching")
+        || queue
+            .iter()
+            .filter(|entry| entry["commandId"].as_str() == Some(command_id))
+            .count()
+            < 2
+        || (entry["status"].as_str() == Some("review") && !review_confirmed)
+    {
+        return false;
+    }
+    queue.remove(index);
+    for entry in queue.iter_mut() {
+        if entry["commandId"].as_str() == Some(command_id) {
+            entry["status"] = json!("review");
+        }
+    }
+    true
+}
+
+/// Cancel a review entry only when no receipt recovery state owns its command.
+/// The caller supplies that state explicitly so a known uncertain send stays
+/// fenced even after a reload or a failed receipt readback.
+pub fn cancel_orphaned_prompt(
+    queue: &mut Vec<Value>,
+    command_id: &str,
+    review_confirmed: bool,
+    recovery_pending: bool,
+) -> bool {
+    if !review_confirmed || recovery_pending || queue_has_duplicate_ids(queue) {
+        return false;
+    }
+    let mut matches = queue
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry["commandId"].as_str() == Some(command_id));
+    let Some((index, entry)) = matches.next() else {
+        return false;
+    };
+    if matches.next().is_some() || entry["status"].as_str() != Some("review") {
+        return false;
+    }
+    queue.remove(index);
+    true
+}
+
+/// Duplicate IDs quarantine the queue until a confirmed per-entry resolution.
+pub fn queue_has_duplicate_ids(queue: &[Value]) -> bool {
+    let mut ids = HashMap::new();
+    queue.iter().any(|entry| {
+        let Some(id) = entry["commandId"].as_str() else {
+            return false;
+        };
+        ids.insert(id, ()).is_some()
+    })
+}
+
+pub fn valid_queue_entry(entry: &Value) -> bool {
+    entry["commandId"].as_str().is_some_and(valid_command_id)
+        && entry["text"].as_str().is_some_and(valid_prompt_text)
+        && matches!(
+            entry["status"].as_str(),
+            Some("queued" | "dispatching" | "review")
+        )
+}
+
+/// Malformed rows must survive even an explicit duplicate resolution.
+pub fn raw_queue_save_blocked(queue: Result<Value, ()>, resolve_duplicates: bool) -> bool {
+    let Ok(queue) = queue else {
+        return true;
+    };
+    queue.as_array().is_none_or(|entries| {
+        entries.iter().any(|entry| !valid_queue_entry(entry))
+            || (!resolve_duplicates && queue_has_duplicate_ids(entries))
+    })
+}
+
+/// Only the oldest ready entry dispatches, and only after the session is idle.
+pub fn next_queued_prompt(queue: &[Value], session_state: &str) -> Option<Value> {
+    if queue_has_duplicate_ids(queue) {
+        return None;
+    }
+    let entry = queue.first()?;
+    (session_state == "idle"
+        && queue
+            .iter()
+            .all(|entry| entry["status"].as_str() == Some("queued")))
+    .then(|| entry.clone())
+}
+
+/// Retry and first dispatch use the same review/FIFO fence in every state.
+pub fn queue_blocked(queue: &[Value], command_id: &str, session_state: &str) -> bool {
+    session_state != "idle"
+        || queue_has_duplicate_ids(queue)
+        || queue.first().is_some_and(|entry| {
+            entry["commandId"].as_str() != Some(command_id)
+                || queue
+                    .iter()
+                    .any(|entry| entry["status"].as_str() != Some("queued"))
+        })
+}
+
+/// Only an explicit terminal receipt settles an action. In particular, a
+/// journal page omits settled commands and therefore cannot prove completion.
+pub fn receipt_settled(state: &str) -> bool {
+    matches!(state, "completed" | "failed")
+}
+
+/// Apply a receipt without losing an unsettled prompt or replaying it.
+pub fn settle_queued_prompt(queue: &mut Vec<Value>, command_id: &str, receipt_state: &str) -> bool {
+    let mut matches = queue
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry["commandId"].as_str() == Some(command_id));
+    let Some((index, _)) = matches.next() else {
+        return false;
+    };
+    if matches.next().is_some() {
+        return false;
+    }
+    if matches!(receipt_state, "completed" | "failed") {
+        queue.remove(index);
+        return true;
+    }
+    let status = if matches!(receipt_state, "accepted" | "dispatching") {
+        "dispatching"
+    } else {
+        "review"
+    };
+    if queue[index]["status"].as_str() == Some(status) {
+        return false;
+    }
+    queue[index]["status"] = json!(status);
+    true
+}
+
+/// Text is captured before a terminal receipt removes its queue entry so the
+/// composer can restore a failed queued prompt without overwriting new edits.
+pub fn unique_queued_prompt_text(queue: &[Value], command_id: &str) -> Option<String> {
+    let mut matches = queue
+        .iter()
+        .filter(|entry| entry["commandId"].as_str() == Some(command_id));
+    let entry = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    entry["text"].as_str().map(str::to_owned)
+}
+
+/// Every command that can be reconciled explicitly, including review entries
+/// restored from local storage. No unresolved command is hidden behind first().
+pub fn recovery_command_ids(
+    uncertain: Option<&Value>,
+    settling: &[Value],
+    queue: &[Value],
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut push = |id: &str| {
+        if !id.is_empty() && !ids.iter().any(|existing| existing == id) {
+            ids.push(id.to_owned());
+        }
+    };
+    if let Some(id) = uncertain.and_then(|uncertain| uncertain["command"]["commandId"].as_str()) {
+        push(id);
+    }
+    for receipt in settling {
+        if let Some(id) = receipt["commandId"].as_str() {
+            push(id);
+        }
+    }
+    if !queue_has_duplicate_ids(queue) {
+        for entry in queue {
+            if entry["status"].as_str() == Some("review")
+                && let Some(id) = entry["commandId"].as_str()
+            {
+                push(id);
+            }
+        }
+    }
+    ids
+}
+
+/// Select a requested recovery command, rather than allowing the first
+/// unresolved command to starve every other receipt readback.
+pub fn recovery_command_id(
+    uncertain: Option<&Value>,
+    settling: &[Value],
+    queue: &[Value],
+    requested: &str,
+) -> Option<String> {
+    recovery_command_ids(uncertain, settling, queue)
+        .into_iter()
+        .find(|id| id == requested)
 }
 
 #[cfg(test)]
@@ -936,5 +1248,63 @@ mod tests {
         let commands = pending_commands(&page);
         assert_eq!(commands.len(), 1);
         assert_eq!(pending_requests(&json!({})).len(), 0);
+    }
+
+    #[test]
+    fn prompt_queue_reorders_cancels_and_waits_for_idle() {
+        let first = queued_prompt("11111111-1111-4111-8111-111111111111", "first");
+        let second = queued_prompt("22222222-2222-4222-8222-222222222222", "second");
+        let third = queued_prompt("33333333-3333-4333-8333-333333333333", "third");
+        let mut queue = vec![first, second, third];
+        assert!(move_prompt(&mut queue, 2, 0));
+        assert_eq!(queue[0]["text"], "third");
+        let cancel_id = queue[1]["commandId"].as_str().unwrap().to_owned();
+        assert!(cancel_prompt(&mut queue, &cancel_id, true));
+        assert_eq!(queue.len(), 2);
+        assert!(next_queued_prompt(&queue, "running").is_none());
+        assert_eq!(next_queued_prompt(&queue, "idle").unwrap()["text"], "third");
+        queue[0]["status"] = json!("dispatching");
+        assert!(next_queued_prompt(&queue, "idle").is_none());
+        assert!(!move_prompt(&mut queue, 0, 9));
+    }
+
+    #[test]
+    fn queued_prompts_reuse_the_existing_send_shape() {
+        let entry = queued_prompt("44444444-4444-4444-8444-444444444444", "follow up");
+        let command = prompt_command("chat-0123456789abcdef0123456789abcdef", &entry);
+        assert_eq!(command["operation"], "send");
+        assert_eq!(command["commandId"], entry["commandId"]);
+        assert_eq!(command["payload"]["text"], "follow up");
+    }
+
+    #[test]
+    fn queued_prompt_receipts_keep_unsettled_entries_out_of_auto_dispatch() {
+        let first = "55555555-5555-4555-8555-555555555555";
+        let second = "66666666-6666-4666-8666-666666666666";
+        let mut queue = vec![
+            queued_prompt(first, "first"),
+            queued_prompt(second, "second"),
+        ];
+        for state in ["accepted", "dispatching"] {
+            queue[0]["status"] = json!("queued");
+            settle_queued_prompt(&mut queue, first, state);
+            assert_eq!(queue[0]["status"], "dispatching");
+            assert!(next_queued_prompt(&queue, "idle").is_none());
+        }
+        settle_queued_prompt(&mut queue, first, "unknown");
+        assert_eq!(queue[0]["status"], "review");
+        assert!(!cancel_prompt(&mut queue, first, true));
+        assert!(next_queued_prompt(&queue, "idle").is_none());
+        settle_queued_prompt(&mut queue, first, "completed");
+        assert_eq!(queue.len(), 1);
+        assert_eq!(
+            next_queued_prompt(&queue, "idle").unwrap()["commandId"],
+            second
+        );
+
+        settle_queued_prompt(&mut queue, second, "accepted");
+        assert_eq!(queue[0]["status"], "dispatching");
+        settle_queued_prompt(&mut queue, second, "failed");
+        assert!(queue.is_empty());
     }
 }

@@ -94,3 +94,69 @@ try {
 } finally {
   fs.rmSync(matrix, { recursive: true, force: true });
 }
+
+const diskImage = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-test-dmg-'));
+try {
+  const image = path.join(diskImage, 'candidate app.dmg');
+  const state = path.join(diskImage, 'probe-state');
+  fs.writeFileSync(image, 'fixture image');
+  fs.writeFileSync(path.join(diskImage, 'hdiutil'), `#!/usr/bin/env bash
+    [[ "$2" == "$EXPECTED_IMAGE" ]] || exit 20
+    printf '%s\n' "$1" >>"$PROBE_STATE"
+    case "$1" in
+      imageinfo)
+        [[ "$3" == '-format' ]] || exit 21
+        case "$DMG_SCENARIO" in
+          invalid) echo 'hdiutil: imageinfo failed - image not recognized' >&2; exit 2 ;;
+          busy) echo 'hdiutil: imageinfo failed - Resource busy' >&2; exit 3 ;;
+          temporary)
+            if (( $(wc -l <"$PROBE_STATE") == 1 )); then
+              echo 'hdiutil: imageinfo failed - Resource temporarily unavailable' >&2; exit 3
+            fi ;;
+        esac
+        echo UDZO ;;
+      verify)
+        if [[ "$DMG_SCENARIO" == temporary ]] && ! grep -qx imageinfo "$PROBE_STATE"; then
+          echo 'hdiutil: verify failed - Resource temporarily unavailable' >&2; exit 3
+        fi
+        if [[ "$DMG_SCENARIO" == checksum ]]; then
+          echo 'hdiutil: verify failed - checksum mismatch' >&2; exit 4
+        fi ;;
+      *) exit 22 ;;
+    esac
+  `, { mode: 0o755 });
+  const verifier = path.join(__dirname, '../.github/scripts/verify-rust-dmg.sh');
+  const startup = path.join(diskImage, 'bash-startup.sh');
+  // Model a shell where a system sleep shadows the fixture PATH.
+  fs.writeFileSync(startup, 'sleep() { :; }\n');
+  const verify = `
+    sleep() { printf 'sleep\\n' >>"$PROBE_STATE"; }
+    source "$1" "$2"
+  `;
+  const runDmg = (scenario) => {
+    fs.writeFileSync(state, '');
+    const result = spawnSync('bash', ['-c', verify, 'verify-dmg', verifier, image], {
+      encoding: 'utf8', env: { ...process.env, PATH: `${diskImage}${path.delimiter}${process.env.PATH}`,
+        BASH_ENV: startup, EXPECTED_IMAGE: image, PROBE_STATE: state, DMG_SCENARIO: scenario },
+    });
+    return { ...result, calls: fs.readFileSync(state, 'utf8').trim().split('\n') };
+  };
+  const temporary = runDmg('temporary');
+  assert.equal(temporary.status, 0, temporary.stderr);
+  assert.deepEqual(temporary.calls, ['imageinfo', 'sleep', 'imageinfo', 'verify']);
+  assert.match(temporary.stderr, /Resource temporarily unavailable/);
+  const invalid = runDmg('invalid');
+  assert.equal(invalid.status, 2);
+  assert.deepEqual(invalid.calls, ['imageinfo']);
+  assert.match(invalid.stderr, /image not recognized/);
+  const busy = runDmg('busy');
+  assert.equal(busy.status, 3);
+  assert.deepEqual(busy.calls, ['imageinfo', 'sleep', 'imageinfo', 'sleep', 'imageinfo', 'sleep', 'imageinfo', 'sleep', 'imageinfo']);
+  const checksum = runDmg('checksum');
+  assert.equal(checksum.status, 4);
+  assert.deepEqual(checksum.calls, ['imageinfo', 'verify']);
+  assert.match(checksum.stderr, /checksum mismatch/);
+  console.log('PASS macOS DMG readiness waits only for resource contention and verifies the checksum once');
+} finally {
+  fs.rmSync(diskImage, { recursive: true, force: true });
+}

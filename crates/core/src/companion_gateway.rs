@@ -1,10 +1,13 @@
 //! Read-only v1 companion listener. The caller supplies an already-bound
 //! loopback socket, a phone-safe bootstrap, and optionally a terminal to observe.
 
+mod alerts;
 mod assets;
 mod chat;
 mod chat_hosts;
+mod commander;
 mod control;
+pub use commander::Commander;
 #[cfg(feature = "development-preview")]
 mod development;
 mod launch;
@@ -20,8 +23,8 @@ pub use assets::CompanionAssets;
 pub use chat::{
     CHAT_EVENTS, ChatActivity, ChatBackend, Chats, HANDLED as CHAT_HANDLED, POLL_INTERVAL, Push,
 };
-use chat_hosts::{ChatGateway, ChatRoster, ChatViews};
-pub use chat_hosts::{ChatHosts, ChatRoute};
+use chat_hosts::{ChatGateway, ChatRoster};
+pub use chat_hosts::{ChatHosts, ChatRoute, ChatViews};
 pub use control::{RemoteControl, RevocationRegistry};
 pub use launch::{LaunchAuthorization, PhoneLaunchRequest};
 pub use ledger::PersistedEntry;
@@ -74,6 +77,7 @@ use crate::{
     cleanup::CleanupService,
     companion_access::{AccessError, AccessState},
     companion_wire::{MAX_MESSAGE_BYTES, Message, Request, SOCKET_PATH},
+    scheduled_jobs::ScheduledJobsEngine,
     terminal::MAX_HISTORY_CHARS,
     workspace_store::{MetadataField, WorkspaceStore, host_port, js_truthy},
 };
@@ -82,6 +86,7 @@ const STATE_PATH: &str = "/api/v1/state";
 const CONNECTION_LIMIT: usize = 20;
 const REQUESTS_PER_SECOND: u16 = 200;
 const HEARTBEAT: Duration = Duration::from_secs(15);
+const HEARTBEAT_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Only the fields exposed to a v1 phone. Supply the phone-safe projection,
@@ -127,6 +132,7 @@ struct Gateway {
     /// `session:pinned` and `state:updated` to all sockets.
     events: broadcast::Sender<(String, Value)>,
     connections: Arc<Semaphore>,
+    alert_connections: Arc<Semaphore>,
     stopped: watch::Receiver<bool>,
     terminal: Option<ObservedTerminal>,
     live_terminals: Option<Arc<Terminals>>,
@@ -200,14 +206,19 @@ fn seed_attention(items: &[Item], host_id: &str) -> Value {
     Value::Array(
         items
             .iter()
-            .map(|item| {
-                json!({
+            .filter_map(|item| {
+                let (host_id,name)=item.session.split_once("/tmux:").unwrap_or((host_id,item.session.as_str()));
+                if host_id.is_empty() || name.is_empty() {return None;}
+                let id=item.inbox_id();
+                let key=format!("{host_id}/tmux:{name}");
+                let mut entry = json!({
+                    "generation":crate::centcom::fingerprint(&json!([id,key,item.signature,item.at])),
                     // A pre-id state file still loads; give its items a
                     // stable derived id so the phone can acknowledge them.
-                    "id": if item.id.is_empty() { format!("legacy:{}", item.signature) } else { item.id.clone() },
-                    "sessionKey": format!("{host_id}/tmux:{}", item.session),
+                    "id":id,
+                    "sessionKey":key,
                     "hostId": host_id,
-                    "title": item.session,
+                    "title": name,
                     "provider": if item.provider.is_empty() { "terminal" } else { item.provider.as_str() },
                     "createdAt": item.at,
                     "acknowledged": item.acknowledged,
@@ -216,7 +227,11 @@ fn seed_attention(items: &[Item], host_id: &str) -> Value {
                     "kind": item.kind,
                     "confidence": item.confidence,
                     "detail": item.detail,
-                })
+                });
+                if let Some(identity) = &item.session_identity {
+                    entry["sessionIdentity"] = json!(identity);
+                }
+                Some(entry)
             })
             .collect::<Vec<_>>(),
     )
@@ -243,6 +258,7 @@ fn live_bootstrap(
     let supports_launch = capabilities.iter().any(|capability| capability == "create");
     // SitRep, Exercises and Loop Breaker still use the desktop workflow.
     capabilities.push("session-tools:desktop-only".into());
+    capabilities.push("alerts:stream".into());
     let Some(workspace) = workspace else {
         return Bootstrap {
             settings: if production {
@@ -455,7 +471,10 @@ pub fn save_workspace_settings(
         workspace
             .save_reviewed_settings(&current, settings)
             .map_err(|error| format!("Could not save settings: {error}"))?;
-        Ok(settings.clone())
+        let saved = workspace
+            .current_document()
+            .map_err(|error| format!("Could not read saved settings: {error}"))?;
+        Ok(saved["settings"].clone())
     };
     match cleanup {
         Some(service) => service.with_settings_gate(save),
@@ -795,6 +814,10 @@ fn project_phone_inventory(inventory: &mut Value, live: &std::collections::HashS
                 for field in ["canResume", "providerSessionId", "roeProfile"] {
                     projected.insert(field.to_owned(), row[field].clone());
                 }
+            } else if row["canAttach"] == true
+                && let Some(generation) = row["terminalGeneration"].as_str()
+            {
+                projected.insert("terminalGeneration".into(), json!(generation));
             }
         }
         *row = Value::Object(projected);
@@ -878,7 +901,12 @@ fn apply_terminal_roster(
             continue;
         };
         rows.retain(|row| {
-            row_key(row).is_some_and(|key| !deleted.contains(key) && !chat_keys.contains(key))
+            // Chat placeholders belong to the chat roster; a terminal-roster
+            // copy would advertise an unusable chat as attachable whenever
+            // the worker roster omits it.
+            row["transport"] != "chat"
+                && row_key(row)
+                    .is_some_and(|key| !deleted.contains(key) && !chat_keys.contains(key))
         });
         let name = settings["name"].as_str().unwrap_or(host_id);
         for row in &mut rows {
@@ -1155,6 +1183,14 @@ async fn serve_inner(
             .capabilities
             .extend(oporders::RPCS.map(str::to_owned));
     }
+    if control
+        .as_ref()
+        .is_some_and(|control| control.commander.get().is_some())
+    {
+        bootstrap
+            .capabilities
+            .extend(commander::RPCS.map(str::to_owned));
+    }
     if control.is_some() && chat.is_some() {
         bootstrap
             .capabilities
@@ -1240,6 +1276,9 @@ async fn serve_inner(
         (cleanup.is_some(), "cleanup:preview"),
         (cleanup.is_some(), "cleanup:execute"),
         (cleanup.is_some(), "cleanup:state"),
+        (workspace.is_some(), "scheduled:runs"),
+        (workspace.is_some(), "scheduled:retry"),
+        (workspace.is_some(), "scheduled:reconcile"),
         (
             cleanup.is_some() && workspace.is_some() && control.is_some(),
             "cleanup:save-retention",
@@ -1313,9 +1352,8 @@ async fn serve_inner(
     // so both clients see one list and phone acknowledgements survive a
     // desktop restart. Without a store the startup copy stands in.
     let attention_seed = match &attention {
-        // Saved items carry an unqualified session name, not a host identity.
-        // Production has no observed terminal that can qualify it.
-        _ if control.is_some() => json!([]),
+        // Only an explicitly bound preview may qualify a legacy bare name.
+        Some(store) if control.is_some() => seed_attention(&store.load()?.items, ""),
         Some(store) => seed_attention(
             &store.load()?.items,
             &attention_host_id(terminal.as_ref(), &bootstrap),
@@ -1328,6 +1366,7 @@ async fn serve_inner(
         .route("/api/v1/pair", post(pairing::pair).fallback(static_asset))
         .route("/api/v1/logout", post(logout).fallback(static_asset))
         .route(SOCKET_PATH, get(upgrade))
+        .route("/api/v1/alerts", get(alerts::upgrade))
         .fallback(static_asset)
         .layer(middleware::map_response(response_headers))
         .with_state(Arc::new(Gateway {
@@ -1343,6 +1382,7 @@ async fn serve_inner(
             workspace,
             events: events_tx.clone(),
             connections: Arc::new(Semaphore::new(CONNECTION_LIMIT)),
+            alert_connections: Arc::new(Semaphore::new(CONNECTION_LIMIT)),
             stopped,
             terminal,
             live_terminals,
@@ -1846,8 +1886,25 @@ async fn connection_session(
                 continue;
             }
             _ = heartbeat.tick() => {
-                if !alive || now_ms() >= expires_at {
+                if now_ms() >= expires_at {
                     close_expired(&mut socket).await;
+                    break;
+                }
+                if !alive {
+                    if send(&mut socket, Frame::Close(Some(CloseFrame {
+                        code: 4004,
+                        reason: "Heartbeat missed; reconnect".into(),
+                    }))).await {
+                        // A late pong can arrive before the close acknowledgment.
+                        // Drain it so closing TCP cannot discard the reconnect frame.
+                        let _ = timeout(HEARTBEAT_CLOSE_TIMEOUT, async {
+                            while let Some(Ok(frame)) = socket.recv().await {
+                                if matches!(frame, Frame::Close(_)) {
+                                    break;
+                                }
+                            }
+                        }).await;
+                    }
                     break;
                 }
                 alive = false;
@@ -2016,6 +2073,13 @@ async fn connection_session(
                 .await
             }
             Ok(request) if request.method == "inventory" => {
+                if production.is_some()
+                    && let Some(log) = attention
+                    && let Ok(state) = log.load()
+                    && let Ok(mut list) = attention_list.lock()
+                {
+                    *list = seed_attention(&state.items, "");
+                }
                 let mut inventory = observed_inventory(
                     terminal,
                     &current_attention(&attention_list),
@@ -2345,6 +2409,29 @@ async fn connection_session(
                     sent = send_outcome(&mut socket, &request.id, outcome) => sent,
                 }
             }
+            Ok(request) if commander::RPCS.contains(&request.method.as_str()) => {
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let outcome = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                    _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                    result = commander::outcome(&request, ledger, authority) => result,
+                };
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => false,
+                    _ = stopped.changed() => false,
+                    _ = &mut deadline => false,
+                    sent = send_outcome(&mut socket, &request.id, outcome) => sent,
+                }
+            }
             Ok(request) if oporders::RPCS.contains(&request.method.as_str()) => {
                 let authority = DeviceAuthority {
                     device_id: device_id.clone(),
@@ -2369,11 +2456,40 @@ async fn connection_session(
                 }
             }
             Ok(request)
-                if production.is_some()
-                    && !(cleanup.is_some()
-                        && CLEANUP_METHODS.contains(&request.method.as_str()))
-                    && !(chats.is_some() && CHAT_METHODS.contains(&request.method.as_str()))
-                    && !(workspace.is_some() && request.method == "session:pin") =>
+                if matches!(
+                    request.method.as_str(),
+                    "scheduled:runs" | "scheduled:retry" | "scheduled:reconcile"
+                ) =>
+            {
+                let authority = DeviceAuthority {
+                    device_id: device_id.clone(),
+                    expires_at,
+                    revocation: revocation.clone(),
+                    stopped: stopped.clone(),
+                    production: production.cloned(),
+                };
+                let outcome = tokio::select! {
+                    biased;
+                    _ = revocation.changed() => { close_revoked(&mut socket).await; break; }
+                    _ = stopped.changed() => { close_disabled(&mut socket).await; break; }
+                    _ = &mut deadline => { close_expired(&mut socket).await; break; }
+                    result = scheduled_outcome(&request, workspace, ledger, authority) => result,
+                };
+                tokio::select! {
+                    biased;
+                    _ = revocation.changed() => false,
+                    _ = stopped.changed() => false,
+                    _ = &mut deadline => false,
+                    sent = send_outcome(&mut socket, &request.id, outcome) => sent,
+                }
+            }
+            Ok(request)
+                if !(production.is_none()
+                    || attention.is_some()
+                        && matches!(request.method.as_str(), "acknowledge" | "attention:ack")
+                    || cleanup.is_some() && CLEANUP_METHODS.contains(&request.method.as_str())
+                    || chats.is_some() && CHAT_METHODS.contains(&request.method.as_str())
+                    || workspace.is_some() && request.method == "session:pin") =>
             {
                 let control = production.unwrap();
                 let mut stop_wait = stopped.clone();
@@ -2436,7 +2552,7 @@ async fn connection_session(
                     sent = send_outcome(&mut socket, &request.id, outcome) => sent,
                 }
             }
-            Ok(request) if request.method == "acknowledge" => {
+            Ok(request) if matches!(request.method.as_str(), "acknowledge" | "attention:ack") => {
                 // Idempotent: an unknown or already-acknowledged id still
                 // succeeds, as the deployed `acknowledge` does. Storage
                 // failures are reported, never swallowed.
@@ -2493,7 +2609,11 @@ async fn connection_session(
                         if let Some(store) = attention {
                             match store.load() {
                                 Ok(state) => {
-                                    let host = attention_host_id(terminal, bootstrap);
+                                    let host = if production.is_some() {
+                                        String::new()
+                                    } else {
+                                        attention_host_id(terminal, bootstrap)
+                                    };
                                     if let Ok(mut current) = attention_list.lock() {
                                         *current = seed_attention(&state.items, &host);
                                     }
@@ -3138,6 +3258,63 @@ impl DeviceAuthority {
     }
 }
 
+async fn scheduled_outcome(
+    request: &Request,
+    workspace: Option<&Arc<WorkspaceStore>>,
+    ledger: &Arc<RequestLedger>,
+    authority: DeviceAuthority,
+) -> Result<Option<Value>, String> {
+    drop(authority.check()?);
+    let workspace =
+        Arc::clone(workspace.ok_or("Scheduled operations require a writable workspace")?);
+    let run_id = match (request.method.as_str(), request.args.as_slice()) {
+        ("scheduled:runs", []) => {
+            let document = workspace.document().map_err(|error| error.to_string())?;
+            return Ok(Some(scheduled_runs(&document)));
+        }
+        ("scheduled:reconcile", []) => None,
+        ("scheduled:retry", [Value::String(run_id)]) => Some(run_id.clone()),
+        ("scheduled:runs", _) => return Err("Invalid scheduled job history request".into()),
+        ("scheduled:reconcile", _) => return Err("Scheduled reconcile takes no arguments".into()),
+        _ => return Err("Scheduled retry requires one run id".into()),
+    };
+    let request = request.clone();
+    let ledger = Arc::clone(ledger);
+    let device = authority.device_id.clone();
+    // Finish recording an admitted request even if the socket closes while
+    // the blocking workspace operation is in progress.
+    tokio::spawn(async move {
+        ledger
+            .once(&device, &request, || async {
+                tokio::task::spawn_blocking(move || {
+                    let _authorized = authority.check()?;
+                    let engine = ScheduledJobsEngine::default();
+                    if let Some(run_id) = run_id {
+                        engine.request_retry(&workspace, &run_id)
+                    } else {
+                        engine.reconcile(&workspace).map(drop)
+                    }
+                    .map_err(|error| error.to_string())?;
+                    let document = workspace.document().map_err(|error| error.to_string())?;
+                    Ok(Some(scheduled_runs(&document)))
+                })
+                .await
+                .map_err(|_| "Could not update scheduled jobs".to_owned())?
+            })
+            .await
+    })
+    .await
+    .map_err(|_| "Could not update scheduled jobs".to_owned())?
+}
+
+fn scheduled_runs(document: &Value) -> Value {
+    document
+        .get("scheduledState")
+        .and_then(|state| state.get("runs"))
+        .cloned()
+        .unwrap_or_else(|| json!([]))
+}
+
 type CreateReply = oneshot::Receiver<(String, Result<Option<Value>, String>)>;
 
 fn start_create(
@@ -3202,8 +3379,10 @@ async fn terminal_lifecycle_outcome(
             })
             .await;
         if result.is_ok()
-            && (matches!(request.method.as_str(), "stop" | "interrupt")
-                || terminals::LOOP_RPCS.contains(&request.method.as_str()))
+            && (matches!(
+                request.method.as_str(),
+                "stop" | "terminal:stop" | "interrupt"
+            ) || terminals::LOOP_RPCS.contains(&request.method.as_str()))
         {
             let _ = events.send(("state:updated".into(), Value::Null));
         }
@@ -3820,6 +3999,45 @@ mod inventory_tests {
         assert_eq!(inventory["faults"][0]["status"], "interrupted");
         super::apply_terminal_roster(&mut inventory, &workspace, vec![roster("91/$2/1797710401")]);
         assert_eq!(inventory["faults"], json!([]));
+    }
+
+    #[test]
+    fn terminal_roster_never_advertises_chat_placeholders_to_the_phone() {
+        // A chat placeholder whose worker roster omitted it must not ride the
+        // terminal roster onto the phone as an attachable session.
+        use super::{HostTerminals, WorkspaceStore, routes::ConfiguredRoute};
+        let home = tempfile::tempdir().unwrap();
+        let workspace = WorkspaceStore::open(&home.path().join("workspace.json")).unwrap();
+        workspace
+            .commit_transaction(|document| {
+                document["settings"]["hosts"] = json!([{
+                    "id":"local", "name":"Fixture", "kind":"local", "enabled":true,
+                    "target":"localhost", "port":22
+                }]);
+                Ok(())
+            })
+            .unwrap();
+        let roster = HostTerminals {
+            route: ConfiguredRoute {
+                id: "local".into(),
+                ssh: None,
+            },
+            rows: Some(vec![
+                json!({"key":"local/tmux:hq-chat","hostId":"local","id":"hq-chat","title":"Chat placeholder","kind":"managed","provider":"codex","state":"live","transport":"chat","chatSessionId":"chat-1"}),
+                json!({"key":"local/tmux:hq-term","hostId":"local","id":"hq-term","title":"Terminal","kind":"managed","provider":"codex","state":"live","transport":"terminal"}),
+            ]),
+            chat_worktrees: Default::default(),
+            loop_generations: Default::default(),
+        };
+        let mut inventory = json!({"hosts":[],"sessions":[],"faults":[]});
+        super::apply_terminal_roster(&mut inventory, &workspace, vec![roster]);
+        let keys: Vec<_> = inventory["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["key"].as_str())
+            .collect();
+        assert_eq!(keys, ["local/tmux:hq-term"]);
     }
 
     #[test]

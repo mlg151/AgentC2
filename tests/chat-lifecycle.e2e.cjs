@@ -7,13 +7,14 @@ const path = require('node:path');
 const { chromium } = require('playwright-core');
 const { createServer } = require('vite');
 const { poll: until } = require('./helpers/poll.cjs');
+const { startBrowserCoverage } = require('./fixtures/browser-coverage.cjs');
 const { contract } = require('./helpers/chat-contract.cjs');
 const directory = process.env.AGENTC2_SUITE_ARTIFACTS || fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-chat-lifecycle-'));
 const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'agentc2-vite-chat-life-'));
 const sessionId = 'chat-0123456789abcdef0123456789abcdef', timestamp = '2026-01-01T00:00:00Z';
 const session = { id: sessionId, provider: 'codex', providerSessionId: null, title: 'Lifecycle fixture', state: 'idle', cwd: '/fixture', roeProfile: 'gated', activeTurnId: null, createdAt: timestamp, updatedAt: timestamp, capabilities: { provider: 'codex', version: 'fixture', status: 'supported', reason: null, ...Object.fromEntries(contract.capabilities.map((key) => [key, true])) } };
 const calls = [], errors = [], handlers = new Map();
-let server, browser, page, counter = 0, controlAllowed = true;
+let server, browser, page, stopCoverage, counter = 0, controlAllowed = true;
 function snapshot(id, text, sequence, retainedFrom = 1) { return { id, session, events: [{ protocolVersion: 1, sessionId, sequence, timestamp, provider: 'codex', providerSessionId: null, itemId: text, turnId: null, type: 'message.completed', data: { role: 'assistant', text } }], cursor: sequence, latestCursor: sequence, retainedFrom, hasMore: false, truncated: false, pendingRequests: [], pendingCommands: [], state: { id, sessionId, canControl: controlAllowed, controller: { id: 'desktop', name: 'Desktop' }, connection: 'connected' } }; }
 async function mount(connected) {
   await page.evaluate((connected) => window.qaMountChat({ connected }), connected);
@@ -43,6 +44,7 @@ async function settled(name, id) {
       } });
     });
     page = await context.newPage(); page.setDefaultTimeout(10000); page.setDefaultNavigationTimeout(60000);
+    stopCoverage = await startBrowserCoverage(page, 'chat-lifecycle');
     page.on('pageerror', (error) => errors.push(error.message)); page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
     await page.route('**/favicon.ico', (route) => route.fulfill({ status: 204 }));
     let opening;
@@ -161,5 +163,5 @@ async function settled(name, id) {
     assert.deepEqual(errors, []);
     console.log('PASS cancelled open/ready handling, buffered live events, history recovery, epoch-scoped ownership and transcript removal, and old replies/errors unable to change new attachment state');
   } catch (error) { if (page && !page.isClosed()) { fs.writeFileSync(path.join(directory, 'scroll-state.json'), JSON.stringify(await page.evaluate(() => ({ writes: window.qaScrollWrites, nodes: Array.from(document.querySelectorAll('main,.structured-chat,.chat-transcript')).map((node) => ({ tag: node.tagName, className: node.className, top: node.scrollTop, height: node.clientHeight, scrollHeight: node.scrollHeight, overflow: getComputedStyle(node).overflowY })) })), null, 2)); await page.screenshot({ path: path.join(directory, 'chat-lifecycle-failure.png') }).catch(() => {}); fs.writeFileSync(path.join(directory, 'failure-body.txt'), await page.locator('body').innerText().catch(() => 'Page unavailable')); } throw error; }
-  finally { await browser?.close(); await server?.close(); fs.rmSync(cache, { recursive: true, force: true }); }
+  finally { await stopCoverage?.(); await browser?.close(); await server?.close(); fs.rmSync(cache, { recursive: true, force: true }); }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

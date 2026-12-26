@@ -30,9 +30,14 @@ function Save-DesktopScreenshot([string]$path) {
   } finally { $image.Dispose() }
 }
 
-function Wait-WorkspaceElement([IntPtr]$window, [string]$name) {
+function Wait-WorkspaceElement([IntPtr]$window, [string]$name, $controlType = $null) {
   $condition = [System.Windows.Automation.PropertyCondition]::new(
     [System.Windows.Automation.AutomationElement]::NameProperty, $name)
+  if ($controlType) {
+    $role = [System.Windows.Automation.PropertyCondition]::new(
+      [System.Windows.Automation.AutomationElement]::ControlTypeProperty, $controlType)
+    $condition = [System.Windows.Automation.AndCondition]::new($condition, $role)
+  }
   $deadline = [DateTime]::UtcNow.AddSeconds(20)
   do {
     $root = [System.Windows.Automation.AutomationElement]::FromHandle($window)
@@ -95,7 +100,22 @@ function Assert-InstalledWorkspace([string]$executable, [string]$evidence) {
     $close.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     $create = Wait-WorkspaceElement $window 'Create session'
     $create.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    # WebView2 exposes both the label and the combo as "Session type".
+    # Its select need not support ValuePattern. Verify the rendered summary
+    # and the mode-specific fields while driving the actual keyboard control.
+    $type = Wait-WorkspaceElement $window 'Session type' ([System.Windows.Automation.ControlType]::ComboBox)
+    $null = Wait-WorkspaceElement $window 'Primary fixture · host default directory · Shell · shared directory'
+    $providerName = [System.Windows.Automation.PropertyCondition]::new(
+      [System.Windows.Automation.AutomationElement]::NameProperty, 'Launch provider')
+    foreach ($provider in $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $providerName)) {
+      if (!$provider.Current.IsOffscreen) { throw 'Shell should not show a provider selector' }
+    }
+    Save-DesktopScreenshot (Join-Path $evidence 'normal-startup-shell.png')
+    $type.SetFocus()
+    [System.Windows.Forms.SendKeys]::SendWait('{DOWN}')
     $null = Wait-WorkspaceElement $window 'Launch provider'
+    # Starting instructions are unique to New agent, unlike Launch provider.
+    $null = Wait-WorkspaceElement $window 'Starting instructions'
     Save-DesktopScreenshot (Join-Path $evidence 'normal-startup-launch.png')
     'PASS Windows NSIS opens the Situation Room, host settings, and provider launch with no launch arguments'
   } catch {
@@ -129,6 +149,8 @@ if ((Invoke-WSL printenv WSL_DISTRO_NAME) -ne 'AgentC2-CI') { throw 'NSIS PTY pr
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type @'
 using System;
+using System.Collections.Generic;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 public static class PreviewWindow {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
@@ -143,6 +165,49 @@ public static class PreviewWindow {
     }
     [DllImport("user32.dll", SetLastError=true)] static extern bool GetGUIThreadInfo(uint thread, ref GUIThreadInfo info);
     [DllImport("user32.dll")] static extern bool IsChild(IntPtr parent, IntPtr window);
+    [StructLayout(LayoutKind.Sequential)] struct MouseInput {
+        public int x, y;
+        public uint data, flags, time;
+        public UIntPtr extra;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct KeyboardInput {
+        public ushort key, scan;
+        public uint flags, time;
+        public UIntPtr extra;
+    }
+    [StructLayout(LayoutKind.Explicit)] struct InputData {
+        // The mouse member supplies the full Win32 INPUT size and alignment.
+        [FieldOffset(0)] public MouseInput mouse;
+        [FieldOffset(0)] public KeyboardInput keyboard;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Input {
+        public uint type;
+        public InputData data;
+    }
+    [DllImport("user32.dll", SetLastError=true)] static extern uint SendInput(uint count, Input[] inputs, int size);
+    const ushort LeftShift = 0xa0;
+    static Input Key(ushort code, bool release = false) {
+        return new Input { type = 1, data = new InputData {
+            keyboard = new KeyboardInput { key = code, flags = release ? 2u : 0u }
+        } };
+    }
+    static void Send(Input[] inputs) {
+        uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(Input)));
+        if (sent != inputs.Length)
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "SendInput inserted " + sent + " of " + inputs.Length + " key events");
+    }
+    public static void TypeKeys(IntPtr window, string keys, bool holdShift) {
+        if (GetForegroundWindow() != window)
+            throw new InvalidOperationException("The NSIS fixture lost keyboard focus");
+        var inputs = new List<Input>();
+        if (holdShift) inputs.Add(Key(LeftShift));
+        foreach (char code in keys) {
+            inputs.Add(Key(code));
+            inputs.Add(Key(code, true));
+        }
+        Send(inputs.ToArray());
+    }
+    public static void ReleaseShift() { Send(new[] { Key(LeftShift, true) }); }
     public static string Focus(IntPtr window) {
         var info = new GUIThreadInfo { size = Marshal.SizeOf(typeof(GUIThreadInfo)) };
         if (!GetGUIThreadInfo(0, ref info)) return "focus lookup failed: " + Marshal.GetLastWin32Error();
@@ -192,13 +257,19 @@ $app = $null
 try {
   # Pass source on stdin, not through PowerShell -> wsl.exe -> tmux shell quoting.
   $source = @'
-import termios, time
-fd = 0
-attrs = termios.tcgetattr(fd)
-attrs[3] &= ~termios.ECHO
-termios.tcsetattr(fd, termios.TCSANOW, attrs)
-print("FIXTURE READY", flush=True)
-token = input()
+import sys, termios, time, tty
+
+fd = sys.stdin.fileno()
+canonical = termios.tcgetattr(fd)
+canonical[3] &= ~termios.ECHO
+try:
+    tty.setcbreak(fd)
+    print("FIXTURE READY", flush=True)
+    prefix = sys.stdin.read(6)
+finally:
+    termios.tcsetattr(fd, termios.TCSANOW, canonical)
+print("SHIFT PREFIX " + repr(prefix), flush=True)
+token = prefix + input()
 print("RECEIVED AGENTC2" if token == "AGENTC2" else "UNEXPECTED " + repr(token), flush=True)
 time.sleep(120)
 '@
@@ -287,7 +358,22 @@ time.sleep(120)
     [PreviewWindow]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
     [PreviewWindow]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
     [PreviewWindow]::Focus($window) | Tee-Object -Append -FilePath (Join-Path $evidence 'input-focus.txt')
-    [System.Windows.Forms.SendKeys]::SendWait('AGENTC2{ENTER}')
+    # Keep native Shift down until WebView2 and the WSL pane have processed
+    # the letters. SendKeys returns before the target has processed its input.
+    try {
+      [PreviewWindow]::TypeKeys($window, 'AGENTC', $true)
+      $deadline = [DateTime]::UtcNow.AddSeconds(15)
+      do {
+        $pane = Invoke-WSL tmux capture-pane -p -t $paneId
+        if ($pane -cmatch '^SHIFT PREFIX ') { break }
+        Start-Sleep -Milliseconds 200
+      } while ([DateTime]::UtcNow -lt $deadline)
+      $pane | Out-File (Join-Path $evidence 'tmux-shift-prefix.txt')
+      if ($pane -cnotcontains "SHIFT PREFIX 'AGENTC'") {
+        throw 'Shifted native key input did not reach the WSL pane exactly; see tmux-shift-prefix.txt'
+      }
+    } finally { [PreviewWindow]::ReleaseShift() }
+    [PreviewWindow]::TypeKeys($window, "2`r", $false)
     [PreviewWindow]::Focus($window) | Tee-Object -Append -FilePath (Join-Path $evidence 'input-focus.txt')
   } finally { [System.Windows.Forms.Cursor]::Position = $originalCursor }
   $deadline = [DateTime]::UtcNow.AddSeconds(15)

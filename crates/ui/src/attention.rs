@@ -7,6 +7,8 @@ use serde::Deserialize;
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct AttentionItem {
+    #[serde(default)]
+    pub id: Option<String>,
     pub session: String,
     pub signature: String,
     pub kind: String,
@@ -19,6 +21,8 @@ pub(super) struct AttentionItem {
     pub acknowledged: bool,
     #[serde(default)]
     pub request_id: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]

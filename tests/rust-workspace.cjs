@@ -71,6 +71,9 @@ async function main() {
   const splitFixture = 'shell> \x1b[31m界\x1b[0m';
   await checkRedraw('retry redraw after split CSI', splitFixture, 'ready', Buffer.byteLength('shell> \x1b[31'));
   await checkRedraw('retry redraw after split UTF-8', splitFixture, 'ready', Buffer.byteLength('shell> \x1b[31m') + 1);
+  const longTitle = `shell> \x1b]0;${'x'.repeat(8192)}`;
+  await checkRedraw('resume the preserved screen after an overlong terminal title',
+    `${longTitle}\x1b\\ready`, ' and receiving input', Buffer.byteLength(longTitle));
 }
 
 main().catch((error) => { console.error(error); process.exitCode = 1; });

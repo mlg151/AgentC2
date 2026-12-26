@@ -282,7 +282,29 @@ async function main() {
     const matches = findText(window, text);
     return matches.length >= minimum && (last ? matches.at(-1) : matches[0]);
   });
+  const revealMaintenance = async (window, label) => {
+    // Only the installed Situation Room nests commands under More. Preview
+    // puts them directly in its header, where OCR can join adjacent labels.
+    if (!installed) return;
+    // A mapped Tauri window can still be loading WASM. Do not fall through
+    // to waiting for a hidden command before its disclosure has mounted.
+    await until(`toolbar for ${label}`, () => {
+      if (findText(window, label).length) return true;
+      const more = findText(window, 'More')[0];
+      if (!more) return false;
+      xdotool('mousemove', '--window', window, ...more, 'click', '1');
+      return true;
+    });
+  };
   const click = async (window, text, last, minimum) => {
+    if (['Remote access', 'Session cleanup'].includes(text)) {
+      await revealMaintenance(window, text);
+      // Use the accessible name when toolbar wrapping joins adjacent OCR words.
+      if (!findText(window, text).length) {
+        try { nativeControls(window, [[text, 'PUSH_BUTTON', 'click']]); return; }
+        catch { /* The minimal preview image can lack AT-SPI. */ }
+      }
+    }
     const [x, y] = await locate(window, text, last, minimum);
     xdotool('mousemove', '--window', window, x, y, 'click', '1');
   };
@@ -327,6 +349,11 @@ for label, role, action in json.loads(sys.argv[2]):
     if action == 'click':
         assert node.get_action_iface().do_action(0), label
 `, xdotool('getwindowpid', window), JSON.stringify(controls)], { encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'] });
+  const quitFromRemoteAccess = async (window) => {
+    // The dialog also mentions quitting in its help text.
+    try { nativeControls(window, [['Quit AgentC2', 'PUSH_BUTTON', 'click']]); }
+    catch { await click(window, 'Quit AgentC2', true); }
+  };
   const confirmNativeCleanup = (window) => nativeControls(window, [
     ['Confirm permanent history deletion', 'CHECK_BOX', 'click'],
     ['Confirm permanent history deletion', 'CHECK_BOX', 'checked'],
@@ -335,8 +362,8 @@ for label, role, action in json.loads(sys.argv[2]):
   const reviewCleanup = async (window) => {
     try {
       if (appImageUpgrade) {
+        await click(window, 'Session cleanup');
         nativeControls(window, [
-          ['Session cleanup', 'PUSH_BUTTON', 'click'],
           ['Preview selected history', 'PUSH_BUTTON', 'click'],
         ]);
         await until('cleanup review allows explicit confirmation', () => {
@@ -444,6 +471,16 @@ for label, role, action in json.loads(sys.argv[2]):
         assert.equal((await page.goto(url)).status(), 200);
         assert.equal(page.url(), url);
         assert.match(await page.title(), /AgentC2/);
+        await page.getByRole('button', { name: 'Tools', exact: true }).click();
+        await page.getByRole('button', { name: 'Search history', exact: true }).click();
+        const history = page.getByRole('dialog', { name: 'Search session history' });
+        const historyHost = history.getByRole('combobox', { name: 'Host', exact: true });
+        if (await historyHost.count()) await historyHost.selectOption('local');
+        await history.getByLabel('Search retained history').fill('terminal ready');
+        await history.getByRole('button', { name: 'Search', exact: true }).click();
+        await history.getByRole('button', { name: /Local fixture.*TERMINAL READY/ }).first().waitFor();
+        await page.screenshot({ path: path.join(evidence, 'production-phone-history-search.png') });
+        await history.getByRole('button', { name: 'Close history search' }).click();
         await page.getByRole('button', { name: 'Tools', exact: true }).click();
         await page.getByRole('button', { name: 'OpOrders', exact: true }).click();
         const policies = page.getByRole('dialog', { name: 'OpOrders' });
@@ -945,8 +982,7 @@ while True:
     if (installed) assert.match(run('xprop', '-id', window, 'WM_CLASS'), /"agentc2-rust"/);
     xdotool('windowsize', '--sync', window, '1000', '1040');
     try {
-      if (installed) nativeControls(window, [['Remote access', 'PUSH_BUTTON', 'click']]);
-      else await click(window, 'Remote access');
+      await click(window, 'Remote access');
       await locate(window, 'Could not listen');
     } catch (error) {
       writeFileSync(path.join(evidence, 'native-remote-bind-failed.png'), screen(window));
@@ -1083,6 +1119,45 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http:
       assert.ok(connected.capabilities.includes('image:upload'));
       const rows = (await rpc('inventory', [])).sessions;
       assert.equal(rows.find((row) => row.id === terminalName && row.hostId === 'local')?.canAttach, true);
+      assert.ok(connected.capabilities.includes('terminal:previews'), 'The production gateway must advertise Overwatch');
+      const terminalKey = `local/tmux:${terminalName}`;
+      const unconfiguredKey = `paused/tmux:${terminalName}`;
+      const remoteKeys = sshTarget ? [`primary/tmux:${terminalName}`] : [];
+      const previewKeys = [unconfiguredKey, terminalKey, ...remoteKeys];
+      const originalSize = tmux('display-message', '-p', '-t', terminalId, '#{window_width}x#{window_height}');
+      const previews = await rpc('terminal:previews', [previewKeys]);
+      assert.deepEqual(previews.map((preview) => preview.key), previewKeys);
+      assert.equal(previews[0].error, true);
+      assert.equal(previews[0].sampledAt, null);
+      assert.equal(previews[1].error, false);
+      const generations = new Map(rows.map(({ key, terminalGeneration }) => [key, terminalGeneration]));
+      assert.match(previews[1].terminalGeneration, /^[0-9a-f]{64}$/);
+      assert.equal(previews[1].terminalGeneration, generations.get(terminalKey));
+      assert.match(previews[1].text, /TERMINAL READY/);
+      assert.doesNotMatch(previews[1].text, /SSH TERMINAL READY/);
+      assert.ok(previews[1].sampledAt > 0);
+      if (sshTarget) {
+        assert.equal(previews[2].error, false);
+        assert.match(previews[2].text, /SSH TERMINAL READY/);
+        assert.equal(previews[2].terminalGeneration, generations.get(remoteKeys[0]));
+        assert.notEqual(previews[2].terminalGeneration, previews[1].terminalGeneration);
+      }
+      assert.match((await reply('terminal:previews', [[terminalKey, terminalKey]])).error, /unique units/);
+      assert.equal(tmux('display-message', '-p', '-t', terminalId, '#{window_width}x#{window_height}'), originalSize);
+      console.log('PASS Overwatch reads host-scoped snapshots without attaching or resizing');
+      assert.ok(connected.capabilities.includes('terminal:search'), 'The production gateway must advertise retained history search');
+      const historySearch = await rpc('terminal:search', ['terminal ready', [...previewKeys, terminalKey]]);
+      assert.equal(historySearch.total, previewKeys.length);
+      assert.equal(historySearch.searched, previewKeys.length - 1);
+      assert.deepEqual(historySearch.errors, [unconfiguredKey]);
+      assert.match(historySearch.matches.find(({ key }) => key === terminalKey)?.excerpt ?? '', /^TERMINAL READY/);
+      assert.ok(historySearch.matches.every(({ key, terminalGeneration }) => terminalGeneration === generations.get(key)));
+      if (sshTarget) {
+        assert.match(historySearch.matches.find(({ key }) => key === remoteKeys[0])?.excerpt ?? '', /^SSH TERMINAL READY/);
+      }
+      assert.match((await reply('terminal:search', ['ab', [terminalKey]])).error, /3–200 characters/);
+      assert.equal(tmux('display-message', '-p', '-t', terminalId, '#{window_width}x#{window_height}'), originalSize);
+      console.log('PASS paired phone searches retained, host-scoped history without attaching or resizing');
       const open = [terminalName, 90, 25, 'local'];
       assert.ok((await reply('terminal:open', [terminalName, 90, 25, 'paused'])).error);
       const handle = await rpc('terminal:open', open);
@@ -1090,7 +1165,6 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http:
       const ready = await rpc('terminal:ready', [handle]);
       assert.equal(ready.state.controller, null);
       assert.match(ready.text, /TERMINAL READY/);
-      const terminalKey = `local/tmux:${terminalName}`;
       assert.match((await reply('session:rename', [terminalKey, 'Denied'])).error, /Take control/);
       assert.match((await reply('image:upload', [handle, imageData])).error, /Take control/);
       assert.equal((await rpc('terminal:take', [handle])).canControl, true);
@@ -1206,13 +1280,17 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http:
     const actionArgs = [lifecycleName, 'local'];
     const stoppedRequest = randomUUID();
     const stopResult = { name: lifecycleName, action: 'stop' };
+    let reviewedGeneration;
+    let originalLifecycleView;
     await withPhone(async (connected, rpc, reply) => {
       assert.ok(connected.capabilities.includes('interrupt') && connected.capabilities.includes('stop'));
       const rows = (await rpc('inventory', [])).sessions;
       const lifecycle = rows.find((row) => row.id === lifecycleName && row.hostId === 'local');
       assert.ok(lifecycle?.canInterrupt && lifecycle?.canStop);
+      reviewedGeneration = lifecycle.terminalGeneration;
       assert.match((await reply('stop', actionArgs)).error, /Open the terminal/);
       const handle = await rpc('terminal:open', [lifecycleName, 90, 25, 'local']);
+      originalLifecycleView = handle;
       assert.match((await rpc('terminal:ready', [handle])).text, /LIFECYCLE READY/);
       assert.match((await reply('interrupt', actionArgs)).error, /Take control/);
       await rpc('terminal:take', [handle]);
@@ -1234,11 +1312,34 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as http:
     });
     const replacementLifecycleId = tmux('new-session', '-P', '-F', '#{session_id}', '-d', '-s', lifecycleName, 'sleep 600');
     tmux('set-option', '-t', replacementLifecycleId, '@hq_provider', 'terminal');
-    await withPhone(async (_connected, rpc) => {
+    const boundStopRequest = randomUUID();
+    let replacementView;
+    await withPhone(async (connected, rpc, reply) => {
+      assert.ok(connected.capabilities.includes('terminal:stop'));
       assert.deepEqual(await rpc('stop', actionArgs, stoppedRequest), stopResult);
+      const staleOpen = await reply('terminal:open', [lifecycleName, 90, 25, 'local', reviewedGeneration || '0'.repeat(64)]);
+      assert.match(staleOpen.error ?? '', /Terminal session changed/, 'A reviewed name must not open a replacement terminal');
+      assert.match(reviewedGeneration, /^[0-9a-f]{64}$/);
+      const replacement = await until('a fresh terminal generation after same-name replacement', async () => {
+        const row = (await rpc('inventory', [])).sessions.find((item) => item.id === lifecycleName && item.hostId === 'local');
+        return row?.terminalGeneration && row.terminalGeneration !== reviewedGeneration && row;
+      });
+      assert.match(replacement.terminalGeneration, /^[0-9a-f]{64}$/);
+      const current = await rpc('terminal:open', [lifecycleName, 90, 25, 'local', replacement.terminalGeneration]);
+      replacementView = current;
+      assert.equal((await rpc('terminal:ready', [current])).state.controller, null);
+      assert.match((await reply('terminal:stop', [current])).error, /Take control/);
+      await rpc('terminal:take', [current]);
+      assert.match((await reply('terminal:stop', [originalLifecycleView])).error, /Open the terminal/);
+      assert.equal(tmux('display-message', '-p', '-t', replacementLifecycleId, '#{session_name}'), lifecycleName);
+      assert.deepEqual(await rpc('terminal:stop', [current], boundStopRequest), stopResult);
+      assert.ok(!tmux('list-sessions', '-F', '#{session_name}').split('\n').includes(lifecycleName));
     });
-    assert.equal(tmux('display-message', '-p', '-t', replacementLifecycleId, '#{session_name}'), lifecycleName);
+    await withPhone(async (_connected, rpc) => {
+      assert.deepEqual(await rpc('terminal:stop', [replacementView], boundStopRequest), stopResult);
+    });
     console.log('PASS production phone interrupt, managed stop and hook cleanup, and receipt replay with same-name replacement');
+    console.log('PASS an obsolete terminal view cannot stop the replacement, and a reviewed stop receipt survives reconnect');
     const loopRequest = [loopName, 'local', loopFaultId];
     const loopReceipt = randomUUID();
     let loopOutcome;
@@ -1929,6 +2030,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     });
     assert.equal(readFileSync(transcript, 'utf8'), history);
     await closeDialog(window); // Hide the consumed link before opening the device list.
+    shortcut(window, 'ctrl+Home');
     await click(window, 'Remote access');
     await click(window, 'Revoke', true, 2);
     await until('device revoked from the native panel', async () => await get('/api/v1/state', { Cookie: newCookie }) === 401);
@@ -1981,7 +2083,17 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
       assert.equal(findText(window, 'Launch contestant').length, 0);
       assert.equal(findText(window, 'Run verification').length, 0);
       writeFileSync(path.join(evidence, 'native-deployed-exercise.png'), screen(window));
-      await click(window, 'Joint Exercises');
+      // Patch review scrolls the inner details panel. Scroll that same
+      // panel back until its summary is on screen before toggling it.
+      const summary = await until('Joint Exercises summary after patch review', () => {
+        const visible = findText(window, 'Joint Exercises')[0];
+        if (visible) return visible;
+        xdotool('click', '4');
+        return false;
+      });
+      xdotool('mousemove', '--window', window, ...summary, 'click', '1');
+      await until('exercise history collapsed', () =>
+        findText(window, 'Joint Exercises').length && !findText(window, 'Exercise history is').length);
       await survivors();
       console.log('PASS saved v1 exercise remains visible with its original live contestant and read-only patch review');
     }
@@ -2010,7 +2122,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     assert.ok(exists());
     assert.equal(await get('/api/v1/state', { Cookie: cookie }), 200);
     await click(window, 'Remote access');
-    await click(window, 'Quit AgentC2', true);
+    await quitFromRemoteAccess(window);
     await until('explicit Quit exits', () => !exists());
     assert.equal(desktop.exitCode, 0);
     assert.ok(await offline());
@@ -2070,8 +2182,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     });
     writeFileSync(path.join(evidence, 'native-terminal-control.png'), screen(window));
     console.log('PASS shared production terminal handles, I/O, resize, ownership handoff, and non-destructive detach');
-    if (appImageUpgrade) nativeControls(window, [['Remote access', 'PUSH_BUTTON', 'click']]);
-    else await click(window, 'Remote access');
+    await click(window, 'Remote access');
     await locate(window, 'Gateway running');
     if (appImageUpgrade) {
       nativeControls(window, [
@@ -2086,7 +2197,7 @@ sys.stdout.buffer.write(lib.gtk_clipboard_wait_for_text(clip) or b'')
     assert.equal(JSON.parse(readFileSync(state)).enabled, false);
     await survivors();
     if (appImageUpgrade) shortcut(window, 'ctrl+q');
-    else await click(window, 'Quit AgentC2', true);
+    else await quitFromRemoteAccess(window);
     await until('restarted desktop quits', () => !exists());
     assert.equal(desktop.exitCode, 0);
     await survivors();

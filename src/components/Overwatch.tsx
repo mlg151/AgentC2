@@ -19,6 +19,7 @@ export function Overwatch({ sessions, situation, attention, onSelect, onClose, s
   const currentPage = Math.min(page, pages - 1);
   const visible = useMemo(() => units.slice(currentPage * size, (currentPage + 1) * size), [units, currentPage, size]);
   const keys = visible.map((session) => session.key).join('\n');
+  const generations = visible.map((session) => session.terminalGeneration || '').join('\n');
   useEffect(() => { const frame = requestAnimationFrame(() => document.querySelector<HTMLElement>('[aria-label="Overwatch"] .overwatch-unit')?.focus()); return () => cancelAnimationFrame(frame); }, []);
   useEffect(() => {
     let cancelled = false;
@@ -34,7 +35,7 @@ export function Overwatch({ sessions, situation, attention, onSelect, onClose, s
     }
     void refresh();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [keys]);
+  }, [keys, generations]);
   useEffect(() => {
     function key(event: KeyboardEvent) {
       if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey || (event.target as HTMLElement)?.closest('input,select,textarea')) return;
@@ -47,7 +48,8 @@ export function Overwatch({ sessions, situation, attention, onSelect, onClose, s
   }, [visible, pages]);
   const close = useCallback(onClose, [onClose]);
   const content = <><header className="overwatch-header"><div><strong>AGENTC2 <span>/ OVERWATCH</span></strong><small>{units.length} runtime units · read-only session snapshots</small></div><div className="overwatch-controls"><label>Grid<select aria-label="Overwatch grid size" value={size} onChange={(event) => { setSize(Number(event.target.value)); setPage(0); }}><option value={12}>4 × 3</option><option value={16}>4 × 4</option></select></label><button className="button-secondary" onClick={standalone ? onDock : onUndock}>{standalone ? <Minimize2 size={14} /> : <ExternalLink size={14} />}{standalone ? 'Dock to main window' : 'Undock window'}</button>{!standalone ? <button className="button-secondary" onClick={onClose}><X size={14} />Close Overwatch <kbd>Esc</kbd></button> : null}</div></header><div className={`overwatch-grid${size === 16 ? ' grid-sixteen' : ''}`}>{visible.map((session, index) => {
-    const state = unitState(session, attention), preview = previews[session.key];
+    const state = unitState(session, attention), captured = previews[session.key];
+    const preview = captured?.error || captured?.terminalGeneration === session.terminalGeneration ? captured : undefined;
     const stale = !preview?.sampledAt || session.stale || clock - preview.sampledAt > 15000;
     return <button key={session.key} data-session-key={session.key} className={`overwatch-unit unit-${state.tone}`} aria-label={`Inspect unit ${situation.callsigns[session.key] || session.title}`} onClick={() => inspect(session)}><div className="overwatch-unit-heading"><kbd>{hints[index]}</kbd><strong>{situation.callsigns[session.key] || '—'} {session.provider.toUpperCase()}</strong><em>[{state.code}]</em></div><small title={session.cwd}>{session.hostName} · {session.branch ? `${session.branch} · ` : ''}{session.title}</small><pre>{preview?.text || 'Capturing read-only snapshot…'}</pre><span className="preview-time">{stale ? preview?.sampledAt ? 'Stale snapshot' : preview?.error ? 'Unavailable' : 'Waiting for snapshot' : `${Math.max(0, Math.round((clock - preview!.sampledAt!) / 1000))}s ago · snapshot`}</span></button>;
   })}{!units.length ? <p>No runtime units. Start or resume a session to inspect it here.</p> : null}</div>{error ? <p className="form-error" role="alert">{error}</p> : null}<footer className="overwatch-footer"><span>Snapshots never take control or resize terminals · select a unit to inspect</span><div><button className="icon-button" aria-label="Previous Overwatch page" disabled={currentPage === 0} onClick={() => setPage((value) => value - 1)}><ChevronLeft size={16} /></button><span>Page {currentPage + 1} of {pages}</span><button className="icon-button" aria-label="Next Overwatch page" disabled={currentPage + 1 >= pages} onClick={() => setPage((value) => value + 1)}><ChevronRight size={16} /></button></div></footer></>;

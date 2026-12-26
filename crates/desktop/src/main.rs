@@ -10,14 +10,20 @@ mod desktop_remote;
 mod dev_tunnel;
 mod exercises;
 mod loop_breaker;
+mod mission_board;
+mod onboarding;
 mod oporders;
 mod orchestration;
 mod peer_guard;
+mod project_inspector;
 mod reopen;
+mod scheduled_jobs;
 mod session_ops;
 mod session_tools;
 mod sitrep;
+mod telemetry;
 mod terminal;
+mod unattended;
 mod updates;
 mod workspace_source;
 mod worktree_ops;
@@ -128,7 +134,7 @@ fn with_terminal<R: tauri::Runtime>(
     chat: Option<ChatSnapshot>,
     inbox: Option<Inbox>,
     pin_export: WorkspaceExport,
-    chats: Option<Arc<agentc2_core::companion_gateway::Chats>>,
+    chats: Option<chat_bridge::ChatBridge>,
     cleanup: Option<Arc<agentc2_core::cleanup::CleanupService>>,
     peer_sync: Option<Arc<PeerSync>>,
 ) -> tauri::Builder<R> {
@@ -144,7 +150,7 @@ fn with_terminal<R: tauri::Runtime>(
         .manage(chat)
         .manage(inbox)
         .manage(pin_export)
-        .manage(chats.map(chat_bridge::ChatBridge::new))
+        .manage(chats)
         .manage(cleanup)
         .manage(peer_sync)
         .invoke_handler(tauri::generate_handler![
@@ -155,6 +161,7 @@ fn with_terminal<R: tauri::Runtime>(
             terminal_resize,
             terminal_take,
             terminal_inventory,
+            telemetry::telemetry_snapshot,
             terminal_attach,
             terminal_focus,
             terminal_detach,
@@ -165,6 +172,11 @@ fn with_terminal<R: tauri::Runtime>(
             terminal_interrupt,
             terminal_rename,
             terminal_previews,
+            project_inspector::inspect_project,
+            project_inspector::save_project_file,
+            onboarding::onboarding_discover,
+            onboarding::onboarding_verify,
+            onboarding::onboarding_complete,
             overwatch_undock,
             overwatch_dock,
             workspace_snapshot,
@@ -205,10 +217,17 @@ fn with_terminal<R: tauri::Runtime>(
             worktree_list,
             worktree_files,
             worktree_detail,
+            worktree_hunk,
             worktree_artifact,
+            worktree_checkpoints,
+            worktree_checkpoint_create,
+            worktree_checkpoint_restore,
             cleanup_preview,
             cleanup_execute,
             cleanup_state,
+            scheduled_jobs::scheduled_runs,
+            scheduled_jobs::scheduled_reconcile,
+            scheduled_jobs::scheduled_retry,
             remote_status,
             remote_save,
             remote_pair,
@@ -216,13 +235,14 @@ fn with_terminal<R: tauri::Runtime>(
             remote_tailscale,
             desktop_quit,
             updates::desktop_update,
-            centcom_state,
+            centcom_request,
             centcom_outcomes,
             centcom_coordination,
-            centcom_decide,
             specops_list,
             specops_launch,
             specops_control,
+            mission_board::mission_board_snapshot,
+            mission_board::mission_board_launch,
             specops_configure,
             peer_sync_configure,
             peer_sync_pair,
@@ -237,6 +257,7 @@ fn with_terminal<R: tauri::Runtime>(
 /// persists the inbox items and the durable replay cursors beside the
 /// acknowledgements.
 struct Inbox {
+    fleet: bool,
     home: std::path::PathBuf,
     /// Shared with the companion listener so phone and desktop acknowledgements
     /// commit to one store.
@@ -294,6 +315,7 @@ mod durable_attention_tests {
         // reducer does; working events never raise, so only the completion does.
         let items = {
             let inbox = Inbox {
+                fleet: false,
                 home: home.path().to_path_buf(),
                 log: Arc::new(reopen(attention.path())),
             };
@@ -307,6 +329,7 @@ mod durable_attention_tests {
         // A restart with the same retained log raises nothing new.
         {
             let inbox = Inbox {
+                fleet: false,
                 home: home.path().to_path_buf(),
                 log: Arc::new(reopen(attention.path())),
             };
@@ -324,6 +347,7 @@ mod durable_attention_tests {
         );
         {
             let inbox = Inbox {
+                fleet: false,
                 home: home.path().to_path_buf(),
                 log: Arc::new(reopen(attention.path())),
             };
@@ -335,6 +359,7 @@ mod durable_attention_tests {
         // inbox both persist, and the cursor still suppresses e2/e3.
         {
             let inbox = Inbox {
+                fleet: false,
                 home: home.path().to_path_buf(),
                 log: Arc::new(reopen(attention.path())),
             };
@@ -345,6 +370,7 @@ mod durable_attention_tests {
         }
         {
             let inbox = Inbox {
+                fleet: false,
                 home: home.path().to_path_buf(),
                 log: Arc::new(reopen(attention.path())),
             };
@@ -359,6 +385,30 @@ mod durable_attention_tests {
     }
 }
 
+fn structured_provider_failure(detail: &str) -> Option<&str> {
+    let category = detail
+        .strip_prefix("The provider reported a failed turn (Provider API ")
+        .and_then(|detail| detail.strip_suffix(")."))?;
+    if matches!(
+        category,
+        "rate_limit"
+            | "overloaded"
+            | "authentication_failed"
+            | "oauth_org_not_allowed"
+            | "account_on_hold"
+            | "billing_error"
+            | "invalid_request"
+            | "model_not_found"
+            | "server_error"
+            | "max_output_tokens"
+            | "cloud_credential_error"
+    ) {
+        Some(category)
+    } else {
+        None
+    }
+}
+
 /// Reduce every managed session's retained hook log from its durable cursor,
 /// persist the inbox and the cursors, and return the items for the renderer.
 ///
@@ -370,42 +420,83 @@ mod durable_attention_tests {
 /// once, exactly as the deployed reducer does — deduplication against the
 /// books is what keeps a restart from repeating an alert, never a seeded
 /// cursor that would silently skip older retained events.
+fn attention_ipc_detail(kind: &str, detail: &str) -> String {
+    if kind == "failed"
+        && let Some(category) = structured_provider_failure(detail)
+    {
+        return if category == "rate_limit" {
+            "The provider reported a rate limit. Review it in the session.".into()
+        } else {
+            // The exact whitelist makes this structured label safe to retain.
+            detail.into()
+        };
+    }
+    let lower = detail.to_ascii_lowercase();
+    if lower.starts_with("recent terminal output") {
+        return if lower.contains("rate limit")
+            || lower.contains("rate_limit")
+            || lower.contains("rate-limit")
+        {
+            agentc2_core::attention::RATE_LIMIT_INFERRED_DETAIL.into()
+        } else {
+            agentc2_core::attention::INFERRED_DETAIL.into()
+        };
+    }
+    if kind == "failed"
+        && (lower.contains("rate limit")
+            || lower.contains("rate_limit")
+            || lower.contains("rate-limit"))
+    {
+        return "The provider reported a rate limit. Review it in the session.".into();
+    }
+    match kind {
+        "completed" => "The provider reported that its turn finished.".into(),
+        "failed" => "The provider reported a failed turn.".into(),
+        "input" => "The provider reported an input or approval request.".into(),
+        _ => "The provider reported an attention event.".into(),
+    }
+}
+
 fn attention_items(inbox: &Inbox) -> Result<Vec<Value>, String> {
-    let mut sessions: std::collections::BTreeSet<String> = inbox
-        .log
-        .load()
-        .map_err(|_| "Could not read attention state")?
-        .cursors
-        .keys()
-        .cloned()
-        .collect();
-    if let Ok(entries) = std::fs::read_dir(inbox.home.join(hook_events::HOOK_ROOT)) {
-        for entry in entries.flatten() {
-            if let Ok(name) = entry.file_name().into_string() {
-                sessions.insert(name);
+    if !inbox.fleet {
+        let mut sessions: std::collections::BTreeSet<String> = inbox
+            .log
+            .load()
+            .map_err(|_| "Could not read attention state")?
+            .cursors
+            .keys()
+            .cloned()
+            .collect();
+        if let Ok(entries) = std::fs::read_dir(inbox.home.join(hook_events::HOOK_ROOT)) {
+            for entry in entries.flatten() {
+                if let Ok(name) = entry.file_name().into_string() {
+                    sessions.insert(name);
+                }
             }
         }
-    }
-    inbox
-        .log
-        .transaction(|state| {
-            for session in &sessions {
-                let events = hook_events::read_events(&inbox.home, session);
-                if events.is_empty() {
-                    continue;
+        inbox
+            .log
+            .transaction(|state| {
+                for session in &sessions {
+                    let events = hook_events::read_events(&inbox.home, session);
+                    if events.is_empty() {
+                        continue;
+                    }
+                    agentc2_core::attention_log::replay(state, session, &events);
                 }
-                agentc2_core::attention_log::replay(state, session, &events);
-            }
-            Ok(())
-        })
-        .map_err(|_| "Could not save attention state")?;
+                Ok(())
+            })
+            .map_err(|_| "Could not save attention state")?;
+    }
     let state = inbox
         .log
         .load()
         .map_err(|_| "Could not read attention state")?;
     let mut items = Vec::new();
     for item in &state.items {
-        items.push(serde_json::to_value(item).map_err(|_| "Could not read attention state")?);
+        let mut value = serde_json::to_value(item).map_err(|_| "Could not read attention state")?;
+        value["detail"] = json!(attention_ipc_detail(&item.kind, &item.detail));
+        items.push(value);
     }
     Ok(items)
 }
@@ -555,6 +646,19 @@ async fn worktree_detail(
 }
 
 #[tauri::command]
+async fn worktree_hunk(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::Hunk,
+        worktree_payload(&payload)?,
+    )
+    .await
+}
+
+#[tauri::command]
 async fn worktree_artifact(
     payload: String,
     preview: tauri::State<'_, Preview>,
@@ -562,6 +666,45 @@ async fn worktree_artifact(
     worktree_ops::request(
         &preview,
         worktree_ops::Action::Inspect,
+        worktree_payload(&payload)?,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn worktree_checkpoints(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::Checkpoints,
+        worktree_payload(&payload)?,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn worktree_checkpoint_create(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::CheckpointCreate,
+        worktree_payload(&payload)?,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn worktree_checkpoint_restore(
+    payload: String,
+    preview: tauri::State<'_, Preview>,
+) -> Result<Value, String> {
+    worktree_ops::request(
+        &preview,
+        worktree_ops::Action::CheckpointRestore,
         worktree_payload(&payload)?,
     )
     .await
@@ -602,6 +745,11 @@ fn workspace_snapshot(
             )
             .map_err(|_| "Workspace snapshot unavailable")?;
             data["writable"] = json!(true);
+            data["onboardingRequired"] = json!(
+                store
+                    .onboarding_required()
+                    .map_err(|_| "Workspace unavailable")?
+            );
             data
         }
         None => return Ok(Value::Null),
@@ -1270,16 +1418,33 @@ fn orchestration_or_err(
     state: &OrchestrationState,
 ) -> Result<Arc<orchestration::Orchestration>, String> {
     state.as_ref().cloned().ok_or_else(|| {
-        "Orchestration state is unavailable; check the .agentc2-preview directory".to_string()
+        "Orchestration is unavailable. Check the workspace directory and its owner.".to_string()
     })
 }
 
 #[tauri::command]
-async fn centcom_state(
+async fn centcom_request(
     orchestration: tauri::State<'_, OrchestrationState>,
+    remote: tauri::State<'_, Option<DesktopRemote>>,
+    method: String,
+    args: Vec<Value>,
 ) -> Result<Value, String> {
-    let orchestration = orchestration_or_err(orchestration.inner())?;
-    Ok(orchestration.centcom.lock().unwrap().public_state())
+    use agentc2_core::companion_gateway::Commander;
+    let engine = orchestration_or_err(orchestration.inner())?;
+    let controller = remote
+        .inner()
+        .as_ref()
+        .and_then(|remote| remote.control.as_ref().ok())
+        .cloned();
+    async_runtime::spawn_blocking(move || {
+        engine.invoke_with_updates(&method, &args, &|| Ok(()), &|state| {
+            if let Some(controller) = &controller {
+                controller.publish_commander(state);
+            }
+        })
+    })
+    .await
+    .map_err(|_| "Commander unavailable".to_owned())?
 }
 
 #[tauri::command]
@@ -1302,24 +1467,6 @@ async fn centcom_coordination(
         .lock()
         .unwrap()
         .read_coordination(&input)
-}
-
-/// A scoped Watch Officer decision: `collection` is `directive` or
-/// `automation`, `decision` is `approve` or `deny`.
-#[tauri::command]
-async fn centcom_decide(
-    orchestration: tauri::State<'_, OrchestrationState>,
-    collection: String,
-    id: String,
-    decision: String,
-) -> Result<(), String> {
-    let orchestration = orchestration_or_err(orchestration.inner())?;
-    let mut engine = orchestration.centcom.lock().unwrap();
-    match collection.as_str() {
-        "directive" => engine.decide_directive(&id, &decision),
-        "automation" => engine.decide_automation(&id, &decision),
-        other => Err(format!("Unknown orchestration collection: {other}")),
-    }
 }
 
 #[tauri::command]
@@ -1571,37 +1718,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         (workspace, None)
     };
-    if installed_workspace && let Some(WorkspaceHandle::Store(store)) = workspace.as_ref() {
-        startup.ssh = workspace_source::startup_ssh(&store.snapshot()?);
-    }
+    let startup_host_id =
+        if installed_workspace && let Some(WorkspaceHandle::Store(store)) = workspace.as_ref() {
+            let snapshot = store.snapshot()?;
+            let (host_id, ssh) = workspace_source::startup_host(&snapshot);
+            startup.ssh = ssh;
+            host_id
+        } else {
+            None
+        };
     let chat = chat.map(ChatSnapshot::load).transpose()?;
     let home = std::env::home_dir().ok_or("No home directory")?;
     // The Situation Room attaches the startup session itself; the preview
     // shell keeps the attachment inside the Rust side.
     let initial_session = startup.name.clone();
-    let mut preview = Preview::new(startup, home.clone());
+    let mut preview = Preview::new(startup, home.clone()).with_host_id(startup_host_id);
     // Only the explicit writable discovery path can authorize live SPECOPS
     // host access. Snapshots and no-workspace startup retain the preview host.
     let orchestration_workspace = match workspace.as_ref() {
         Some(WorkspaceHandle::Store(store)) => Some(Arc::clone(store)),
         _ => None,
     };
-    // The orchestration engines (CENTCOM + SPECOPS) for issue #103. Only the
-    // explicit `--orchestration` surface opens them, and even then only into an
-    // isolated preview directory — it never writes deployed Electron stores. An
-    // explicit recovery snapshot is imported read-only; ordinary preview open
-    // failures remain best-effort, while a requested recovery failure is fatal.
-    let orchestration: OrchestrationState = if orchestration_surface {
+    // The orchestration engines (CENTCOM + SPECOPS) for issue #103. Explicit
+    // `--orchestration` remains isolated; normal Situation Room reads the
+    // deployed SPECOPS store. Recovery sources are read-only, ordinary preview
+    // open failures remain best-effort, and a requested recovery failure is fatal.
+    let orchestration: OrchestrationState = if orchestration_surface || situation_room {
         let opened = if let Some(source) = orchestration_recovery {
             orchestration::Orchestration::open_with_workspace_and_recovery(
                 &home,
                 orchestration_workspace,
                 Some(source),
+                situation_room && !orchestration_surface,
             )
         } else if orchestration_workspace.is_none() {
             orchestration::Orchestration::open(&home)
         } else {
-            orchestration::Orchestration::open_with_workspace(&home, orchestration_workspace)
+            orchestration::Orchestration::open_with_workspace_and_recovery(
+                &home,
+                orchestration_workspace,
+                None,
+                situation_room && !orchestration_surface,
+            )
         };
         match opened {
             Ok(value) => Some(Arc::new(value)),
@@ -1714,6 +1872,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
             terminals
         });
+    if let (Some(engine), Some(registry)) = (&orchestration, &production_terminals) {
+        engine.attach_terminals(registry.clone())?;
+    }
     preview.terminals = production_terminals.clone();
     // The deployed cleanupMonitor: one due catch-up at startup, then one due
     // pass every sixty seconds. A pass that cannot verify the host or the
@@ -1733,13 +1894,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // resumes across restarts without recomputing a resume point. The desktop
     // and the companion share one store, so their acknowledgements commit
     // together.
-    let attention_log = match attention {
-        Some(directory) => {
-            let directory = std::path::absolute(directory)?;
-            Some(Arc::new(AttentionLog::open(&directory)?))
+    let attention_log = if let Some(directory) = attention {
+        Some(Arc::new(AttentionLog::open(&std::path::absolute(
+            directory,
+        )?)?))
+    } else if production_companion && let Some(store) = &companion_workspace {
+        let directory = store
+            .path()
+            .parent()
+            .ok_or("Missing workspace directory")?
+            .join("attention");
+        if !directory.exists() {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&directory)?;
         }
-        None => None,
+        Some(Arc::new(AttentionLog::open(&directory)?))
+    } else {
+        None
     };
+    if production_companion && let (Some(store), Some(log)) = (&companion_workspace, &attention_log)
+    {
+        unattended::start(store.clone(), log.clone());
+    }
     // The live structured chat: the #97 worker behind the gateway's handle-and-
     // subscription layer, on the host this preview targets. The registry is
     // built with or without the companion: the desktop's IPC bridge serves the
@@ -1758,12 +1939,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         target: target.clone(),
                         port: *port,
                     },
-                    ChatRoute::Local if cfg!(target_os = "linux") => chat_connect::ChatHost::Local,
+                    ChatRoute::Local if cfg!(any(target_os = "linux", windows)) => {
+                        chat_connect::ChatHost::Local
+                    }
                     ChatRoute::Local => return None,
                 };
                 Some(chat_connect::WorkerChatBackend::new(host))
             })
         });
+    let scheduled_jobs = companion_workspace
+        .as_ref()
+        .map(|store| {
+            scheduled_jobs::ScheduledJobs::new(
+                Arc::clone(store),
+                cleanup_service.clone(),
+                home.clone(),
+                production_chats.clone(),
+                attention_log.clone(),
+            )
+        })
+        .transpose()?;
+    if production_companion && let Some(jobs) = scheduled_jobs.clone() {
+        async_runtime::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                if let Err(error) = jobs.run_once().await {
+                    eprintln!("Scheduled jobs reconciliation failed: {error}");
+                }
+            }
+        });
+    }
     let chats = if let Some(hosts) = &production_chats {
         let route = match preview.selected_chat_host() {
             Some((target, port)) => ChatRoute::Ssh { target, port },
@@ -1823,8 +2030,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|task| (task, Arc::clone(chats)))
         })
         .transpose()?;
-    let bridge_chats = chats.clone();
+    let bridge_chats = chat_bridge::ChatBridge::new(chats.clone(), production_chats.clone());
     let inbox = attention_log.clone().map(|log| Inbox {
+        fleet: production_companion,
         home: home.clone(),
         log,
     });
@@ -1868,6 +2076,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cleanup_service.clone(),
         peer_sync,
     )
+    .manage(scheduled_jobs)
     .manage(orchestration)
     .on_window_event(|window, event| {
         if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
@@ -1972,6 +2181,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )),
                 Some(workspace),
             ) => {
+                if let Some(engine) = app.state::<OrchestrationState>().inner().clone() {
+                    let initial = engine.centcom.lock().unwrap().review_state();
+                    control.attach_commander(engine.clone(), initial)?;
+                    let sender = control.clone();
+                    async_runtime::spawn(async move {
+                        loop {
+                            let engine = engine.clone();
+                            let sender = sender.clone();
+                            let _ = async_runtime::spawn_blocking(move || {
+                                engine.reconcile(&|state| sender.publish_commander(state))
+                            })
+                            .await;
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        }
+                    });
+                }
                 let reviews = Arc::clone(app.state::<Arc<oporders::OpOrders>>().inner());
                 let oporder_store = Arc::clone(&workspace);
                 let oporder_cleanup = cleanup_service.clone();
@@ -2045,6 +2270,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attention_ipc_redacts_helper_controlled_detail() {
+        let detail = attention_ipc_detail(
+            "failed",
+            "Provider API rate_limit: secret prompt and response",
+        );
+        assert!(!detail.contains("secret"));
+        assert!(detail.contains("rate limit"));
+        assert_eq!(
+            attention_ipc_detail(
+                "input",
+                "The provider requested permission for secret_prompt"
+            ),
+            "The provider reported an input or approval request."
+        );
+        assert_eq!(
+            attention_ipc_detail("input", "Approval for rate_limit tool"),
+            "The provider reported an input or approval request."
+        );
+
+        for category in [
+            "rate_limit",
+            "overloaded",
+            "authentication_failed",
+            "oauth_org_not_allowed",
+            "account_on_hold",
+            "billing_error",
+            "invalid_request",
+            "model_not_found",
+            "server_error",
+            "max_output_tokens",
+            "cloud_credential_error",
+        ] {
+            let structured =
+                format!("The provider reported a failed turn (Provider API {category}).");
+            let redacted = attention_ipc_detail("failed", &structured);
+            assert_ne!(
+                redacted, "The provider reported a failed turn.",
+                "{category}"
+            );
+            if category == "rate_limit" {
+                assert!(redacted.contains("rate limit"));
+            } else {
+                assert_eq!(redacted, structured, "{category}");
+            }
+        }
+        // A label-like string with payload text is not a structured category;
+        // it must remain redacted rather than being echoed or trusted.
+        let injected = attention_ipc_detail(
+            "failed",
+            "The provider reported a failed turn (Provider API authentication_failed). secret prompt response api_key=do-not-leak",
+        );
+        assert_eq!(injected, "The provider reported a failed turn.");
+        assert!(!injected.contains("secret"));
+        assert!(!injected.contains("do-not-leak"));
+    }
 
     #[test]
     fn specops_ticks_select_only_running_missions() {
@@ -2382,6 +2664,137 @@ mod tests {
 
     #[cfg(feature = "preview-test")]
     #[test]
+    fn commander_decisions_require_reviewed_requests_in_native_ipc() {
+        use tauri::{
+            ipc::{CallbackFn, InvokeBody},
+            test,
+            webview::InvokeRequest,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let orchestration = Arc::new(orchestration::Orchestration::open(directory.path()).unwrap());
+        let app = with_terminal(
+            test::mock_builder()
+                .manage(Some(orchestration))
+                .manage(None::<DesktopRemote>),
+            Preview::new(Startup::default(), ".".into()),
+            None,
+            None,
+            None,
+            Arc::new(Mutex::new(None)),
+            None,
+            None,
+            None,
+        )
+        .build(tauri::generate_context!())
+        .unwrap();
+        let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let local = if cfg!(windows) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+        let reply = test::get_ipc_response(
+            &main,
+            InvokeRequest {
+                cmd: "centcom_decide".into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: local.parse().unwrap(),
+                body: InvokeBody::Json(
+                    json!({"collection":"directive","id":"fixture","decision":"deny"}),
+                ),
+                headers: Default::default(),
+                invoke_key: test::INVOKE_KEY.into(),
+            },
+        );
+        let error = reply.unwrap_err();
+        assert!(
+            error
+                .as_str()
+                .is_some_and(|error| error.contains("centcom_decide not allowed")
+                    || error.contains("Command centcom_decide not found")),
+            "Legacy unreviewed decision reached its handler: {error}"
+        );
+    }
+
+    #[cfg(feature = "preview-test")]
+    #[test]
+    fn worktree_and_preview_ipc_commands_are_registered_and_allowed() {
+        use tauri::{
+            ipc::{CallbackFn, InvokeBody},
+            test,
+            webview::InvokeRequest,
+        };
+        let app = with_terminal(
+            test::mock_builder(),
+            Preview::new(Startup::default(), ".".into()),
+            None,
+            None,
+            None,
+            Arc::new(Mutex::new(None)),
+            None,
+            None,
+            None,
+        )
+        .build(tauri::generate_context!())
+        .unwrap();
+        let main = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let local = if cfg!(windows) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+        for cmd in [
+            "worktree_checkpoints",
+            "worktree_checkpoint_create",
+            "worktree_checkpoint_restore",
+            "worktree_hunk",
+        ] {
+            let request = InvokeRequest {
+                cmd: cmd.into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: local.parse().unwrap(),
+                body: InvokeBody::Json(json!({"payload": "not-json"})),
+                headers: Default::default(),
+                invoke_key: test::INVOKE_KEY.into(),
+            };
+            // Reaching the command's payload validator proves both the native
+            // handler and the main-window capability allowed this real IPC call.
+            assert_eq!(
+                test::get_ipc_response(&main, request).unwrap_err(),
+                "Invalid worktree request",
+                "{cmd}"
+            );
+        }
+        let response = test::get_ipc_response(
+            &main,
+            InvokeRequest {
+                cmd: "terminal_open_dev_url".into(),
+                callback: CallbackFn(0),
+                error: CallbackFn(1),
+                url: local.parse().unwrap(),
+                body: InvokeBody::Json(
+                    json!({"name":"fixture","attachment":"stale","url":"invalid"}),
+                ),
+                headers: Default::default(),
+                invoke_key: test::INVOKE_KEY.into(),
+            },
+        );
+        assert_eq!(
+            response.unwrap_err(),
+            agentc2_core::dev_url::DevUrl::parse("invalid")
+                .err()
+                .unwrap()
+        );
+    }
+
+    #[cfg(feature = "preview-test")]
+    #[test]
     fn ipc_is_only_granted_to_the_local_main_window() {
         use tauri::{
             ipc::{CallbackFn, InvokeBody},
@@ -2419,6 +2832,7 @@ mod tests {
             Some(WorkspaceHandle::Snapshot(workspace)),
             Some(chat),
             Some(Inbox {
+                fleet: false,
                 home: directory.path().to_path_buf(),
                 log: Arc::new(AttentionLog::open(&attention_dir).unwrap()),
             }),
@@ -2541,6 +2955,12 @@ mod tests {
             ))
             .unwrap()
         );
+        let telemetry = test::get_ipc_response(&main, request("telemetry_snapshot", local))
+            .unwrap()
+            .deserialize::<serde_json::Value>()
+            .unwrap();
+        assert_eq!(telemetry["sessions"].as_array().unwrap().len(), 0);
+        assert_eq!(telemetry["partial"], true);
         let chat = test::get_ipc_response(&main, request("chat_snapshot", local))
             .unwrap()
             .deserialize::<serde_json::Value>()
@@ -2659,7 +3079,10 @@ mod tests {
             "Invalid working directory"
         );
         for (cmd, body) in [
-            ("terminal_stop", InvokeBody::default()),
+            (
+                "terminal_stop",
+                InvokeBody::Json(json!({"attachment":"detached"})),
+            ),
             ("terminal_interrupt", InvokeBody::default()),
             (
                 "terminal_rename",

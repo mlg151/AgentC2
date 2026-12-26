@@ -257,7 +257,7 @@ impl Output {
             return;
         }
         self.record_activity(bytes.len());
-        let sequence = self.mirror.feed(bytes);
+        let (sequence, dropped) = self.mirror.feed_chunk(bytes);
         if let Some(tail) = &mut self.startup_tail {
             tail.extend_from_slice(bytes);
             let found = STARTUP_MARKERS
@@ -289,10 +289,16 @@ impl Output {
                 );
             }
         }
-        self.publish(Event::Output {
-            sequence,
-            bytes: Arc::from(bytes),
-        });
+        if dropped {
+            // Viewers may have received the start of the discarded control.
+            // Reattach to the preserved screen at the next complete boundary.
+            self.subscribers.clear();
+        } else {
+            self.publish(Event::Output {
+                sequence,
+                bytes: Arc::from(bytes),
+            });
+        }
     }
 
     /// Keep subscribers and closure notifications bound to this stream.

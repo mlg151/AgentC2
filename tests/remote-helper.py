@@ -105,6 +105,39 @@ class StructuredInventory(unittest.TestCase):
         self.helper = {"__name__": "structured_inventory_fixture"}
         exec_sources(self.helper, (Path(__file__).resolve().parents[1] / "workers" / "remote.py"))
 
+    def test_inventory_projects_pending_request_ids_from_the_deployed_history_response(self):
+        fixture = Path(__file__).resolve().parent / "fixtures" / "chat-journal-v1" / "expected.json"
+        frozen = json.loads(fixture.read_text())["active"]
+        chat = dict(frozen["history"]["session"], cwd="", canStop=True)
+        pending = frozen["requests"]
+        with tempfile.TemporaryDirectory(prefix="agentc2-chat-inventory-") as directory:
+            home = Path(directory)
+            socket_path = home / ".cache" / "agentc2" / "chat-v1" / "worker.sock"
+            socket_path.parent.mkdir(parents=True)
+            socket_path.touch()
+            self.helper.update(HOME=home, require_tmux=lambda *_: None)
+            for probe in ("tmux_sessions", "codex_sessions", "claude_sessions",
+                          "antigravity_sessions", "opencode_sessions", "unmanaged_processes"):
+                self.helper[probe] = lambda *_: []
+            for page_session, requests, expected in [
+                (chat, pending, [pending[0]["requestId"]]),
+                (chat, [dict(pending[0], state="submitted")], [pending[0]["requestId"]]),
+                (chat, [], []),
+                (chat, None, None),
+                (chat, [{"state": "pending"}], None),
+                (dict(chat, id="different-conversation"), [], None),
+            ]:
+                with self.subTest(session=page_session["id"], expected=expected):
+                    page = dict(frozen["history"], session=page_session, events=[])
+                    if requests is not None:
+                        page["pendingRequests"] = requests
+                    replies = {"health": {"pid": 123}, "list": [chat], "history": page}
+                    self.helper["chat_remote"] = lambda payload: replies[payload["request"]["action"]]
+                    row, = self.helper["inventory"]({"allowUpgrade": False})["sessions"]
+                    self.assertEqual(row["resolvedRequestIds"], [])
+                    self.assertEqual(row.get("pendingRequestIds"), expected)
+                    self.assertNotIn("pendingRequests", row, "request bodies must not reach inventory")
+
     def test_worker_descendants_are_managed_but_unrelated_processes_remain_visible(self):
         rows = "200 1 python3 ?\n201 200 codex ?\n202 201 claude ?\n300 1 codex pts/1\n400 1 tmux:server ?\n401 400 agy ?\n"
         self.helper["run"] = lambda args, **kwargs: subprocess.CompletedProcess(args, 0, rows, "")
@@ -126,6 +159,31 @@ class StructuredInventory(unittest.TestCase):
 
 
 class ExitEvidence(unittest.TestCase):
+    def test_inventory_binds_a_terminal_only_when_the_observed_identity_is_still_present(self):
+        name = "hq-123456abcdef"
+        listing = "\t".join([name, "1000", "0", "codex", "/tmp", "0", "", "1001", "1234", "", "$4", "5678"])
+
+        def inventory(identity_after):
+            requests = []
+
+            def run(args, **_):
+                requests.append(args)
+                output = {"list-sessions": listing, "capture-pane": "Confirm? [y/n]", "display-message": identity_after}
+                return subprocess.CompletedProcess(args, 0, output[args[1]], "")
+
+            option = lambda _name, key: "codex" if key == "@hq_provider" else ""
+            with patch.dict(scope, {"run": run, "tmux_option": option}):
+                sessions = scope["tmux_sessions"]()
+            return sessions, requests
+
+        (original,), requests = inventory("5678|$4|1000")
+        self.assertEqual(original["tmuxIdentity"], {"server": 5678, "target": "$4", "created": 1000})
+        self.assertEqual(original["outputTail"], "Confirm? [y/n]")
+        capture = next(request for request in requests if request[1] == "capture-pane")
+        self.assertEqual(capture[capture.index("-t") + 1], "$4")
+        replaced, _ = inventory("5679|$4|1001")
+        self.assertEqual(replaced, [])
+
     def session(self, status="", record="1234:7", pid="1234", dead="1", managed=True):
         name = "hq-123456abcdef" if managed else "external"
         row = "\t".join([name, "1000", "0", "codex", "/tmp", dead, status, "1001", pid, record])

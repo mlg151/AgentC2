@@ -20,15 +20,55 @@ const path = require('node:path');
   const screenshots = process.env.AGENTC2_QA_SCREENSHOT_DIR || path.join(os.tmpdir(), 'agentc2-v0417-phone'); fs.mkdirSync(screenshots, { recursive: true });
   let browser, stopCoverage;
   sessions[0].canAttach = true;
+  sessions[1].canAttach = true;
   service.hostId = (id) => id;
-  service.terminals.open = async (client) => { service.terminals.handles.set('fixture-handle', { client }); return 'fixture-handle'; };
+  const terminalOpens = [];
+  service.terminals.open = async (client, ...args) => {
+    terminalOpens.push(args);
+    service.terminals.handles.set('fixture-handle', { client });
+    return 'fixture-handle';
+  };
   service.terminals.ready = async () => ({ text: 'Read-only phone fixture', sequence: 0, state: { id: 'fixture-handle', cols: 100, rows: 30, canControl: false, controller: { id: 'desktop', name: 'Desktop' }, exitCode: null, connection: 'connected' } });
   service.terminals.close = async () => { service.terminals.handles.delete('fixture-handle'); };
+  const chatId = 'chat-00000000000000000000000000000044';
+  const chatHandle = 'fixture-chat-view';
+  const chatCalls = [];
+  service.chats.open = async (sessionId, hostId) => {
+    chatCalls.push(['open', sessionId, hostId]);
+    return chatHandle;
+  };
+  service.chats.ready = async (handle) => {
+    assert.equal(handle, chatHandle);
+    return {
+      id: handle, cursor: 1, latestCursor: 1, retainedFrom: 1, hasMore: false, truncated: false,
+      pendingRequests: [], pendingCommands: [],
+      session: { id: chatId, state: 'idle', provider: 'codex', capabilities: { interrupt: true } },
+      state: { id: handle, sessionId: chatId, canControl: false, controller: { id: 'desktop', name: 'Desktop' }, connection: 'connected' },
+      events: [{ protocolVersion: 1, sessionId: chatId, itemId: 'opening-message', sequence: 1, timestamp: '2026-01-01T00:00:00Z', provider: 'codex', turnId: null, type: 'message.completed', data: { role: 'assistant', text: 'Read-only structured chat on Beta.' } }],
+    };
+  };
+  service.chats.close = async (handle) => { chatCalls.push(['close', handle]); };
   service.exercises = { list: async () => [], capabilities: async () => ({ codex: true, claude: true, antigravity: true }) };
   service.devUrls = async () => [{ url: 'http://localhost:5173', port: 5173, status: 'available', hostId: 'default', localUrl: null, error: null }];
   service.worktrees = async () => [];
   service.flashQueue = async () => [];
-  service.terminalPreviews = async () => [];
+  let snapshotGate = null;
+  service.terminalPreviews = async (keys) => {
+    await snapshotGate;
+    const alpha = sessions[0];
+    if (!keys.includes(alpha.key) || !alpha.terminalGeneration) return [];
+    return [{ key: alpha.key, terminalGeneration: alpha.terminalGeneration, sampledAt: Date.now(),
+      text: alpha.terminalGeneration === 'a'.repeat(64) ? 'Original generation snapshot' : 'Replacement generation snapshot' }];
+  };
+  service.searchHistory = async (query, keys) => {
+    if (query === 'single host output') {
+      assert.deepEqual(keys, [sessions[0].key, sessions[3].key]);
+      return { matches: [{ key: sessions[0].key, line: 3, excerpt: 'Fixture output retained on Alpha' }], total: 1, searched: 2, errors: [], truncated: false };
+    }
+    assert.equal(query, 'fixture output');
+    assert.deepEqual(keys, [sessions[1].key]);
+    return { matches: [{ key: sessions[1].key, line: 8, excerpt: 'Fixture output retained on Beta' }], total: 1, searched: 1, errors: [], truncated: false };
+  };
   service.cleanup = { state: async () => ({ lastRuns: {}, results: [] }) };
   service.updateMetadata = async (key, patch) => { store.data.workspace.metadata[key] = { ...store.data.workspace.metadata[key], ...patch }; events.emit('state:updated'); return store.data.workspace.metadata[key]; };
   try {
@@ -108,7 +148,49 @@ const path = require('node:path');
     for (const [label, title] of [['Search history', 'Search session history'], ['Joint Exercises', 'Joint Exercises'], ['Clean up history', 'Session cleanup'], ['Overwatch', 'Overwatch']]) {
       await page.getByRole('button', { name: label, exact: true }).click();
       const modal = page.getByRole('dialog', { name: title, exact: true });
-      await modal.waitFor(); await page.keyboard.press('Escape'); await modal.waitFor({ state: 'hidden' });
+      await modal.waitFor();
+      if (label === 'Search history') {
+        await modal.getByRole('combobox', { name: 'Host' }).selectOption('beta');
+        await modal.getByRole('textbox', { name: 'Search retained history' }).fill('fixture output');
+        await modal.getByRole('button', { name: 'Search', exact: true }).click();
+        await modal.getByRole('button', { name: /Beta managed · Beta host · line 8.*Fixture output retained on Beta/ }).waitFor();
+        await modal.getByRole('status').getByText('1 match in 1 session', { exact: true }).waitFor();
+        await page.screenshot({ path: path.join(screenshots, 'phone-history-search.png') });
+        sessions[1].canAttach = false;
+        events.emit('inventory:updated', await service.inventory());
+        const hostPicker = modal.getByRole('combobox', { name: 'Host' });
+        await hostPicker.getByRole('option', { name: 'Unavailable host (beta)', exact: true }).waitFor({ state: 'attached' });
+        assert.equal(await modal.getByRole('button', { name: 'Search', exact: true }).isDisabled(), true);
+        assert.equal(await modal.getByRole('button', { name: /Fixture output retained on Beta/ }).count(), 0);
+        await modal.getByRole('status').getByText('Choose an available host to continue.', { exact: true }).waitFor();
+        await page.screenshot({ path: path.join(screenshots, 'phone-history-host-unavailable.png') });
+        await hostPicker.selectOption('default');
+        await hostPicker.waitFor({ state: 'hidden' });
+        await modal.getByRole('textbox', { name: 'Search retained history' }).fill('single host output');
+        await modal.getByRole('button', { name: 'Search', exact: true }).click();
+        await modal.getByRole('button', { name: /Alpha managed · Alpha host · line 3.*Fixture output retained on Alpha/ }).waitFor();
+        sessions[1].canAttach = true;
+        events.emit('inventory:updated', await service.inventory());
+        await hostPicker.waitFor();
+      }
+      if (label === 'Overwatch') {
+        sessions[0].terminalGeneration = 'a'.repeat(64);
+        events.emit('inventory:updated', await service.inventory());
+        const alpha = modal.getByRole('button', { name: 'Inspect unit Alpha managed', exact: true });
+        await alpha.getByText('Original generation snapshot', { exact: true }).waitFor();
+        let releaseSnapshot;
+        snapshotGate = new Promise((resolve) => { releaseSnapshot = resolve; });
+        sessions[0].terminalGeneration = 'b'.repeat(64);
+        events.emit('inventory:updated', await service.inventory());
+        await alpha.getByText('Capturing read-only snapshot…', { exact: true }).waitFor();
+        assert.equal(await alpha.getByText('Original generation snapshot', { exact: true }).count(), 0);
+        releaseSnapshot();
+        snapshotGate = null;
+        await alpha.getByText('Replacement generation snapshot', { exact: true }).waitFor();
+        delete sessions[0].terminalGeneration;
+        events.emit('inventory:updated', await service.inventory());
+      }
+      await page.keyboard.press('Escape'); await modal.waitFor({ state: 'hidden' });
       await page.getByRole('button', { name: 'Tools', exact: true }).click();
     }
     await page.getByRole('button', { name: 'Flash Traffic', exact: true }).click();
@@ -133,6 +215,53 @@ const path = require('node:path');
     assert.equal(store.data.workspace.metadata[sessions[0].key].project, 'Phone project');
     assert.equal(store.data.workspace.metadata[sessions[0].key].notes, 'Phone handoff');
     assert.equal(store.data.workspace.selectedKey, null, 'Phone changes must preserve desktop selection');
+
+    await page.getByRole('button', { name: 'Sessions', exact: true }).click();
+    const liveChat = unit('hq-444444444444', 'Beta live chat', {
+      key: 'beta/tmux:hq-444444444444', hostId: 'beta', hostName: 'Beta host',
+      transport: 'chat', chatSessionId: chatId, canAttach: true,
+    });
+    sessions.push(liveChat);
+    store.data.attention.push({ id: 'beta-chat-alert', sessionKey: liveChat.key, hostId: 'beta',
+      title: liveChat.title, provider: 'codex', createdAt: new Date().toISOString(), acknowledged: false,
+      signature: 'beta-chat-alert', kind: 'input', confidence: 'confirmed', detail: 'Review the pending chat request',
+      sessionIdentity: { transport: 'chat', chatSessionId: chatId } });
+    events.emit('inventory:updated', await service.inventory());
+    events.emit('state:updated');
+    await page.getByRole('button', { name: /^Attention/ }).click();
+    const chatAlert = page.locator('.phone-attention').filter({ hasText: liveChat.title });
+    await chatAlert.getByRole('button', { name: 'Open session' }).click();
+    const chat = page.getByLabel('Structured agent chat');
+    await chat.getByText('Read-only structured chat on Beta.', { exact: true }).waitFor();
+    assert.deepEqual(chatCalls, [['open', chatId, 'beta']]);
+    assert.equal(await chat.getByRole('textbox', { name: 'Message to agent' }).isDisabled(), true);
+    await page.screenshot({ path: path.join(screenshots, 'phone-live-chat-observer.png'), fullPage: true });
+    liveChat.chatSessionId = 'chat-00000000000000000000000000000045';
+    events.emit('inventory:updated', await service.inventory());
+    await page.getByText('The selected session changed. Choose the current session from the list.', { exact: true }).waitFor();
+    assert.deepEqual(chatCalls, [['open', chatId, 'beta'], ['close', chatHandle]]);
+    await page.getByRole('button', { name: 'Back to sessions', exact: true }).click();
+    await rows.filter({ hasText: 'Beta live chat' }).waitFor();
+    await page.getByRole('button', { name: /^Attention/ }).click();
+    assert.equal(await chatAlert.getByRole('button', { name: 'Open session' }).isDisabled(), true);
+    await page.getByRole('button', { name: 'Sessions', exact: true }).click();
+
+    sessions[0].terminalGeneration = 'a'.repeat(64);
+    events.emit('inventory:updated', await service.inventory());
+    await rows.filter({ hasText: 'Alpha managed' }).click();
+    await page.getByText('Viewing · Desktop controls', { exact: true }).waitFor();
+    const openCount = terminalOpens.length;
+    sessions[0].terminalGeneration = 'b'.repeat(64);
+    events.emit('inventory:updated', await service.inventory());
+    await page.getByText('The selected session changed. Choose the current session from the list.', { exact: true }).waitFor();
+    assert.equal(terminalOpens.length, openCount, 'The replacement must not be opened without a new selection');
+    assert.equal(terminalOpens.at(-1)[4], 'a'.repeat(64));
+    await page.screenshot({ path: path.join(screenshots, 'phone-terminal-replaced.png') });
+    await page.getByRole('button', { name: 'Back to sessions', exact: true }).click();
+    await rows.filter({ hasText: 'Alpha managed' }).click();
+    await page.getByText('Viewing · Desktop controls', { exact: true }).waitFor();
+    assert.equal(terminalOpens.at(-1)[4], 'b'.repeat(64));
+    assert.ok(terminalOpens.some((args) => args.length === 4), 'Legacy inventory still uses the deployed open arguments');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true); assert.deepEqual(errors, []);
     console.log('PASS phone workflow navigation, private HTTP host/preset/OpOrder IDs, notes/project synchronization, and responsive layout');
   } finally { if (stopCoverage) await stopCoverage(); await browser?.close(); }

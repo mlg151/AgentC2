@@ -58,6 +58,21 @@ pub struct CachedUnit {
     pub title: String,
     pub state: String,
     pub updated_at: Option<String>,
+    #[serde(
+        default = "default_terminal_transport",
+        skip_serializing_if = "is_terminal_transport"
+    )]
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_session_id: Option<String>,
+}
+
+fn default_terminal_transport() -> String {
+    "terminal".to_string()
+}
+
+fn is_terminal_transport(transport: &String) -> bool {
+    transport == "terminal"
 }
 
 #[derive(Deserialize)]
@@ -441,6 +456,11 @@ fn valid_unit(host: &str, unit: &CachedUnit) -> bool {
             .updated_at
             .as_deref()
             .is_none_or(|at| valid_text(at, 80))
+        && matches!(unit.transport.as_str(), "terminal" | "chat")
+        && unit
+            .chat_session_id
+            .as_deref()
+            .is_none_or(|id| valid_text(id, 300))
 }
 
 fn invalid() -> io::Error {
@@ -448,4 +468,30 @@ fn invalid() -> io::Error {
         io::ErrorKind::InvalidData,
         "Invalid deployed workspace snapshot",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cached_units_keep_chat_transport_and_legacy_terminal_default() {
+        let mut document: Value =
+            serde_json::from_slice(include_bytes!("../../../tests/fixtures/workspace-v1.json"))
+                .unwrap();
+        document["cachedUnits"]["primary"][0]["transport"] = json!("chat");
+        document["cachedUnits"]["primary"][0]["chatSessionId"] = json!("chat-123");
+        let snapshot = WorkspaceSnapshot::parse(&serde_json::to_vec(&document).unwrap()).unwrap();
+        let chat = &snapshot.hosts[0].units[0];
+        assert_eq!(chat.transport, "chat");
+        assert_eq!(chat.chat_session_id.as_deref(), Some("chat-123"));
+        let terminal = snapshot
+            .hosts
+            .iter()
+            .flat_map(|host| &host.units)
+            .find(|unit| unit.id == "plain-terminal")
+            .unwrap();
+        assert_eq!(terminal.transport, "terminal");
+    }
 }

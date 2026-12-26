@@ -1,5 +1,15 @@
 # Joint Exercises
 
+## Race / Compare
+
+Open **Race / Compare** in the native desktop header. Choose two or three provider configurations and one shared prompt, primary checkout, base ref, and optional verification command. **Launch race** creates one durable exercise and dispatches each contestant through the existing managed worktree launch flow; agents then run concurrently. Partial or uncertain launches stay recorded and are never replayed automatically.
+
+**Compare diff & tests** inspects every launched racer and renders their tracked patches side by side with saved verification status. Use **Mark complete** and **Run verification** for each racer, then **Choose winner** to bind the existing exact-revision promotion preview. **Apply winner** requires explicit approval. After promotion, inactive losers can be archived only after confirmation; the existing backend still requires owned, inactive, clean, and merged worktrees.
+
+![Race launch and side-by-side comparison](screenshots/race-compare-desktop.png)
+
+![Narrow race comparison](screenshots/race-compare-narrow.png)
+
 Open **Joint Exercises** with Command mode (`Ctrl+Space`, then `B`). Select one SSH host, the primary Git checkout, a base ref, a shared task, two or three contestants, and an optional verification command. Each contestant can use its own provider preset and Rules of Engagement profile. The selected provider binaries must be installed on the host; launch failures remain visible and can be retried.
 
 ![Joint Exercise side-by-side comparison](screenshots/exercise-review.png)
@@ -16,6 +26,6 @@ The comparison displays each tracked patch, omitted untracked files, warnings, v
 
 Losing branches, worktrees, and provider conversations are preserved. After promotion, the exercise view offers a separate archive action only for an owned, inactive, clean, merged loser. Stop a managed loser through its session controls first. Dirty, active, or unmerged worktrees remain available for manual review.
 
-The exercise definition and verification evidence live in the desktop's private `workspace.json`; ownership records live in the SSH account's private `~/.cache/agent-hq/worktrees/records`. Removing either record outside the app can prevent recovery. The desktop limits the exercise list to the latest 50 records and does not auto-delete remote worktrees.
+The exercise definition and verification evidence live in `rust-exercises.json` in the desktop's private data directory. Ownership records live in the SSH account's private `~/.cache/agent-hq/worktrees/records`. Removing either record outside the app can prevent recovery. The desktop limits the exercise list to the latest 50 records and does not auto-delete remote worktrees.
 
-Validation: `npm run test:ci`, `python3 tests/exercises.py`, and on an isolated SSH host `AGENTC2_HOST=... xvfb-run -a npm run test:exercises`. The live fixture uses shell presets for Codex and Claude labels to test routing, ownership, verification, and promotion without requiring account login. Actual provider completion semantics depend on the installed CLI and require separate live provider testing.
+Validation: `npm run test:ci`, `python3 tests/exercises.py`, `npm run build:rust-preview && node tests/race-compare.cjs`, and on an isolated SSH host `AGENTC2_HOST=... xvfb-run -a npm run test:exercises`. The live fixture uses shell presets for Codex and Claude labels to test routing, ownership, verification, and promotion without requiring account login. Actual provider completion semantics depend on the installed CLI and require separate live provider testing.

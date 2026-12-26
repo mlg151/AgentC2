@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const { phoneComponent } = require('./fixtures/phone-component.cjs');
 (async () => {
   const calls = [], listeners = new Map(), opened = [], copied = [];
-  let links, selection = true, uploadFailure, clipboardFailure, loopResult, confirmLoop = false;
+  let links, selection = true, uploadFailure, clipboardFailure, loopResult, confirmLoop = false, finishPaste;
   const output = [], inputs = new Set();
   const terminalLinks = require('./helpers/load-renderer.cjs').loadRenderer('terminalLinks.ts', {
     '@xterm/addon-web-links': { WebLinksAddon: class { constructor(activate) { links = (url) => activate({}, url); } } },
@@ -26,6 +26,7 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
     }
     if (name === 'terminal:history') return { text: 'First line\nsecond LINE', truncated: false };
     if (name === 'terminal:take') return { ...state, canControl: true };
+    if (name === 'terminal:write' && args[1] === 'reviewed draft') return new Promise((resolve) => { finishPaste = resolve; });
     if (name === 'image:upload') { if (uploadFailure) throw uploadFailure; return uploadPath; }
     if (name === 'tunnel:open') return 'https://desktop.ts.net:8443/handoff/once';
     if (name === 'loop:review') return loopResult;
@@ -68,6 +69,15 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   assert.deepEqual(calls.at(-1), ['interrupt', props.session.id, 'host']);
   await click('Stop');
   assert.ok(!calls.some(([name]) => name === 'stop'));
+  confirmLoop = true;
+  view.render({ ...props, capabilities: ['terminal:stop', 'image:upload', 'tunnel:list', 'tunnel:open'] });
+  await click('Stop');
+  assert.deepEqual(calls.at(-1), ['terminal:stop', 'handle']);
+  assert.ok(!calls.some(([name]) => name === 'stop'));
+  view.render(props);
+  await click('Stop');
+  assert.deepEqual(calls.at(-1), ['stop', props.session.id, 'host']);
+  confirmLoop = false;
   const image = () => view.find((node) => node.type === 'input' && node.props.type === 'file');
   assert.equal(image().props.disabled, false);
   image().props.onChange({ target: { files: [{}], value: 'chosen' } }); await view.flush(); assert.ok(calls.some(([method, id, data]) => method === 'image:upload' && id === 'handle' && data === 'PNGDATA')); assert.equal(view.find((node) => node.type === 'textarea').props.value, "'/tmp/phone image.png'");
@@ -135,6 +145,15 @@ const { phoneComponent } = require('./fixtures/phone-component.cjs');
   view.render(props);
   await click('Stop');
   assert.deepEqual(calls.at(-1), ['stop', props.session.id, 'host']);
+  view.find((node) => node.type === 'textarea').props.onChange({ target: { value: 'reviewed draft' } });
+  view.render();
+  const beforePaste = calls.length;
+  view.find((node) => node.type === 'form').props.onSubmit({ preventDefault() {} });
+  listeners.get('terminal:state')({ ...state, canControl: false });
+  view.render();
+  finishPaste(); await view.flush();
+  assert.deepEqual(calls.slice(beforePaste), [['terminal:write', 'handle', 'reviewed draft']]);
+  assert.equal(view.find((node) => node.type === 'textarea').props.value, 'reviewed draft');
   listeners.get('terminal:exit')({ id: 'handle', code: 3 });
   view.render();
   assert.match(view.text(view.tree), /connection closed \(3\)/);

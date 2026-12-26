@@ -1,4 +1,4 @@
-.rust-cleanup .dialog-backdrop {
+:is(.rust-cleanup, .rust-scheduled-jobs) .dialog-backdrop {
   position: fixed;
   inset: 0;
   z-index: 30;
@@ -6,7 +6,7 @@
   place-items: center;
   background: rgb(0 0 0 / 65%);
 }
-.rust-cleanup .create-dialog {
+:is(.rust-cleanup, .rust-scheduled-jobs) .create-dialog {
   box-sizing: border-box;
   width: min(43rem, calc(100vw - 2rem));
   max-height: 88dvh;
@@ -17,24 +17,22 @@
   border-radius: 0.45rem;
   background: #101719;
 }
-.rust-cleanup .dialog-heading,
-.rust-cleanup .inline-actions,
-.rust-cleanup .form-grid {
+:is(.rust-cleanup, .rust-scheduled-jobs) :is(.dialog-heading, .inline-actions, .form-grid) {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.7rem;
 }
-.rust-cleanup .dialog-heading {
+:is(.rust-cleanup, .rust-scheduled-jobs) .dialog-heading {
   align-items: start;
   justify-content: space-between;
 }
-.rust-cleanup h2,
-.rust-cleanup h3 {
+:is(.rust-cleanup, .rust-scheduled-jobs) :is(h2, h3) {
   margin: 0;
   font-size: 1.1rem;
 }
-.rust-cleanup .cleanup-body {
+.rust-cleanup .cleanup-body,
+.rust-scheduled-jobs .scheduled-jobs-body {
   display: grid;
   gap: 0.85rem;
   overflow: auto;
@@ -45,13 +43,15 @@
   justify-self: start;
 }
 .rust-cleanup label:not(.checkbox-label),
+.rust-scheduled-jobs label:not(.checkbox-label),
 .rust-cleanup .cleanup-preview,
-.rust-cleanup fieldset {
+:is(.rust-cleanup, .rust-scheduled-jobs) fieldset {
   display: grid;
   gap: 0.5rem;
 }
 .rust-cleanup .cleanup-item,
-.rust-cleanup fieldset {
+.rust-scheduled-jobs .attention-card,
+:is(.rust-cleanup, .rust-scheduled-jobs) fieldset {
   min-width: 0;
   margin: 0;
   padding: 0.7rem;
@@ -63,14 +63,43 @@
   max-height: 10rem;
   overflow: auto;
 }
-.rust-cleanup .field-note,
+:is(.rust-cleanup, .rust-scheduled-jobs) .field-note,
 .rust-cleanup .cleanup-result {
   font-size: 0.875rem;
 }
-.rust-cleanup .form-error,
-.rust-cleanup .danger-text {
+:is(.rust-cleanup, .rust-scheduled-jobs) :is(.form-error, .danger-text) {
   color: #ffc3bb;
 }
-.rust-cleanup :is(button, select, input):disabled {
+:is(.rust-cleanup, .rust-scheduled-jobs) :is(button, select, input):disabled {
   opacity: 0.6;
+}
+.rust-scheduled-jobs .dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+}
+.rust-scheduled-jobs .attention-card + .attention-card {
+  margin-top: 0.7rem;
+}
+.rust-scheduled-jobs .attention-card-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+.rust-scheduled-jobs :is(button, select, input, textarea) {
+  font: inherit;
+  color: inherit;
+  background: #0a1012;
+  border: 1px solid #365752;
+  border-radius: 0.3rem;
+  padding: 0.3rem 0.5rem;
+}
+.rust-scheduled-jobs .button-primary {
+  background: #35def4;
+  color: #08141e;
+  font-weight: 600;
+}
+.rust-scheduled-jobs input[type=checkbox] {
+  accent-color: #35def4;
 }

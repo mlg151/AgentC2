@@ -10,6 +10,7 @@ use std::{
 use axum::extract::ws::WebSocket;
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{
     sync::{Mutex as AsyncMutex, Semaphore, watch},
     time::Instant,
@@ -37,26 +38,52 @@ use super::{
 pub(super) mod exercises;
 #[cfg(feature = "development-preview")]
 pub(super) mod previews;
+mod reads;
 pub(super) mod sitrep;
 mod tools;
 pub use exercises::PhoneExerciseRequest;
 pub use tools::TerminalTool;
 use tools::{FlashCache, RunTerminalTool};
 
-pub(super) const RPCS: [&str; 9] = [
+pub(super) const RPCS: [&str; 11] = [
     "terminal:open",
     "terminal:ready",
     "terminal:state",
     "terminal:history",
+    "terminal:previews",
+    "terminal:search",
     "terminal:take",
     "terminal:release",
     "terminal:write",
     "terminal:resize",
     "terminal:close",
 ];
-pub(super) const LIFECYCLE_RPCS: [&str; 4] = ["stop", "interrupt", "flash:decide", "image:upload"];
+pub(super) const LIFECYCLE_RPCS: [&str; 5] = [
+    "stop",
+    "terminal:stop",
+    "interrupt",
+    "flash:decide",
+    "image:upload",
+];
 pub(super) const LOOP_RPCS: [&str; 3] = ["loop:review", "loop:interrupt", "loop:reset"];
 const VIEWS_PER_SOCKET: usize = 4;
+
+// Bind a phone's review to both the configured endpoint and the tmux session.
+// Keep the server PID and tmux ID out of the paired inventory.
+pub(super) fn terminal_generation(route: &ConfiguredRoute, identity: &TmuxIdentity) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"AgentC2 terminal generation v1\0");
+    digest.update((route.id.len() as u64).to_be_bytes());
+    digest.update(route.id.as_bytes());
+    if let Some((target, port)) = &route.ssh {
+        digest.update(b"ssh");
+        digest.update(port.to_be_bytes());
+        digest.update(target.as_bytes());
+    }
+    digest.update(b"\0");
+    digest.update(identity.generation().as_bytes());
+    format!("{:x}", digest.finalize())
+}
 
 /// A live, shared attachment. Its writer owns the actual PTY. Dropping the
 /// last viewer closes the input channel and ends only the attachment client.
@@ -258,6 +285,96 @@ impl Terminals {
         self.current(&terminal.route)
     }
 
+    /// Inspect without creating a terminal view. A command is admitted only
+    /// against the exact same tmux generation, route and controller as review.
+    pub async fn commander_target(
+        &self,
+        key: &str,
+        send: Option<(&Value, &str)>,
+        authorize: &dyn Fn() -> Result<(), String>,
+    ) -> Result<Value, crate::centcom::DirectiveFailure> {
+        use crate::centcom::DirectiveFailure as Failure;
+        let (host, name) = key
+            .split_once("/tmux:")
+            .ok_or_else(|| Failure::new("Choose a qualified terminal"))?;
+        let route = self
+            .desktop_route(host)
+            .ok_or_else(|| Failure::new("Host is unavailable"))?;
+        let session = list_live_terminals(route.route(), &self.home)
+            .await
+            .map_err(|_| Failure::new("Cannot verify the live roster"))?
+            .into_iter()
+            .find(|s| {
+                s.row.id == name
+                    && s.row.state == "live"
+                    && s.row.kind == "managed"
+                    && s.chat_session_id.is_none()
+            })
+            .ok_or_else(|| Failure::new("No live managed terminal matches the target"))?;
+        let slot = {
+            let mut records = self
+                .records
+                .lock()
+                .map_err(|_| Failure::new("Registry unavailable"))?;
+            Arc::clone(records.entry((route.clone(), name.to_owned())).or_default())
+        };
+        let current = slot.lock().await;
+        let attached = current.upgrade();
+        let _permit = if let Some(source) = attached {
+            if source.identity != session.identity || !source.desktop_has_control() {
+                return Err(Failure::new(
+                    "The desktop does not control the current target",
+                ));
+            }
+            Some(source.desktop_action().map_err(Failure::new)?)
+        } else {
+            None
+        };
+        let evidence = json!({"identity":{"key":key,"generation":session.identity.generation(),"provider":session.row.provider,
+            "route":crate::centcom::fingerprint(&json!(route.ssh))},"controller":_permit.as_ref().map(|_|"desktop")});
+        let Some((expected, text)) = send else {
+            return Ok(evidence);
+        };
+        if expected != &evidence
+            || !route.current(&self.workspace)
+            || text.trim().is_empty()
+            || text.len() > 4096
+            || text.chars().any(char::is_control)
+        {
+            return Err(Failure::new(
+                "The target changed or the reviewed single-line input is invalid",
+            ));
+        }
+        let bytes = text
+            .bytes()
+            .chain([13])
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>();
+        let mut args = vec!["send-keys", "-t", session.identity.target(), "-H"];
+        args.extend(bytes.iter().map(String::as_str));
+        let guarded = session
+            .identity
+            .guard_managed(name, session.row.provider, &args);
+        // The live roster and ownership checks may wait on SSH or another
+        // terminal action. Recheck the caller after that wait, at dispatch.
+        authorize().map_err(Failure::new)?;
+        let output = run_tmux_output(
+            route.route(),
+            &self.home,
+            &guarded.each_ref().map(String::as_str),
+        )
+        .await
+        .map_err(|_| {
+            Failure::uncertain("tmux receipt unavailable. Inspect the unit before any retry.")
+        })?;
+        if !output.is_empty() {
+            return Err(Failure::new("The managed session changed"));
+        }
+        Ok(
+            json!({"state":"completed","sessionId":key,"commandId":uuid::Uuid::new_v4().to_string(),"operation":"unit.send","receipt":"tmux acknowledged input"}),
+        )
+    }
+
     /// Resolve a workspace id through the same enabled, unambiguous routes as
     /// desktop_open. Neither inventory nor attachment accepts an IPC address.
     pub fn desktop_route(&self, id: &str) -> Option<ConfiguredRoute> {
@@ -267,17 +384,49 @@ impl Terminals {
     }
 
     /// The desktop shares the bounded, host-verified tmux probes with the
-    /// companion, without its cached conversations or chat placeholders.
-    pub async fn desktop_inventory(&self) -> Result<(Vec<String>, Vec<Value>), String> {
+    /// companion. Board projection additionally retains chat placeholders and
+    /// terminal exit states; the ordinary roster remains live-terminal-only.
+    pub async fn desktop_inventory(
+        &self,
+        board: bool,
+    ) -> Result<(Vec<String>, Vec<Value>), String> {
         let hosts = self.roster().await;
         let document = self
             .workspace
             .current_document()
             .map_err(|error| error.to_string())?;
-        Ok(Self::desktop_rows(hosts, &document))
+        Ok(Self::desktop_rows(hosts, &document, board))
     }
 
-    fn desktop_rows(hosts: Vec<HostTerminals>, document: &Value) -> (Vec<String>, Vec<Value>) {
+    /// A manual retry only probes the selected, still-enabled route. Do not
+    /// republish the partial result as a whole-fleet cache entry.
+    pub async fn retry_desktop_host(&self, id: &str) -> Result<(Vec<String>, Vec<Value>), String> {
+        let hosts = self
+            .workspace
+            .configured_hosts()
+            .map_err(|err| err.to_string())?;
+        let route = ConfiguredRoute::enabled(&hosts)
+            .into_iter()
+            .find(|route| route.id == id)
+            .ok_or_else(|| "Unknown or disabled host".to_owned())?;
+        let mut cached = self.roster.lock().await;
+        *cached = None;
+        if let Ok(mut hints) = self.desktop_hints.lock() {
+            hints.retain(|(host, _), _| host.id != id);
+        }
+        let rows = self.probe_routes(vec![route]).await;
+        let document = self
+            .workspace
+            .current_document()
+            .map_err(|error| error.to_string())?;
+        Ok(Self::desktop_rows(rows, &document, false))
+    }
+
+    fn desktop_rows(
+        hosts: Vec<HostTerminals>,
+        document: &Value,
+        board: bool,
+    ) -> (Vec<String>, Vec<Value>) {
         let deleted = document["deletedSessions"].as_array();
         let mut reachable = Vec::new();
         let mut sessions = Vec::new();
@@ -287,10 +436,12 @@ impl Terminals {
             {
                 reachable.push(host.route.id);
                 sessions.extend(rows.into_iter().filter(|row| {
-                    row["state"] == "live"
-                        && row["exitCode"].is_null()
-                        && row["stale"] != true
-                        && !deleted.is_some_and(|keys| keys.contains(&row["key"]))
+                    !deleted.is_some_and(|keys| keys.contains(&row["key"]))
+                        && (board
+                            || (row["state"] == "live"
+                                && row["exitCode"].is_null()
+                                && row["stale"] != true
+                                && row["transport"] != "chat"))
                 }));
             }
         }
@@ -373,8 +524,15 @@ impl Terminals {
         cols: u16,
         rows: u16,
     ) -> Result<Arc<LiveTerminal>, String> {
-        self.open(host_id, name, cols.clamp(20, 400), rows.clamp(3, 150), true)
-            .await
+        self.open(
+            host_id,
+            name,
+            cols.clamp(20, 400),
+            rows.clamp(3, 150),
+            true,
+            None,
+        )
+        .await
     }
 
     async fn open(
@@ -384,6 +542,7 @@ impl Terminals {
         cols: u16,
         rows: u16,
         desktop: bool,
+        expected_generation: Option<&str>,
     ) -> Result<Arc<LiveTerminal>, String> {
         if name.is_empty()
             || name.len() > 80
@@ -468,6 +627,11 @@ impl Terminals {
         };
         if !self.current(&route) {
             return Err("Terminal host changed; refresh the session list".into());
+        }
+        if expected_generation
+            .is_some_and(|expected| expected != terminal_generation(&route, &identity))
+        {
+            return Err("Terminal session changed; refresh the session list".into());
         }
         if let Some(active) = existing.upgrade()
             && active.identity == identity
@@ -608,7 +772,10 @@ impl Terminals {
         request: &Request,
         authority: &DeviceAuthority,
     ) -> Result<Option<Value>, String> {
-        let operation = request.method.as_str();
+        let operation = match request.method.as_str() {
+            "terminal:stop" => "stop",
+            method => method,
+        };
         if matches!(operation, "flash:decide" | "image:upload") || LOOP_RPCS.contains(&operation) {
             return self
                 .tool_action(source, client_id, request, authority)
@@ -662,7 +829,13 @@ impl Terminals {
         if let Ok(mut hints) = self.desktop_hints.lock() {
             hints.clear();
         }
-        let rows: Vec<_> = stream::iter(routes.iter().cloned().map(|route| async move {
+        let rows = self.probe_routes(routes.clone()).await;
+        *cached = Some((Instant::now(), routes, rows.clone()));
+        rows
+    }
+
+    async fn probe_routes(&self, routes: Vec<ConfiguredRoute>) -> Vec<HostTerminals> {
+        stream::iter(routes.into_iter().map(|route| async move {
             let _probe = self.probes.acquire().await.ok();
             let mut chat_worktrees = HashMap::new();
             let mut loop_generations = HashMap::new();
@@ -674,18 +847,22 @@ impl Terminals {
                     sessions
                         .into_iter()
                         .filter_map(|session| {
-                            if let Some(chat) = session.chat_session_id {
+                            if let Some(chat) = session.chat_session_id.clone() {
                                 if session.row.kind == "managed"
                                     && crate::worktree::valid_operation_id(
                                         &session.row.worktree_operation,
                                     )
                                 {
                                     chat_worktrees.insert(
-                                        session.row.id,
-                                        (chat, session.row.worktree_operation),
+                                        session.row.id.clone(),
+                                        (chat, session.row.worktree_operation.clone()),
                                     );
                                 }
-                                None
+                                // Chat placeholders are not terminal attachments, but
+                                // the Mission Board must still project their live and
+                                // exited states. desktop_rows filters them out for the
+                                // ordinary terminal roster.
+                                (session.row.kind == "managed").then(|| self.row(&route, session))
                             } else {
                                 if (cfg!(target_os = "linux") || route.ssh.is_some())
                                     && session.row.kind == "managed"
@@ -709,24 +886,24 @@ impl Terminals {
         }))
         .buffered(8)
         .collect()
-        .await;
-        *cached = Some((Instant::now(), routes, rows.clone()));
-        rows
+        .await
     }
 
     fn row(&self, route: &ConfiguredRoute, session: LiveTmuxSession) -> Value {
+        let chat_session_id = session.chat_session_id.clone();
+        let identity = session.identity.clone();
         let row = session.row;
         if route.ssh.is_some()
             && row.kind == "managed"
             && row.state == "live"
-            && session.chat_session_id.is_none()
+            && chat_session_id.is_none()
             && let Ok(mut hints) = self.desktop_hints.lock()
         {
             hints.insert(
                 (route.clone(), row.id.clone()),
                 DesktopHint {
                     seen: Instant::now(),
-                    identity: session.identity.clone(),
+                    identity,
                     provider: row.provider,
                 },
             );
@@ -741,9 +918,9 @@ impl Terminals {
         {
             activity = active.observer().activity();
         }
-        json!({
+        let mut value = json!({
             "key": format!("{}/tmux:{}", route.id, row.id), "id": row.id,
-            "provider": row.provider, "transport": "terminal", "kind": row.kind,
+            "provider": row.provider, "transport": if chat_session_id.is_some() { "chat" } else { "terminal" }, "kind": row.kind,
             "state": row.state, "managed": row.kind == "managed", "stale": false,
             "hostId": route.id, "cwd": row.cwd, "updatedAt": null,
             "worktreeOperation": (row.kind == "managed" && crate::worktree::valid_operation_id(&row.worktree_operation)).then_some(row.worktree_operation),
@@ -752,7 +929,13 @@ impl Terminals {
             "canStop": row.kind == "managed" && row.state == "live",
             "canInterrupt": row.kind == "managed" && row.state == "live",
             "presetId": row.preset_id,
-        })
+        });
+        if let Some(chat) = chat_session_id {
+            value["chatSessionId"] = json!(chat);
+        } else if row.state == "live" {
+            value["terminalGeneration"] = json!(terminal_generation(route, &session.identity));
+        }
+        value
     }
 }
 
@@ -795,11 +978,13 @@ impl TerminalViews {
         request: &Request,
     ) -> Result<Option<Arc<LiveTerminal>>, &'static str> {
         let target = match (request.method.as_str(), request.args.as_slice()) {
-            ("image:upload", [Value::String(id), Value::String(_)]) => self
+            ("terminal:stop", [Value::String(id)])
+            | ("image:upload", [Value::String(id), Value::String(_)]) => self
                 .views
                 .iter()
                 .find(|(_, view)| view.id() == Some(id.as_str()))
                 .map(|(source, _)| source),
+            ("terminal:stop", _) => return Err("Invalid terminal stop request"),
             ("image:upload", _) => return Err("Invalid terminal image upload"),
             ("flash:decide", [decision]) => {
                 let host = decision["hostId"]
@@ -849,6 +1034,29 @@ impl TerminalViews {
         if let Err(error) = authority.check().map(drop) {
             return send_json_error(socket, Some(&request.id), &error).await;
         }
+        let read = match request.method.as_str() {
+            "terminal:previews" => Some(terminals.watch_snapshots(&request).await),
+            "terminal:search" => Some(terminals.search_history(&request).await),
+            _ => None,
+        };
+        if let Some(read) = read {
+            return match read {
+                Ok(rows) => match authority.check().map(drop) {
+                    Ok(()) => {
+                        super::send_json(
+                            socket,
+                            super::Message::Reply {
+                                id: &request.id,
+                                result: Some(rows),
+                            },
+                        )
+                        .await
+                    }
+                    Err(error) => send_json_error(socket, Some(&request.id), &error).await,
+                },
+                Err(error) => send_json_error(socket, Some(&request.id), &error).await,
+            };
+        }
         if request.method == "terminal:open" {
             if self.views.len() >= VIEWS_PER_SOCKET {
                 return send_json_error(
@@ -880,6 +1088,23 @@ impl TerminalViews {
                         value.clamp(f64::from(min), f64::from(max)) as u16
                     })
             };
+            let expected_generation = match request.args.get(4) {
+                None | Some(Value::Null) => None,
+                Some(Value::String(generation))
+                    if generation.len() == 64
+                        && generation.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                {
+                    Some(generation.as_str())
+                }
+                _ => {
+                    return send_json_error(
+                        socket,
+                        Some(&request.id),
+                        "Invalid terminal generation",
+                    )
+                    .await;
+                }
+            };
             let source = match terminals
                 .open(
                     host,
@@ -887,6 +1112,7 @@ impl TerminalViews {
                     dimension(1, 100, 20, 400),
                     dimension(2, 30, 3, 150),
                     false,
+                    expected_generation,
                 )
                 .await
             {
@@ -959,7 +1185,7 @@ impl Drop for TerminalViews {
 
 #[cfg(test)]
 #[test]
-fn desktop_roster_requires_a_current_route_and_live_session() {
+fn desktop_roster_separates_live_terminals_from_board_history() {
     let doc = json!({
         "settings":{"hosts":[
             {"id":"alpha","target":"alpha.test","port":22,"enabled":true},
@@ -989,6 +1215,7 @@ fn desktop_roster_requires_a_current_route_and_live_session() {
                 json!({"key":"alpha/tmux:ended","state":"exited"}),
                 json!({"key":"alpha/tmux:dead","state":"live","exitCode":0}),
                 json!({"key":"alpha/tmux:stale","state":"live","stale":true}),
+                json!({"key":"alpha/tmux:hq-chat","state":"live","transport":"chat","chatSessionId":"chat-1"}),
             ]),
         ),
         host("beta", "beta.test", None),
@@ -999,7 +1226,19 @@ fn desktop_roster_requires_a_current_route_and_live_session() {
             Some(vec![json!({"key":"beta/tmux:old","state":"live"})]),
         ),
     ];
-    let (reachable, rows) = Terminals::desktop_rows(hosts, &doc);
+    let (reachable, rows) = Terminals::desktop_rows(hosts.clone(), &doc, false);
     assert_eq!(reachable, ["alpha", "empty"]);
     assert_eq!(rows, [live]);
+    let (_, board_rows) = Terminals::desktop_rows(hosts, &doc, true);
+    let keys = board_rows
+        .iter()
+        .map(|row| row["key"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(keys.contains(&"alpha/tmux:current"));
+    assert!(keys.contains(&"alpha/tmux:ended"));
+    assert!(keys.contains(&"alpha/tmux:dead"));
+    assert!(keys.contains(&"alpha/tmux:stale"));
+    assert!(keys.contains(&"alpha/tmux:hq-chat"));
+    assert!(!keys.contains(&"alpha/tmux:deleted"));
+    assert!(!keys.contains(&"beta/tmux:old"));
 }

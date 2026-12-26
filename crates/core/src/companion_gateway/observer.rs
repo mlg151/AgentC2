@@ -310,6 +310,15 @@ fn observed_key(source: &ObservedTerminal) -> String {
     format!("{}/tmux:{}", observed_host_id(source), source.name)
 }
 
+fn preview_attention_id(signal: &crate::attention::Signal, key: &str) -> String {
+    // Keep the inferred hint's acknowledgement separate from a confirmed exit.
+    let id_kind = match (signal.kind, signal.confidence) {
+        ("failed", "inferred") => "rate-limit",
+        _ => signal.kind,
+    };
+    format!("preview:{id_kind}:{key}")
+}
+
 pub(super) fn inventory(
     source: Option<&ObservedTerminal>,
     attention: &Value,
@@ -368,7 +377,7 @@ pub(super) fn inventory(
             // The id is stable for a given signal, so a refresh does not raise
             // the same alert twice.
             items.push(json!({
-                "id": format!("preview:{}:{key}", signal.kind),
+                "id": preview_attention_id(&signal, &key),
                 "sessionKey": key, "hostId": source.host_id, "title": source.name,
                 "provider": "terminal", "createdAt": started_iso(), "acknowledged": false,
                 "kind": signal.kind, "confidence": signal.confidence, "detail": signal.detail,
@@ -456,17 +465,27 @@ async fn image_upload_call(source: &ObservedTerminal, png: String) -> Result<Str
         .map_err(|_| "Image upload outcome is unavailable".to_owned())?
 }
 
-fn terminal_previews(source: &ObservedTerminal, request: &Request) -> Result<Value, String> {
+pub(super) fn preview_keys(request: &Request) -> Result<Vec<&str>, String> {
     let [Value::Array(keys)] = request.args.as_slice() else {
         return Err("Choose up to 16 unique units".into());
     };
-    if keys.len() > 16 || keys.iter().any(|key| !key.is_string()) {
+    if keys.len() > 16 {
         return Err("Choose up to 16 unique units".into());
     }
+    let keys = keys
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<Vec<_>>>()
+        .ok_or("Choose up to 16 unique units")?;
     let mut unique = std::collections::HashSet::new();
-    if keys.iter().any(|key| !unique.insert(key.as_str().unwrap())) {
+    if keys.iter().any(|key| !unique.insert(*key)) {
         return Err("Choose up to 16 unique units".into());
     }
+    Ok(keys)
+}
+
+fn terminal_previews(source: &ObservedTerminal, request: &Request) -> Result<Value, String> {
+    let keys = preview_keys(request)?;
     let observed = observed_key(source);
     let display = source.display.borrow();
     let attached = display.status().3.is_none();
@@ -474,9 +493,8 @@ fn terminal_previews(source: &ObservedTerminal, request: &Request) -> Result<Val
     drop(display);
     let sampled_at = now_ms();
     Ok(Value::Array(
-        keys.iter()
-            .map(|value| {
-                let key = value.as_str().unwrap();
+        keys.into_iter()
+            .map(|key| {
                 if key != observed.as_str() {
                     json!({"key": key, "text": "Snapshot unavailable. Check this theater or refresh inventory.", "sampledAt": null, "error": true})
                 } else if !attached {
@@ -533,7 +551,7 @@ fn history_excerpt(line: &str, start: usize, end: usize, query_len: usize) -> St
     line[prefix..suffix].to_owned()
 }
 
-fn history_matches(text: &str, query: &str, key: &str) -> (Vec<Value>, bool) {
+pub(super) fn history_matches(text: &str, query: &str, key: &str) -> (Vec<Value>, bool) {
     let query_len = query.encode_utf16().count();
     let query = lowercase(query);
     let mut matches = Vec::new();
@@ -560,7 +578,7 @@ fn history_matches(text: &str, query: &str, key: &str) -> (Vec<Value>, bool) {
     (matches, truncated)
 }
 
-async fn terminal_search(source: &ObservedTerminal, request: &Request) -> Result<Value, String> {
+pub(super) fn history_search_args(request: &Request) -> Result<(&str, Vec<&str>), String> {
     let invalid = || "History search needs 3–200 characters and up to 200 unit keys".to_owned();
     let (Some(Value::String(query)), Some(Value::Array(values))) =
         (request.args.first(), request.args.get(1))
@@ -576,27 +594,30 @@ async fn terminal_search(source: &ObservedTerminal, request: &Request) -> Result
         return Err(invalid());
     }
     let mut seen = std::collections::HashSet::new();
-    let mut keys = Vec::new();
-    for value in values {
-        let key = value.as_str().unwrap().to_owned();
-        if seen.insert(key.clone()) {
-            keys.push(key);
-        }
-    }
+    let keys = values
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|key| seen.insert(*key))
+        .collect();
+    Ok((query, keys))
+}
+
+async fn terminal_search(source: &ObservedTerminal, request: &Request) -> Result<Value, String> {
+    let (query, keys) = history_search_args(request)?;
     let observed = observed_key(source);
     let attached = source.display.borrow().status().3.is_none();
-    let requested = keys.contains(&observed);
-    let mut errors: Vec<String> = keys
+    let requested = keys.contains(&observed.as_str());
+    let mut errors: Vec<&str> = keys
         .iter()
-        .filter(|key| key.as_str() != observed.as_str())
-        .cloned()
+        .copied()
+        .filter(|key| *key != observed)
         .collect();
     let mut matches = Vec::new();
     let mut searched = 0;
     let mut truncated = keys.len() > 1;
     if requested {
         if !attached {
-            errors.push(observed.clone());
+            errors.push(&observed);
         } else {
             searched = 1;
             match source.history.capture().await {
@@ -606,7 +627,7 @@ async fn terminal_search(source: &ObservedTerminal, request: &Request) -> Result
                     matches = found;
                     truncated |= capture.truncated || search_truncated;
                 }
-                Err(_) => errors.push(observed.clone()),
+                Err(_) => errors.push(&observed),
             }
         }
     }
@@ -1627,6 +1648,41 @@ mod tests {
         // With nothing acknowledged the caller's list passes through untouched.
         let items = inventory(None, &attention, Default::default());
         assert_eq!(items["attention"], attention);
+    }
+
+    #[test]
+    fn inferred_rate_limit_and_confirmed_exit_attention_ids_are_independent() {
+        let key = "fixture/tmux:hq-012345abcdef";
+        let inferred =
+            crate::attention::classify("terminal", "live", None, "HTTP 429 Too Many Requests")
+                .unwrap();
+        let confirmed = crate::attention::classify("terminal", "exited", Some(1), "").unwrap();
+        let completed = crate::attention::classify("terminal", "exited", Some(0), "").unwrap();
+        let inferred_id = preview_attention_id(&inferred, key);
+        let confirmed_id = preview_attention_id(&confirmed, key);
+        assert_eq!(inferred_id, format!("preview:rate-limit:{key}"));
+        assert_eq!(confirmed_id, format!("preview:failed:{key}"));
+        assert_eq!(
+            preview_attention_id(&completed, key),
+            format!("preview:completed:{key}")
+        );
+        assert_ne!(inferred_id, confirmed_id);
+
+        let attention = json!([
+            {"id": inferred_id.clone(), "kind": "failed", "confidence": "inferred", "acknowledged": false},
+            {"id": confirmed_id.clone(), "kind": "failed", "confidence": "confirmed", "acknowledged": false},
+        ]);
+        let acknowledged: std::collections::HashSet<String> = [inferred_id].into_iter().collect();
+        let items = inventory(None, &attention, acknowledged);
+        assert_eq!(items["attention"].as_array().unwrap().len(), 2);
+        assert_eq!(items["attention"][0]["acknowledged"], true);
+        assert_eq!(items["attention"][1]["acknowledged"], false);
+
+        let acknowledged: std::collections::HashSet<String> = [confirmed_id].into_iter().collect();
+        let items = inventory(None, &attention, acknowledged);
+        assert_eq!(items["attention"].as_array().unwrap().len(), 2);
+        assert_eq!(items["attention"][0]["acknowledged"], false);
+        assert_eq!(items["attention"][1]["acknowledged"], true);
     }
 
     #[test]

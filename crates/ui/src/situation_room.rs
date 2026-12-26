@@ -10,19 +10,20 @@
 //! (preview.js registers the listener and preventDefaults when it returns
 //! true), so the crate needs no web-sys dependency.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use js_sys::{Function, Promise, Reflect};
 use leptos::prelude::*;
 use leptos::{ev::KeyboardEvent, html};
 use serde_json::{Value, json};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
-use wasm_bindgen_futures::{JsFuture, spawn_local};
+use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
 
 use super::situation::{self, GroupBy, LiveRow, Pane, RosterFilter, RosterUnit, Situation};
 use super::workspace::{Inventory, InventoryRequests, Session, Workspace};
 use crate::commands::{self, CommandDef, CommandMode, KeyEvent, ModeEvent};
 use crate::overwatch::{self, SnapshotState};
+use crate::preview_pane::PreviewPane;
 
 /// A read-only Overwatch/pane preview row from `terminal_previews`. The
 /// capture never enters copy mode, resizes, or takes control of a terminal.
@@ -42,6 +43,8 @@ pub(super) struct Bridge {
     pub save_layout: Function,
     pub create_session: Function,
     pub load_capabilities: Function,
+    pub load_telemetry: Function,
+    pub load_inbox: Function,
     pub export_metadata: Function,
     pub reload_workspace: Function,
     pub save_settings: Function,
@@ -50,6 +53,9 @@ pub(super) struct Bridge {
     pub history: Function,
     /// The worktree RPC surface, when the build publishes one.
     pub worktree: Option<crate::WorktreeApi>,
+    pub load_board: Function,
+    pub launch_board: Function,
+    pub control_specops: Function,
 }
 
 /// All mutable room state. Signals so every panel re-renders from one place.
@@ -74,6 +80,7 @@ pub(super) struct Room {
     pub fullscreen: RwSignal<bool>,
     pub now: RwSignal<i64>,
     pub previews: RwSignal<BTreeMap<String, PreviewRow>>,
+    pub inbox: RwSignal<crate::attention::Inbox>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,6 +88,79 @@ enum QuickKind {
     Unit,
     Command,
     Panels,
+}
+
+fn pull_request_badge(pr: Option<&Value>) -> Option<(String, String, String, String)> {
+    let pr = pr?;
+    let url = pr["url"].as_str()?.to_owned();
+    let number = pr["number"].as_i64().filter(|number| *number > 0)?;
+    let checks = pr["statusCheckRollup"].as_array();
+    let mut failing = false;
+    let mut running = false;
+    let mut unknown = false;
+    let mut successful = false;
+    let mut all_success_or_neutral = true;
+    if pr["statusStale"].as_bool() == Some(true) {
+        unknown = true;
+    } else if let Some(checks) = checks {
+        if checks.is_empty() {
+            unknown = true;
+        }
+        for check in checks {
+            let state = check["state"].as_str();
+            let status = check["status"].as_str();
+            let conclusion = check["conclusion"].as_str();
+            if matches!(state, Some("FAILURE" | "ERROR" | "CANCELLED"))
+                || matches!(
+                    conclusion,
+                    Some(
+                        "FAILURE"
+                            | "ERROR"
+                            | "CANCELLED"
+                            | "TIMED_OUT"
+                            | "ACTION_REQUIRED"
+                            | "STARTUP_FAILURE"
+                    )
+                )
+            {
+                failing = true;
+            }
+            if matches!(state, Some("PENDING" | "EXPECTED"))
+                || matches!(status, Some("QUEUED" | "IN_PROGRESS" | "PENDING"))
+            {
+                running = true;
+            }
+            let success = state == Some("SUCCESS")
+                || (status == Some("COMPLETED") && conclusion == Some("SUCCESS"));
+            let neutral =
+                status == Some("COMPLETED") && matches!(conclusion, Some("SKIPPED" | "NEUTRAL"));
+            if success {
+                successful = true;
+            } else if !neutral {
+                all_success_or_neutral = false;
+                if !running && !failing {
+                    unknown = true;
+                }
+            }
+        }
+    } else {
+        unknown = true;
+    }
+    let (label, class) = if failing {
+        ("CI fail", "failing")
+    } else if running {
+        ("CI run", "running")
+    } else if successful && all_success_or_neutral && !unknown {
+        ("CI pass", "passing")
+    } else {
+        ("CI wait", "pending")
+    };
+    Some((
+        url,
+        format!("PR #{number}"),
+        label.to_owned(),
+        class.to_owned(),
+    ))
 }
 
 fn provider_mark(provider: &str) -> &'static str {
@@ -298,7 +378,50 @@ pub(super) fn situation_room(
         fullscreen,
         now,
         previews,
+        inbox,
     } = room;
+
+    let pin_writes = RwSignal::new(BTreeSet::<String>::new());
+    let export_pin = StoredValue::new_local(bridge.export_metadata.clone());
+    let save_pin = Callback::new(move |(key, pinned): (String, bool)| {
+        if !workspace.with_untracked(Workspace::writable)
+            || !pin_writes
+                .try_update(|keys| keys.insert(key.clone()))
+                .unwrap_or(false)
+        {
+            return;
+        }
+        let reply = export_pin.with_value(|export| {
+            export.call3(
+                &JsValue::UNDEFINED,
+                &JsValue::from_str(&key),
+                &JsValue::from_str("pinned"),
+                &JsValue::from_bool(pinned),
+            )
+        });
+        spawn_local(async move {
+            let saved = match reply {
+                Ok(reply) => JsFuture::from(Promise::resolve(&reply)).await.is_ok(),
+                Err(_) => false,
+            };
+            if saved {
+                workspace.update(|workspace| workspace.set_pinned(&key, pinned));
+                status.set(
+                    if pinned {
+                        "Session pinned."
+                    } else {
+                        "Session unpinned."
+                    }
+                    .into(),
+                );
+            } else {
+                status.set("Could not save pin. Try again.".into());
+            }
+            pin_writes.update(|keys| {
+                keys.remove(&key);
+            });
+        });
+    });
 
     // The deployed worktree diff drawer: Alt+D toggles it for the attached
     // session. The drawer module owns the refresh loop, binds every mutation
@@ -352,7 +475,7 @@ pub(super) fn situation_room(
         })
     };
 
-    // Only live rows may appear in ORBAT, cycling and Overwatch.
+    // Preserve last-known rows and mark unreachable targets as stale.
     let units = Memo::new(move |_| {
         let live: Vec<LiveRow> = match inventory.get() {
             Inventory::Ready(sessions, _) => sessions
@@ -383,7 +506,13 @@ pub(super) fn situation_room(
             .iter()
             .map(|(key, entry)| (key.clone(), (entry.pinned, entry.project.clone())))
             .collect();
-        situation::merge_roster(&live, &titles, &metadata)
+        let mut merged = situation::merge_roster(&live, &titles, &metadata);
+        if let Inventory::Ready(_, Some(hosts)) = inventory.get() {
+            for unit in &mut merged {
+                unit.stale = !hosts.contains(&unit.host);
+            }
+        }
+        merged
     });
 
     // The deployed roster view: managed units, filtered, sorted, grouped.
@@ -473,6 +602,10 @@ pub(super) fn situation_room(
     // Each occupied slot owns its viewer. Focus only selects the keyboard and tools.
     let show_unit = {
         move |key: String, pane: Pane, keep_focus: bool| {
+            if units.with_untracked(|rows| rows.iter().any(|row| row.key == key && row.stale)) {
+                status.set("Host unavailable. Refresh before opening this session.".into());
+                return;
+            }
             let current = situation.get_untracked();
             let (next_tabs, mut next) =
                 situation::open_in_pane(&tabs.get_untracked(), &current, &key, pane);
@@ -559,10 +692,59 @@ pub(super) fn situation_room(
             let _ = dialog.show_modal();
         }
     };
-    let live_chat = NodeRef::<html::Dialog>::new();
+    let live_chat = RwSignal::new(false);
     let requests = InventoryRequests::new(inventory);
+    let retry_loader = StoredValue::new_local(bridge.load_inventory.clone());
     let load_inventory = bridge.load_inventory.clone();
     requests.refresh(&load_inventory);
+    let scheduled_chat = RwSignal::new(None::<crate::chat::LiveSession>);
+    let scheduled_output = {
+        let load_inventory = load_inventory.clone();
+        let chat = bridge.live_chat.clone();
+        Closure::<dyn Fn(String, String) -> Promise>::new(move |key: String, host: String| {
+            let load_inventory = load_inventory.clone();
+            let chat = chat.clone();
+            future_to_promise(async move {
+                const UNAVAILABLE: &str = "Session output is unavailable on the scheduled host.";
+                let Some((_, name)) = key
+                    .split_once("/tmux:")
+                    .filter(|(id, name)| !host.is_empty() && *id == host && !name.is_empty())
+                else {
+                    return Err(JsValue::from_str(UNAVAILABLE));
+                };
+                requests.request(&load_inventory, host.clone()).await;
+                let available = inventory.with_untracked(|state| match state {
+                    Inventory::Ready(sessions, reached) => {
+                        reached.as_ref().is_none_or(|ids| ids.contains(&host))
+                            && sessions.iter().any(|row| {
+                                row.kind() == "managed"
+                                    && row.state() == "live"
+                                    && row.inventory_key() == key
+                            })
+                    }
+                    _ => false,
+                });
+                if available {
+                    live_chat.set(false);
+                    open_unit(key, situation.get_untracked().focused_pane);
+                } else {
+                    let session = chat
+                        .ok_or_else(|| JsValue::from_str(UNAVAILABLE))?
+                        .scheduled_session(&host, name)
+                        .await
+                        .map_err(|error| JsValue::from_str(&error))?;
+                    scheduled_chat.set(Some(session));
+                    live_chat.set(true);
+                }
+                Ok(JsValue::UNDEFINED)
+            })
+        })
+    };
+    let _ = Reflect::set(
+        &js_sys::global(),
+        &JsValue::from_str("_agentc2_open_scheduled_output"),
+        &scheduled_output.into_js_value(),
+    );
     let (toggle_launch, launch_form) = crate::launch_form(
         Some(workspace),
         RwSignal::new(bridge.worktree.clone()),
@@ -578,6 +760,7 @@ pub(super) fn situation_room(
         }),
         status,
     );
+    let race = crate::race_ui::race_dialog(Some(workspace), RwSignal::new(bridge.worktree.clone()));
 
     // The keyboard actions the preview serves. Unavailable ones report why,
     // exactly as the deployed command handler does.
@@ -928,6 +1111,22 @@ pub(super) fn situation_room(
     };
 
     let undock_overwatch = bridge.undock_overwatch.clone();
+    let telemetry_load = bridge.load_telemetry.clone();
+    let telemetry_inbox_load = bridge.load_inbox.clone();
+    let telemetry_create = bridge.create_session.clone();
+
+    let board_open = RwSignal::new(false);
+    let open_session = Callback::new(move |key: String| {
+        select_card(key);
+    });
+    let board = crate::mission_board_ui::mission_board(
+        board_open,
+        bridge.load_board.clone(),
+        bridge.launch_board.clone(),
+        Some(bridge.control_specops.clone()),
+        bridge.worktree.clone(),
+        open_session,
+    );
 
     view! {
         <main class="situation-room" class:zen=move || situation.get().zen class:fullscreen=move || fullscreen.get()>
@@ -973,12 +1172,23 @@ pub(super) fn situation_room(
                 <span class="mission-clock" title="Mission elapsed">
                     {move || situation::elapsed_clock(situation.get().mission_started_at, now.get())}
                 </span>
+                <button type="button" aria-controls="mission-board" on:click=move |_| board_open.set(true)>"Mission board"</button>
+                <button type="button" hidden=move || situation.with(|s|s.anchor_key.is_none() || s.target_key.is_some())
+                    on:click=move |_|cycle_target(1)>"Open pane B"</button>
+                <button type="button" hidden=move || situation.with(|s|s.anchor_key.is_some() || s.target_key.is_none())
+                    on:click=move |_| {
+                        let current = situation.get_untracked().target_key;
+                        if let Some(next) = units.get_untracked().iter().find(|u| !u.stale && Some(&u.key)!=current.as_ref()){
+                            open_unit(next.key.clone(),Pane::Anchor);
+                        } else { status.set("No other sessions to open.".into()); }
+                    }>"Open pane A"</button>
                 <button type="button" class="new-session" on:click=move |_| toggle_launch.run(())>"Create session"</button>
+                {race}
                 <button type="button" on:click=move |_| overwatch_open.set(true)>"Overwatch"</button>
                 <button type="button" on:click=move |_| open_settings()>"Settings"</button>
                 {bridge.live_chat.is_some().then(|| view! {
                     <button type="button" on:click=move |_| {
-                        if let Some(dialog) = live_chat.get() { let _ = dialog.show_modal(); }
+                        live_chat.set(true);
                     }>"Live chat"</button>
                 })}
             </header>
@@ -1010,20 +1220,48 @@ pub(super) fn situation_room(
                         <button type="button" class="pinned-toggle" aria-pressed=move || pinned_only.get().to_string()
                             on:click=move |_| pinned_only.update(|value| *value = !*value)>"Pinned only"</button>
                     </div>
+                    <small class="last-refresh" hidden=move || requests.last_success.get().is_empty()>{move ||format!("Last response {}",requests.last_success.get())}</small>
                     <div class="roster-groups">
                         {move || {
                             let (groups, _total, remaining) = roster.get();
                             let collapsed_groups = situation.get().collapsed_groups.clone();
                             let mut nodes: Vec<AnyView> = Vec::new();
+                            if requests.failed.get() && !groups.is_empty() {
+                                nodes.push(view! { <p class="roster-more" role="alert">"Could not refresh sessions."</p> }.into_any());
+                            }
+                            if let Inventory::Ready(_,Some(reached))=inventory.get() {
+                                let offline=workspace.with(|ws| ws.hosts().iter().filter(|h| !reached.iter().any(|id| id==h.id())).map(|h|h.name().to_string()).collect::<Vec<_>>());
+                                if !offline.is_empty() {
+                                    if !groups.is_empty() {
+                                        nodes.push(view!{ <button type="button" on:click=move |_| retry_loader.with_value(|load|requests.retry(load,host.get_untracked()))>"Retry"</button> }.into_any());
+                                    }
+                                    nodes.push(view! { <p class="roster-more" role="status">{format!("Unavailable · {}. Last known sessions may be stale.", offline.join(", "))}</p> }.into_any());
+                                }
+                            }
                             if groups.is_empty() {
                                 let message = inventory.with(|value| match value {
                                     Inventory::Failed => "Could not list live sessions. Refresh to retry.",
                                     Inventory::Idle | Inventory::Loading => "Checking live sessions…",
+                                    Inventory::Ready(_, Some(_)) if requests.failed.get() => "Could not list live sessions. Refresh to retry.",
                                     Inventory::Ready(_, Some(hosts)) if hosts.is_empty() => "No hosts reached. Check settings or refresh.",
+                                    Inventory::Ready(_, Some(hosts)) if !host.get().is_empty() && !hosts.contains(&host.get()) => "This host is unavailable. Check settings or retry.",
+                                    Inventory::Ready(..) if !host.get().is_empty() && !units.with(|rows|rows.iter().any(|row|row.host==host.get())) => "No active sessions on this host.",
                                     Inventory::Ready(..) if units.with(Vec::is_empty) => "No active sessions.",
                                     Inventory::Ready(..) => "No active sessions match these filters.",
                                 });
                                 nodes.push(view! { <p role="status" class="roster-more">{message}</p> }.into_any());
+                                if !query.get().is_empty() || !host.get().is_empty() || provider.get()!="all" || pinned_only.get() {
+                                    nodes.push(view! { <button type="button" on:click=move |_|{
+                                        query.set(String::new());host.set(String::new());provider.set("all".into());pinned_only.set(false);
+                                    }>"Clear filters"</button> }.into_any());
+                                }
+                                if !matches!(inventory.get(), Inventory::Loading | Inventory::Idle) {
+                                    nodes.push(view! { <div class="roster-nav">
+                                        <button type="button" on:click=move |_|retry_loader.with_value(|load|requests.retry(load,host.get_untracked()))>"Retry"</button>
+                                        <button type="button" data-setup="">"Set up host"</button>
+                                        <button type="button" on:click=move |_| toggle_launch.run(())>"Start a session"</button>
+                                    </div> }.into_any());
+                                }
                             }
                             for group in groups {
                                 let collapsed = collapsed_groups.contains(&group.name);
@@ -1059,12 +1297,18 @@ pub(super) fn situation_room(
                                         let provider = provider_mark(&unit.provider);
                                         let spark = sparkline(&unit.activity);
                                         let title = format!("{} · {} · {}", unit.title, host_label(&unit.host), label);
+                                        let layout = situation.get();
+                                        let current = slot_key(&layout, layout.focused_pane) == Some(unit.key.as_str());
+                                        let slot = if layout.anchor_key.as_ref() == Some(&unit.key) {"A"}
+                                            else if layout.target_key.as_ref() == Some(&unit.key) {"B"} else {""};
+                                        let title = format!("{title} · {} · {}",unit.provider,unit.id);
                                         let pin_key = unit.key.clone();
+                                        let busy_key = pin_key.clone();
                                         let pin_pinned = unit.pinned;
                                         view! {
                                             <li class="roster-unit" class:stale=unit.stale>
-                                                <button type="button" class="unit-button" title=title aria-label=unit.title.clone()
-                                                    on:click=move |_| open(unit.key.clone(), situation.get_untracked().focused_pane)>
+                                                <button type="button" class="unit-button" disabled=unit.stale data-slot=slot aria-current=current.to_string() title=title aria-label=unit.title.clone()
+                                                    on:click=move |_| { live_chat.set(false);open(unit.key.clone(), situation.get_untracked().focused_pane); }>
                                                     <span class="callsign">{callsign}</span>
                                                     <span class="provider-mark" aria-label=unit.provider.clone()>{provider}</span>
                                                     <span class="unit-state" data-tone=tone title=label>{code}</span>
@@ -1076,13 +1320,9 @@ pub(super) fn situation_room(
                                                 </button>
                                                 <button type="button" class="pin-mark"
                                                     aria-label=if pin_pinned { "Unpin this unit" } else { "Pin this unit" }
-                                                    aria-pressed=pin_pinned
-                                                    on:click=move |_| {
-                                                        workspace.update(|workspace| {
-                                                            workspace.set_pinned(&pin_key, !pin_pinned);
-                                                        });
-                                                        dirty.set(true);
-                                                    }>{if pin_pinned { "★" } else { "☆" }}</button>
+                                                    aria-pressed=pin_pinned.to_string()
+                                                    disabled=move || !workspace.with(Workspace::writable) || pin_writes.with(|keys| keys.contains(&busy_key))
+                                                    on:click=move |_| save_pin.run((pin_key.clone(), !pin_pinned))>{if pin_pinned { "★" } else { "☆" }}</button>
                                             </li>
                                         }
                                     }).collect::<Vec<_>>();
@@ -1102,6 +1342,10 @@ pub(super) fn situation_room(
                             nodes
                         }}
                     </div>
+                    <details class="telemetry-drawer">
+                        <summary>"Token costs & rate limits"</summary>
+                        {crate::telemetry_center::telemetry_center(telemetry_load, telemetry_inbox_load, telemetry_create, bridge.load_capabilities.clone(), inbox, workspace)}
+                    </details>
                     <div class="roster-nav">
                         <button type="button" on:click=move |_| {
                             situation.update(|situation| situation.urgent_first = !situation.urgent_first);
@@ -1117,7 +1361,13 @@ pub(super) fn situation_room(
                     </div>
                 </aside>
                 <section class="room-main">
-                    <div class="pane-grid" aria-label="Situation Room panes" prop:inert=move || overwatch_open.get()>
+                    {bridge.live_chat.map(|rpc| view! {
+                        <section class="workspace-chat" hidden=move || !live_chat.get() aria-label="Live chat">
+                            <button type="button" on:click=move |_| live_chat.set(false)>"Back to terminals"</button>
+                            {crate::chat::live_panel(rpc, Some(scheduled_chat))}
+                        </section>
+                    })}
+                    <div class="pane-grid" class:background=move || live_chat.get() aria-label="Situation Room panes" prop:inert=move || overwatch_open.get() || live_chat.get()>
                         <For
                             each=move || {
                                 let layout = situation.get();
@@ -1150,6 +1400,16 @@ pub(super) fn situation_room(
                                     }.into_any();
                                 };
                                 let unit_key = key.clone();
+                                let pr_key = unit_key.clone();
+                                let pr = move || {
+                                    match inventory.get() {
+                                        Inventory::Ready(sessions, _) => sessions
+                                            .iter()
+                                            .find(|session| session.inventory_key() == pr_key)
+                                            .and_then(|session| session.pull_request().cloned()),
+                                        _ => None,
+                                    }
+                                };
                                 let unit = Memo::new(move |_| {
                                     units.with(|rows| unit_for(rows, Some(&unit_key)).cloned())
                                 });
@@ -1160,6 +1420,8 @@ pub(super) fn situation_room(
                                 let can_reconnect = RwSignal::new(false);
                                 let terminal_status = RwSignal::new(String::from("Connecting…"));
                                 let control = RwSignal::new_local(None::<Function>);
+                                let preview_api = RwSignal::new_local(None::<Function>);
+                                let embedded_preview = PreviewPane::new(preview_api);
                                 let command = move |action: &str| {
                                     if let Some(call) = control.get_untracked() {
                                         let _ = call.call1(&JsValue::UNDEFINED, &action.into());
@@ -1175,21 +1437,25 @@ pub(super) fn situation_room(
                                         can_detach.try_set(a);
                                         can_reconnect.try_set(b);
                                     });
-                                    match mount_terminal.with_value(|mount| mount.call5(
+                                    let publish_preview = embedded_preview.callback();
+                                    let publish_urls = embedded_preview.urls_callback();
+                                    match mount_terminal.with_value(|mount| mount.call7(
                                         &JsValue::UNDEFINED, container.as_ref(), &message.into_js_value(),
                                         &attach.into_js_value(), &detach.into_js_value(), &JsValue::from_str(&mount_key),
+                                        &publish_preview.into_js_value(), &publish_urls.into_js_value(),
                                     )) {
                                         Ok(value) => control.set(value.dyn_into::<Function>().ok()),
                                         Err(_) => terminal_status.set("Could not initialize terminal".into()),
                                     }
                                 });
                                 on_cleanup(move || {
+                                    embedded_preview.detach();
                                     if let Some(Some(call)) = control.try_get_untracked() {
                                         let _ = call.call1(&JsValue::UNDEFINED, &"close".into());
                                     }
                                 });
                                 Effect::new(move |_| {
-                                    if control.get().is_some() && focused.get() && !overwatch_open.get() {
+                                    if control.get().is_some() && focused.get() && !overwatch_open.get() && !live_chat.get() {
                                         command("focus");
                                     }
                                 });
@@ -1203,9 +1469,30 @@ pub(super) fn situation_room(
                                         <header class="pane-header">
                                             <span class="pane-letter">{letter}</span>
                                             <span class="pane-slot">{if pane == Pane::Anchor { "PINNED ANCHOR" } else { "CYCLING TARGET" }}</span>
-                                            <span class="pane-title">{title}</span>
-                                            <span class="pane-host">{move || unit.with(|row| row.as_ref().map(|row| host_label(&row.host)).unwrap_or_default())}</span>
+                                            <span class="pane-title" title=move || unit.with(|row| row.as_ref().map(|u| format!("{} · {} · {} · {}",u.title,u.host,u.provider,u.id)).unwrap_or_default())>{title}</span>
+                                            <span class="pane-host">{move || unit.with(|row| row.as_ref().map(|row| format!("{} · {}", host_label(&row.host),row.provider)).unwrap_or_default())}</span>
+                                            {move || {
+                                                let pr = pr();
+                                                if let Some((url, label, ci, class)) = pull_request_badge(pr.as_ref()) {
+                                                    let ci_class = format!("ci-badge ci-{class}");
+                                                    view! {
+                                                        <span class="pane-pr">
+                                                            <a href=url target="_blank" rel="noreferrer">{label}</a>
+                                                            <span class=ci_class>{ci}</span>
+                                                        </span>
+                                                    }.into_any()
+                                                } else {
+                                                    ().into_any()
+                                                }
+                                            }}
+                                            <span class="input-state">{move || {
+                                                if !can_detach.get(){ "Offline" }
+                                                else if !focused.get() { "Viewing" }
+                                                else if terminal_status.get().to_lowercase().contains("observer") || terminal_status.get().starts_with("Viewing"){ "Observer" }
+                                                else { "Input here" }
+                                            }}</span>
                                             <span class="pane-actions">
+                                                <button type="button" title="Copy the full session identifier" on:click=move |_| command("copy")>"Copy ID"</button>
                                                 <button type="button" hidden=move || focused.get() on:click=move |_| command("focus")>"Focus pane"</button>
                                                 {(pane == Pane::Anchor).then(|| view! {
                                                     <button type="button" on:click=move |_| {
@@ -1231,19 +1518,25 @@ pub(super) fn situation_room(
                                             </span>
                                         </header>
                                         <div class="pane-toolbar" data-terminal-controls="">
-                                            <button type="button" disabled=move || !can_attach.get()
+                                            <button type="button" hidden=move || !can_attach.get() || can_detach.get() || can_reconnect.get()
                                                 on:click=move |_| command("attach")>"Attach"</button>
-                                            <button type="button" disabled=move || !can_detach.get()
+                                            <button type="button" title="Leave this view. The session keeps running." hidden=move || !can_detach.get()
                                                 on:click=move |_| command("detach")>"Detach terminal"</button>
-                                            <button type="button" disabled=move || !can_reconnect.get()
+                                            <button type="button" hidden=move || !can_reconnect.get() || can_detach.get()
                                                 on:click=move |_| command("reconnect")>"Reconnect terminal"</button>
                                             <button type="button" on:click=move |_| fullscreen.update(|value| *value = !*value)>
                                                 {move || if fullscreen.get() { "Exit fullscreen" } else { "Fullscreen" }}
                                             </button>
+                                            {embedded_preview.toggle_button()}
+                                            <button type="button" title="Send an interrupt to the running task" hidden=move || !can_detach.get() || !unit.with(|row| row.as_ref().is_some_and(RosterUnit::is_managed))
+                                                on:click=move |_| command("interrupt")>"Interrupt"</button>
+                                            <button type="button" class="danger" hidden=move || !can_detach.get() || !unit.with(|row| row.as_ref().is_some_and(RosterUnit::is_managed))
+                                                on:click=move |_| command("stop")>"Stop"</button>
                                         </div>
-                                        <div class="pane-body">
+                                        <div class="pane-body" class:preview-open=move || embedded_preview.is_open()>
                                             <div id=move || if focused.get() { "terminal" } else { "terminal-other" }
                                                 class="pane-terminal" data-pane=letter aria-label=format!("Pane {letter} terminal") node_ref=terminal></div>
+                                            {embedded_preview.view()}
                                         </div>
                                         <footer class="pane-status">
                                             <span role="status">{move || terminal_status.get()}</span>
@@ -1413,16 +1706,11 @@ pub(super) fn situation_room(
                     Inventory::Ready(..) => "Roster ready.".to_owned(),
                 })
             }}</p>
+            {board}
             <dialog class="room-dialog room-settings" aria-label="Settings" node_ref=settings>
                 <form method="dialog"><button type="submit">"Close settings"</button></form>
                 {crate::workspace_panel(workspace, bridge.export_metadata, bridge.reload_workspace, bridge.save_settings, bridge.save_layout)}
             </dialog>
-            {bridge.live_chat.map(|rpc| view! {
-                <dialog class="room-dialog" aria-label="Live chat" node_ref=live_chat>
-                    <form method="dialog"><button type="submit">"Close live chat"</button></form>
-                    {crate::chat::live_panel(rpc)}
-                </dialog>
-            })}
             {keyboard_help(situation, dirty, help_open)}
         </main>
     }

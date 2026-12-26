@@ -10,7 +10,10 @@ function loadRenderer() {
   const file = path.join(__dirname, '../crates/desktop/ui/terminal.js');
   const source = fs.readFileSync(file, 'utf8').replace(/^import .*$/gm, '').replace(/^export /gm, '');
   const context = { console, setTimeout, clearTimeout, performance, TextEncoder, window: {} };
-  return vm.runInNewContext(`${source}\n;({ tunnelLink })`, context).tunnelLink;
+  return Object.assign(
+    vm.runInNewContext(`${source}\n;({ tunnelLink, embeddedPreview, snapshotPreview, registerPreviewBridge })`, context),
+    { window: context.window },
+  );
 }
 
 let finished = false;
@@ -22,7 +25,7 @@ process.on('exit', (code) => {
 });
 
 (async () => {
-  const tunnelLink = loadRenderer();
+  const { tunnelLink, embeddedPreview, snapshotPreview, registerPreviewBridge, window } = loadRenderer();
   const attachment = 'initial-attachment';
   const calls = [];
   const statuses = [];
@@ -60,6 +63,44 @@ process.on('exit', (code) => {
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(statuses, ['Tunnel failed: Error: Host unavailable']);
 
+  // The embedded bridge is mapping-only and sends exactly the native snapshot
+  // identity plus the requested URL. It never falls back to the browser opener.
+  calls.length = 0;
+  const mapEmbedded = embeddedPreview(call, 'sess', attachment);
+  await mapEmbedded('http://localhost:5173/embedded?x=1');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{
+    command: 'terminal_dev_url',
+    args: { name: 'sess', attachment, url: 'http://localhost:5173/embedded?x=1' },
+  }]);
+  assert.equal(calls.some(({ command }) => command === 'terminal_open_dev_url'), false);
+
+  for (const frame of [
+    null,
+    { status: 'disabled' },
+    { status: 'ready', name: 'sess' },
+    { status: 'ready', name: 'sess', attachment: '' },
+    { status: 'ready', name: 42, attachment },
+  ]) assert.equal(snapshotPreview(call, frame), null);
+  assert.equal(typeof snapshotPreview(call, { status: 'ready', name: 'sess', attachment }), 'function');
+
+  const sessionKey = 'default/tmux:sess';
+  registerPreviewBridge(sessionKey, mapEmbedded);
+  calls.length = 0;
+  await window.agentc2Preview(sessionKey, 'http://localhost:5173/adapter');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{
+    command: 'terminal_dev_url',
+    args: { name: 'sess', attachment, url: 'http://localhost:5173/adapter' },
+  }]);
+  registerPreviewBridge(sessionKey, null);
+  await assert.rejects(window.agentc2Preview(sessionKey, 'http://localhost:5173/closed'), /not attached/);
+  assert.equal(calls.some(({ command }) => command === 'terminal_open_dev_url'), false);
+
   finished = true;
   console.log('PASS preview terminal links forward through the tunnel and never open a webview');
 })().catch((error) => { console.error(error); process.exitCode = 1; });
+
+{
+  const csp = require('../crates/desktop/tauri.conf.json').app.security.csp;
+  const frames = csp.split(';').map(rule => rule.trim()).find(rule => rule.startsWith('frame-src '));
+  require('node:assert/strict').equal(frames, 'frame-src http://127.0.0.1:* https://127.0.0.1:*');
+}

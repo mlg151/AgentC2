@@ -2,7 +2,9 @@
 //! engines behind the preview's IPC. Engine state stays in an explicitly
 //! separate preview directory so a sandbox can never clobber an in-flight
 //! operator store. Live SPECOPS host access is opt-in through an explicitly
-//! writable workspace; CENTCOM remains preview-only.
+//! writable workspace. The installed workspace uses a shared live commander.
+
+mod live;
 
 use agentc2_core::centcom::{
     AutomationAdapter, CentcomEngine, DirectiveExecutor, DirectiveFailure, default_operations,
@@ -411,23 +413,26 @@ impl SpecopsHost for LiveSpecopsHost {
     }
 }
 
-/// Copy recovery snapshots into a fresh preview store without writing the
-/// source. Existing preview state is never overwritten.
-fn import_recovery(base: &Path, source: &Path) -> Result<(), String> {
+/// Copy recovery snapshots without writing the source. CENTCOM remains in the
+/// isolated preview directory; SPECOPS is imported into the same directory the
+/// engine will open (the deployed store for a writable workspace).
+fn import_recovery(centcom_base: &Path, specops_base: &Path, source: &Path) -> Result<(), String> {
     let mut imports = Vec::new();
-    for relative in [
-        "centcom/centcom.json",
-        "specops/runs.json",
-        "specops/specops.yaml",
+    for (relative, to) in [
+        (
+            "centcom/centcom.json",
+            centcom_base.join("centcom/centcom.json"),
+        ),
+        ("specops/runs.json", specops_base.join("runs.json")),
+        ("specops/specops.yaml", specops_base.join("specops.yaml")),
     ] {
         let from = source.join(relative);
         if !from.exists() {
             continue;
         }
-        let to = base.join(relative);
         if to.exists() {
             return Err(format!(
-                "Refusing to overwrite existing preview state: {}",
+                "Refusing to overwrite existing orchestration state: {}",
                 to.display()
             ));
         }
@@ -446,44 +451,53 @@ fn import_recovery(base: &Path, source: &Path) -> Result<(), String> {
     for (to, bytes) in imports {
         let parent = to
             .parent()
-            .ok_or_else(|| "Invalid preview state path".to_string())?;
+            .ok_or_else(|| "Invalid orchestration state path".to_string())?;
         std::fs::create_dir_all(parent)
-            .map_err(|error| format!("Create preview state directory: {error}"))?;
+            .map_err(|error| format!("Create orchestration state directory: {error}"))?;
         let temp = to.with_extension("tmp");
         std::fs::write(&temp, bytes)
-            .map_err(|error| format!("Write recovered preview state: {error}"))?;
+            .map_err(|error| format!("Write recovered orchestration state: {error}"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                .map_err(|error| format!("Preview directory permissions: {error}"))?;
+                .map_err(|error| format!("Orchestration directory permissions: {error}"))?;
             std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
-                .map_err(|error| format!("Preview state permissions: {error}"))?;
+                .map_err(|error| format!("Orchestration state permissions: {error}"))?;
         }
         std::fs::rename(&temp, &to)
-            .map_err(|error| format!("Commit recovered preview state: {error}"))?;
+            .map_err(|error| format!("Commit recovered orchestration state: {error}"))?;
     }
     Ok(())
+}
+
+struct StoreOwner(std::fs::File);
+
+impl Drop for StoreOwner {
+    fn drop(&mut self) {
+        // A fork can temporarily retain the same open file description before
+        // exec. Release ownership even if that copy has not closed yet.
+        let _ = self.0.unlock();
+    }
 }
 
 /// The two orchestration engines the preview serves, opened from an isolated
 /// preview directory so they never write a deployed operator store.
 pub struct Orchestration {
+    registry: live::Registry,
+    live: Option<Arc<LiveSpecopsHost>>,
     pub centcom: Mutex<CentcomEngine>,
     pub specops: Mutex<SpecopsEngine>,
-    /// Held for the store's lifetime: an exclusive platform file lock on
-    /// `owner.lock` so a second preview instance can never open (or race) the
-    /// same store while one is live. The kernel releases it on drop or process
-    /// exit, so a crash cannot leave a stale ownership claim behind.
-    _owner: std::fs::File,
+    /// Keep this last so both engines are dropped before ownership is released.
+    _owner: StoreOwner,
 }
 
 impl Orchestration {
-    /// The preview's own data directory. The `--orchestration` surface is a
-    /// validation tool and never writes the deployed Electron stores, so it
-    /// keeps its state here — explicitly separate from `AGENTC2_DATA_DIR` and
-    /// `~/.agentc2` — reusing the engines' private-file conventions (0700
-    /// directory, 0600 files, atomic rename). Recovery sources are read-only.
+    /// The preview's own data directory. Explicit `--orchestration` keeps its
+    /// state here, separate from `AGENTC2_DATA_DIR` and `~/.agentc2`; normal
+    /// Situation Room instead opens SPECOPS from the deployed store. Both use
+    /// the engines' private-file conventions (0700 directory, 0600 files,
+    /// atomic rename). Recovery sources are read-only.
     pub fn preview_directory(home: &Path) -> std::path::PathBuf {
         home.join(".agentc2-preview")
     }
@@ -498,7 +512,7 @@ impl Orchestration {
         home: &Path,
         workspace: Option<Arc<WorkspaceStore>>,
     ) -> Result<Self, String> {
-        Self::open_with_workspace_and_recovery(home, workspace, None)
+        Self::open_with_workspace_and_recovery(home, workspace, None, false)
     }
 
     /// Open the isolated engines, optionally importing a read-only recovery
@@ -507,11 +521,32 @@ impl Orchestration {
         home: &Path,
         workspace: Option<Arc<WorkspaceStore>>,
         recovery: Option<&Path>,
+        deployed: bool,
     ) -> Result<Self, String> {
-        let base = Self::preview_directory(home);
+        let live = workspace
+            .as_ref()
+            .filter(|_| deployed)
+            .map(|store| Arc::new(LiveSpecopsHost::new(store.clone())));
+        let base = if let Some(host) = live.as_ref() {
+            host.store
+                .path()
+                .parent()
+                .ok_or("Missing workspace directory")?
+                .to_path_buf()
+        } else {
+            Self::preview_directory(home)
+        };
+        let specops_base = if deployed {
+            workspace.as_ref().map_or_else(
+                || base.join("specops"),
+                |store| store.path().parent().unwrap_or(home).join("specops"),
+            )
+        } else {
+            base.join("specops")
+        };
         std::fs::create_dir_all(&base).map_err(|error| format!("preview directory: {error}"))?;
         #[cfg(unix)]
-        {
+        if live.is_none() {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))
                 .map_err(|error| format!("preview directory permissions: {error}"))?;
@@ -524,31 +559,62 @@ impl Orchestration {
             options.mode(0o600);
         }
         let owner = options
-            .open(base.join("owner.lock"))
+            .open(base.join(if live.is_some() {
+                "centcom-owner.lock"
+            } else {
+                "owner.lock"
+            }))
             .map_err(|error| format!("preview owner lock: {error}"))?;
         // Fail closed while any other live instance owns this store: a
         // staged approval is only durable under a single writer.
-        if owner.try_lock().is_err() {
-            return Err(
-                "another preview instance already owns this store; refusing to share it"
-                    .to_string(),
-            );
-        }
+        let owner = match owner.try_lock() {
+            Ok(()) => StoreOwner(owner),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(
+                    "another preview instance already owns this store; refusing to share it".into(),
+                );
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(format!("preview owner lock: {error}"));
+            }
+        };
         if let Some(source) = recovery {
-            import_recovery(&base, source)?;
+            import_recovery(&base, &specops_base, source)?;
         }
-        let centcom = CentcomEngine::open_with(
-            base.join("centcom"),
-            default_operations(),
-            Some(Box::new(PreviewExecutor)),
-            Some(Box::new(PreviewAutomations)),
-        )?;
+        let registry = live::Registry::default();
+        let centcom = if live.is_some() {
+            let mut operations = default_operations();
+            for op in &mut operations {
+                if !matches!(
+                    op.operation,
+                    "units.list" | "unit.inspect" | "hosts.inspect" | "unit.send"
+                ) {
+                    op.available = false;
+                    op.unavailable_reason = Some("No live adapter for this operation");
+                }
+            }
+            CentcomEngine::open_with(
+                base.join("centcom"),
+                operations,
+                Some(Box::new(live::Fleet(registry.clone()))),
+                Some(Box::new(live::Triggers(base.join("centcom/centcom.json")))),
+            )?
+        } else {
+            CentcomEngine::open_with(
+                base.join("centcom"),
+                default_operations(),
+                Some(Box::new(PreviewExecutor)),
+                Some(Box::new(PreviewAutomations)),
+            )?
+        };
         let host: Arc<dyn SpecopsHost> = match workspace {
             Some(store) => Arc::new(LiveSpecopsHost::new(store)),
             None => Arc::new(PreviewHost),
         };
-        let specops = SpecopsEngine::open(base.join("specops"), host)?;
+        let specops = SpecopsEngine::open(&specops_base, host)?;
         Ok(Self {
+            live,
+            registry,
             centcom: Mutex::new(centcom),
             specops: Mutex::new(specops),
             _owner: owner,
@@ -669,6 +735,33 @@ mod tests {
             );
         }
         drop(orchestration);
+    }
+
+    #[test]
+    fn writable_workspace_opens_the_deployed_specops_runs_database() {
+        let home = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(WorkspaceStore::open(&home.path().join("deployed/workspace.json")).unwrap());
+        let specops = store.path().parent().unwrap().join("specops");
+        std::fs::create_dir_all(&specops).unwrap();
+        let id = "a".repeat(32);
+        std::fs::write(
+            specops.join("runs.json"),
+            json!([{"id": id.clone(), "version": 1, "state": "halted"}]).to_string(),
+        )
+        .unwrap();
+        let orchestration =
+            Orchestration::open_with_workspace_and_recovery(home.path(), Some(store), None, true)
+                .unwrap();
+        let missions = orchestration.specops.lock().unwrap().list();
+        assert_eq!(missions[0]["id"], json!(id));
+        assert!(
+            !home
+                .path()
+                .join(".agentc2-preview/specops/runs.json")
+                .exists(),
+            "normal Situation Room must not create a fresh preview runs database"
+        );
     }
 
     /// The preview store must open a seeded fixture and expose it through the
@@ -794,8 +887,18 @@ mod tests {
             .unwrap()
             .decide_directive("b7f3a9c2d1e4f6a8b0c2d4e6f8a0b2c4", "approve")
             .expect("bound directive approves");
+        // A concurrently forked process can retain a copy of the same open
+        // file description until it execs, even with close-on-exec set.
+        #[cfg(target_os = "linux")]
+        let inherited = first
+            ._owner
+            .0
+            .try_clone()
+            .expect("copy the open lock descriptor");
         drop(first);
         let reopened = Orchestration::open(&home).expect("restart reopens the store");
+        #[cfg(target_os = "linux")]
+        drop(inherited);
         let state = reopened.centcom.lock().unwrap().public_state();
         assert_eq!(
             state["directives"].as_array().unwrap().len(),
@@ -847,7 +950,7 @@ mod tests {
         let before_runs = std::fs::read(&source_runs).unwrap();
 
         let orchestration =
-            Orchestration::open_with_workspace_and_recovery(&home, None, Some(&source))
+            Orchestration::open_with_workspace_and_recovery(&home, None, Some(&source), false)
                 .expect("recovery snapshot must import");
         let state = orchestration.centcom.lock().unwrap().public_state();
         assert_eq!(state["status"], json!("halted"));
@@ -863,10 +966,395 @@ mod tests {
         assert_eq!(std::fs::read(&source_centcom).unwrap(), before_centcom);
         assert_eq!(std::fs::read(&source_runs).unwrap(), before_runs);
         assert!(
-            Orchestration::open_with_workspace_and_recovery(&home, None, Some(&source)).is_err(),
+            Orchestration::open_with_workspace_and_recovery(&home, None, Some(&source), false)
+                .is_err(),
             "recovery must never overwrite an existing preview store"
         );
         std::fs::remove_dir_all(&home).ok();
         std::fs::remove_dir_all(&source).ok();
     }
+}
+
+#[cfg(test)]
+mod commander_contract_tests {
+    use super::*;
+    use agentc2_core::companion_gateway::Commander;
+
+    #[test]
+    fn commander_configuration_rejects_a_concurrent_edit_after_review() {
+        let home = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(WorkspaceStore::open(&home.path().join("live/workspace.json")).unwrap());
+        let service =
+            Orchestration::open_with_workspace_and_recovery(home.path(), Some(store), None, true)
+                .unwrap();
+        let call = |method, args: &[Value]| service.invoke(method, args, &|| Ok(()));
+        let mut initial = serde_json::to_value(agentc2_core::centcom::defaults("local")).unwrap();
+        initial["objective"] = json!("Original objective");
+        let reviewed = call("centcom:configure", &[initial.clone()]).unwrap();
+        let review = reviewed["configRevision"]
+            .as_str()
+            .expect("configuration revision");
+        assert_eq!(
+            call("centcom:pause", &[json!(true)]).unwrap()["configRevision"],
+            review
+        );
+
+        let mut concurrent = initial.clone();
+        concurrent["objective"] = json!("Concurrent desktop edit");
+        let current = call("centcom:configure", &[concurrent.clone()]).unwrap();
+        let revision = current["configRevision"].as_str().unwrap();
+        assert_ne!(revision, review);
+        let mut stale = initial;
+        stale["objective"] = json!("Stale phone edit");
+        let error = call("centcom:configure", &[stale.clone(), json!(review)]).unwrap_err();
+        assert!(error.contains("configuration changed"), "{error}");
+        assert_eq!(call("centcom:state", &[]).unwrap()["config"], concurrent);
+
+        let committed = call("centcom:configure", &[stale.clone(), json!(revision)]).unwrap();
+        assert_eq!(committed["config"], stale);
+        assert_ne!(committed["configRevision"], revision);
+        let engine = service.centcom.lock().unwrap();
+        let disk: Value =
+            serde_json::from_slice(&std::fs::read(engine.state_file()).unwrap()).unwrap();
+        assert_eq!(disk["config"], stale);
+    }
+
+    #[test]
+    fn normal_workspace_uses_a_durable_commander_and_automation_readback() {
+        let home = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(WorkspaceStore::open(&home.path().join("live/workspace.json")).unwrap());
+        let service =
+            Orchestration::open_with_workspace_and_recovery(home.path(), Some(store), None, true)
+                .unwrap();
+        let mut engine = service.centcom.lock().unwrap();
+        assert_eq!(engine.directory(), home.path().join("live/centcom"));
+        engine.save().unwrap();
+        let result = engine.propose_automation(
+            &json!({"kind":"centcom_trigger","id":"fixture","title":"Longer cooldown","rationale":"Limit automatic wakeups","payload":{"cooldownSeconds":120}}),
+            "test",
+        );
+        assert_eq!(result["status"], "proposed", "{result}");
+        engine
+            .decide_automation(result["id"].as_str().unwrap(), "apply")
+            .unwrap();
+        assert_eq!(engine.config()["triggers"]["cooldownSeconds"], 120);
+        let disk: Value =
+            serde_json::from_slice(&std::fs::read(engine.state_file()).unwrap()).unwrap();
+        assert_eq!(disk["config"]["triggers"]["cooldownSeconds"], 120);
+    }
+
+    fn stage_preview_directive(engine: &mut CentcomEngine, id: &str) -> String {
+        let staged = engine.submit_directive(
+            &json!({"id":id,"kind":"agentc2.action","params":{
+                "operation":"unit.send","input":{"key":"local/tmux:hq-123456789abc","text":"review fixture"}
+            }}),
+            "fixture-turn",
+            "commander",
+        );
+        assert_eq!(staged["status"], "pending", "{staged}");
+        staged["id"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn partial_bulk_decision_publishes_the_committed_part_before_releasing_the_commander() {
+        let home = tempfile::tempdir().unwrap();
+        let service = Orchestration::open(home.path()).unwrap();
+        let args = {
+            let mut engine = service.centcom.lock().unwrap();
+            let stale = stage_preview_directive(&mut engine, "stale");
+            let mut config = engine.config().clone();
+            config["objective"] = json!("A changed review objective");
+            engine.configure(&config).unwrap();
+            let fresh = stage_preview_directive(&mut engine, "fresh");
+            [
+                json!("approve"),
+                json!([fresh, stale]),
+                engine.review_state()["revision"].clone(),
+            ]
+        };
+        let updates = std::cell::RefCell::new(Vec::new());
+        let publish = |state| {
+            assert!(
+                service.centcom.try_lock().is_err(),
+                "updates preserve commit order"
+            );
+            updates.borrow_mut().push(state);
+        };
+        let failure = service
+            .invoke_with_updates("centcom:decide-all-directives", &args, &|| Ok(()), &publish)
+            .unwrap_err();
+        assert!(failure.contains("evidence changed"), "{failure}");
+        let after = service.invoke("centcom:state", &[], &|| Ok(())).unwrap();
+        assert_ne!(after["directives"][0]["state"], "pending");
+        assert_eq!(after["directives"][1]["state"], "pending");
+        assert_eq!(updates.borrow().as_slice(), std::slice::from_ref(&after));
+
+        let retry = service
+            .invoke_with_updates("centcom:decide-all-directives", &args, &|| Ok(()), &publish)
+            .unwrap_err();
+        assert!(retry.contains("reviewed set changed"));
+        assert_eq!(updates.borrow().len(), 1);
+    }
+
+    #[test]
+    fn each_bulk_approval_requires_current_companion_authority() {
+        let home = tempfile::tempdir().unwrap();
+        let service = Orchestration::open(home.path()).unwrap();
+        let args = {
+            let mut engine = service.centcom.lock().unwrap();
+            let second = stage_preview_directive(&mut engine, "second");
+            let first = stage_preview_directive(&mut engine, "first");
+            [
+                json!("approve"),
+                json!([first, second]),
+                engine.review_state()["revision"].clone(),
+            ]
+        };
+        let checks = std::cell::Cell::new(0);
+        let authorize = || {
+            checks.set(checks.get() + 1);
+            if checks.get() <= 3 {
+                Ok(())
+            } else {
+                Err("The companion connection is no longer authorized".into())
+            }
+        };
+        let updates = std::cell::RefCell::new(Vec::new());
+        let error = service
+            .invoke_with_updates(
+                "centcom:decide-all-directives",
+                &args,
+                &authorize,
+                &|state| updates.borrow_mut().push(state),
+            )
+            .unwrap_err();
+        assert!(error.contains("no longer authorized"));
+        let updates = updates.into_inner();
+        assert_eq!(updates.len(), 1);
+        assert_ne!(updates[0]["directives"][0]["state"], "pending");
+        assert_eq!(updates[0]["directives"][1]["state"], "pending");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn live_commander_reads_and_sends_only_approved_input() {
+    use agentc2_core::companion_gateway::{Commander, Terminals};
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+    const CHILD: &str = "AGENTC2_C2_TMUX_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let scratch = tempfile::tempdir().unwrap();
+        let command = Command::new("sh")
+            .args(["-c", "command -v tmux"])
+            .output()
+            .unwrap();
+        assert!(command.status.success(), "tmux is required");
+        let executable = String::from_utf8(command.stdout).unwrap();
+        let bin = scratch.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let shim = bin.join("tmux");
+        std::fs::write(
+            &shim,
+            r#"#!/bin/sh
+counter="$HOME/dispatch-lookups"
+if [ "$1" = list-sessions ] && [ -f "$counter" ]; then
+    read -r count < "$counter"
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$counter"
+    if [ "$count" = 3 ]; then
+        touch "$HOME/approval-revoked"
+    fi
+fi
+exec "$AGENTC2_FIXTURE_TMUX" "$@"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "orchestration::live_commander_reads_and_sends_only_approved_input",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("TMUX_TMPDIR", scratch.path())
+            .env("HOME", scratch.path())
+            .env("PATH", path)
+            .env("AGENTC2_FIXTURE_TMUX", executable.trim())
+            .env_remove("TMUX")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let home = std::env::home_dir().unwrap();
+    let store = Arc::new(WorkspaceStore::open(&home.join("live/workspace.json")).unwrap());
+    let mut settings = store.document().unwrap()["settings"].clone();
+    settings["hosts"] = json!([{"id":"local","kind":"local","target":"localhost","name":"Local fixture","port":22,"enabled":true,"autoForward":false}]);
+    store.save_settings(&settings).unwrap();
+    let service =
+        Orchestration::open_with_workspace_and_recovery(&home, Some(store.clone()), None, true)
+            .unwrap();
+    let registry = Terminals::new(
+        store,
+        home.clone(),
+        |_, _| unreachable!(),
+        |_, _, _| unreachable!(),
+        |_, _, _| unreachable!(),
+        |_, _| unreachable!(),
+    );
+    service.attach_terminals(registry).unwrap();
+    let tmux = |args: &[&str]| {
+        let result = Command::new("tmux").args(args).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8_lossy(&result.stdout).to_string()
+    };
+    const NAME: &str = "hq-123456789abc";
+    tmux(&["-f", "/dev/null", "new-session", "-d", "-s", NAME, "cat"]);
+    struct Cleanup;
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = Command::new("tmux")
+                .args(["kill-session", "-t", NAME])
+                .status();
+        }
+    }
+    let _cleanup = Cleanup;
+    tmux(&["set-option", "-t", NAME, "@hq_provider", "terminal"]);
+    let mut engine = service.centcom.lock().unwrap();
+    let result = engine.run_query(&json!({"id":"inventory","kind":"units.list"}), "read");
+    assert_eq!(result["status"], "ok", "{result}");
+    assert!(result.to_string().contains(NAME), "{result}");
+    for (id, decision, text) in [("a", "deny", "DENIED"), ("b", "approve", "ACCEPTED")] {
+        let result=engine.submit_directive(&json!({"id":id,"kind":"agentc2.action","params":{"operation":"unit.send","input":{"key":format!("local/tmux:{NAME}"),"text":text}}}),id,"commander");
+        assert_eq!(result["status"], "pending", "{result}");
+        let revision = engine.review_state()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        engine
+            .decide_reviewed(
+                decision,
+                &[result["id"].as_str().unwrap().to_owned()],
+                &revision,
+                false,
+            )
+            .unwrap();
+    }
+    let pane = tmux(&["capture-pane", "-p", "-t", NAME]);
+    assert!(
+        pane.contains("ACCEPTED") && !pane.contains("DENIED"),
+        "{pane:?}"
+    );
+
+    for (id, text) in [("fenced", "BULK FENCED"), ("admitted", "BULK ADMITTED")] {
+        let directive = json!({"id":id,"kind":"agentc2.action","params":{
+            "operation":"unit.send","input":{"key":format!("local/tmux:{NAME}"),"text":text}
+        }});
+        assert_eq!(
+            engine.submit_directive(&directive, "bulk", "commander")["status"],
+            "pending"
+        );
+    }
+    let args = [
+        json!("approve"),
+        json!(engine.pending_directives()),
+        engine.review_state()["revision"].clone(),
+    ];
+    drop(engine);
+
+    let checks = std::cell::Cell::new(0);
+    let authorize = || {
+        checks.set(checks.get() + 1);
+        if checks.get() <= 3 {
+            Ok(())
+        } else {
+            Err("The companion connection is no longer authorized".into())
+        }
+    };
+    let observed = std::cell::RefCell::new(None);
+    let error = service
+        .invoke_with_updates(
+            "centcom:decide-all-directives",
+            &args,
+            &authorize,
+            &|state| {
+                observed.replace(Some(state));
+            },
+        )
+        .unwrap_err();
+    assert!(error.contains("no longer authorized"));
+    let viewer = service.invoke("centcom:state", &[], &|| Ok(())).unwrap();
+    assert_eq!(observed.into_inner(), Some(viewer.clone()));
+    assert_ne!(viewer["directives"][0]["state"], "pending");
+    assert_eq!(viewer["directives"][1]["state"], "pending");
+    let pane = tmux(&["capture-pane", "-p", "-t", NAME]);
+    assert!(pane.contains("BULK ADMITTED") && !pane.contains("BULK FENCED"));
+    let repeat = service
+        .invoke("centcom:decide-all-directives", &args, &|| Ok(()))
+        .unwrap_err();
+    assert!(repeat.contains("reviewed set changed"));
+    let after = tmux(&["capture-pane", "-p", "-t", NAME]);
+    assert_eq!(
+        pane.matches("BULK ADMITTED").count(),
+        after.matches("BULK ADMITTED").count()
+    );
+    assert!(!after.contains("BULK FENCED"));
+
+    let review = {
+        let mut engine = service.centcom.lock().unwrap();
+        let result = engine.submit_directive(
+            &json!({"id":"dispatch-revocation","kind":"agentc2.action","params":{
+                "operation":"unit.send","input":{"key":format!("local/tmux:{NAME}"),"text":"REVOKED DURING LOOKUP"}
+            }}),
+            "dispatch-revocation",
+            "commander",
+        );
+        assert_eq!(result["status"], "pending");
+        [
+            result["id"].clone(),
+            json!("approve"),
+            engine.review_state()["revision"].clone(),
+        ]
+    };
+    // The third live lookup happens inside the executor, after the two binding
+    // checks. Lose authority while that lookup is in flight.
+    let revoked = home.join("approval-revoked");
+    std::fs::write(home.join("dispatch-lookups"), "0\n").unwrap();
+    let viewer = service
+        .invoke("centcom:decide-directive", &review, &|| {
+            if revoked.exists() {
+                Err("The companion connection is no longer authorized".into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+    assert!(
+        revoked.exists(),
+        "the dispatch lookup must reach the revocation boundary"
+    );
+    assert!(!tmux(&["capture-pane", "-p", "-t", NAME]).contains("REVOKED DURING LOOKUP"));
+    let outcome = viewer["directives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["id"] == review[0])
+        .unwrap();
+    assert_eq!(outcome["state"], "failed");
+    assert!(
+        outcome["error"]
+            .as_str()
+            .unwrap()
+            .contains("no longer authorized")
+    );
 }

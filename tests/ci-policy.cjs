@@ -13,11 +13,13 @@ for (const name of Object.keys(success)) {
 }
 const linux = 'rust-linux-candidate';
 const mac = 'rust-macos-candidate';
-const rustSuccess = { ...success, [linux]: { result: 'success' }, [mac]: { result: 'success' } };
+const universalMac = 'rust-macos-universal-intel';
+const rustSuccess = { ...success, [linux]: { result: 'success' }, [mac]: { result: 'success' }, [universalMac]: { result: 'success' } };
 assert.doesNotThrow(() => check(rustSuccess, { rust: true }));
 assert.doesNotThrow(() => check({ ...success, [linux]: { result: 'skipped' }, [mac]: { result: 'skipped' } }));
 assert.throws(() => check(success, { rust: true }), /rust-linux-candidate: missing/);
 assert.throws(() => check({ ...rustSuccess, [mac]: { result: 'skipped' } }, { rust: true }), /rust-macos-candidate: skipped/);
+assert.throws(() => check({ ...rustSuccess, [universalMac]: { result: 'skipped' } }, { rust: true }), /rust-macos-universal-intel: skipped/);
 assert.throws(() => check(rustSuccess, { rust: true, partial: true }), /every desktop target/);
 assert.throws(() => check({ ...rustSuccess, [linux]: { result: 'failure' } }), /rust-linux-candidate: failure/);
 const runGate = ({ needs, rust, partial }) => spawnSync(process.execPath, [path.resolve(__dirname, '../scripts/quality-gate.cjs')], {
@@ -48,6 +50,16 @@ console.log('PASS gate rejects non-success and missing dependencies; inventory r
 const workflow = require('js-yaml').load(fs.readFileSync(path.join(__dirname, '../.github/workflows/desktop.yml'), 'utf8'));
 assert.equal(workflow.jobs['quality-gate'].if, 'always()');
 assert.deepEqual([...workflow.jobs['quality-gate'].needs].sort(), Object.keys(rustSuccess).sort());
+const intelUniversal = workflow.jobs[universalMac];
+assert.deepEqual(intelUniversal.needs, [mac]);
+assert.equal(intelUniversal['runs-on'], 'macos-15-intel');
+assert.ok(intelUniversal.steps.some(step => step.with?.name === 'Rust-Mac-Universal'));
+const installIntelTmux = intelUniversal.steps.findIndex(step => step.run?.includes('setup-intel-macos-tmux.sh'));
+const probeIntelUniversal = intelUniversal.steps.findIndex(step => step.run?.includes('--universal'));
+assert.ok(installIntelTmux >= 0 && installIntelTmux < probeIntelUniversal, 'The Intel probe must inherit tmux from a previous workflow step');
+const armUniversal = workflow.jobs[mac].steps.find(step => step.name === 'Build and verify the universal DMG');
+assert.match(armUniversal.run, /test-rust-macos\.sh.*--universal/);
+assert.match(armUniversal.run, /shasum -a 256.*>.*SHA256SUMS\.txt/);
 assert.deepEqual(workflow.jobs.release.needs, ['quality-gate', 'release-plan']);
 assert.match(workflow.jobs.release.if, /github.event_name == 'push'.*rust_release/);
 const rustSigningJobs = ['rust-packaged-native', 'rust-linux-candidate', 'rust-macos-candidate'];
@@ -59,10 +71,18 @@ for (const name of rustSigningJobs) {
 }
 const publishSteps = workflow.jobs.release.steps;
 const verifySignatures = publishSteps.findIndex((step) => step.run?.includes('verify-rust-release-signatures.sh'));
-assert.ok(verifySignatures >= 0 && verifySignatures < publishSteps.findIndex((step) => step.run?.includes('publish-release.cjs')));
+const publishPackages = publishSteps.findIndex((step) => step.run?.includes('publish-release.cjs'));
+assert.ok(verifySignatures >= 0 && verifySignatures < publishPackages);
+const verifyLinuxPublisher = publishSteps.findIndex((step) => step.run?.includes('sign-rust-linux-packages.cjs --verify'));
+assert.ok(verifyLinuxPublisher >= 0 && verifyLinuxPublisher < publishPackages);
+assert.match(publishSteps[verifyLinuxPublisher].env.AGENTC2_EXPECT_LINUX_GPG, /secrets\.LINUX_GPG_PRIVATE_KEY != ''/);
 const qaDownload = workflow.jobs.release.steps.find((step) => step.with?.pattern === 'Linux-SSH-QA-*');
 assert.equal(qaDownload?.with?.path, 'rust-runtime-evidence/Linux-SSH-QA');
-assert.ok(workflow.jobs.release.steps.find((step) => step.name === 'Bundle tested native runtime evidence')?.run?.includes('test -d rust-runtime-evidence/Linux-SSH-QA'));
+const evidenceGate = workflow.jobs.release.steps.find((step) => step.name === 'Bundle tested native runtime evidence')?.run;
+assert.ok(evidenceGate?.includes('test -d rust-runtime-evidence/Linux-SSH-QA'));
+for (const name of ['Rust-Linux-Candidate-x64', 'Rust-Mac-Candidate-x64', 'Rust-Mac-Candidate-arm64', 'Rust-Mac-Universal', 'Rust-Mac-Universal-QA-x64']) {
+  assert.ok(evidenceGate?.includes(name), `Release evidence must include ${name}`);
+}
 assert.equal(workflow.jobs.desktop.strategy['fail-fast'], false);
 assert.deepEqual(workflow.jobs.desktop.strategy.matrix.include.map((entry) => entry.platform), ['win', 'linux']);
 assert.deepEqual(workflow.jobs['rust-platforms'].strategy.matrix.runner, ['windows-2022']);
@@ -78,6 +98,22 @@ const deviceTests = android.find((step) => step.with?.script?.includes('connecte
 const diagnostics = android.find((step) => step.with?.name === 'Android-connected-test-diagnostics');
 assert.match(deviceTests.with.script, /connectedDebugAndroidTest coverageReport verifyCoverage assembleDebug/);
 assert.equal(deviceTests['continue-on-error'], undefined);
+assert.equal(android.find(step => step.with?.name === 'Android-coverage').if, 'always()');
+assert.match(workflow.jobs['companion-coverage'].if, /!cancelled\(\).*needs.android.result != 'skipped'/);
+assert.equal(workflow.jobs['companion-coverage']['continue-on-error'], undefined);
+const nsisProbe = fs.readFileSync(path.join(__dirname, '../.github/scripts/test-rust-nsis.ps1'), 'utf8');
+assert.match(nsisProbe,
+  /TypeKeys\(\$window, 'AGENTC', \$true\)[\s\S]+-cnotcontains "SHIFT PREFIX 'AGENTC'"[\s\S]+finally \{ \[PreviewWindow\]::ReleaseShift\(\) \}[\s\S]+TypeKeys\(\$window, "2`r", \$false\)[\s\S]+-cnotcontains 'RECEIVED AGENTC2'/,
+  'Wait for the exact shifted prefix before releasing Shift and require a case-sensitive WSL round trip');
+assert.match(nsisProbe, /'Session type'.*::ComboBox[\s\S]+· Shell ·[\s\S]+SetFocus\(\)[\s\S]+SendWait\('\{DOWN\}'\)[\s\S]+Wait-WorkspaceElement \$window 'Launch provider'[\s\S]+Wait-WorkspaceElement \$window 'Starting instructions'/);
+const manualBuild = android.find((step) => step.run === './gradlew --no-daemon assembleDebug');
+const manualApk = android.find((step) => step.with?.name === 'Android-development' && step.if === "github.event_name == 'workflow_dispatch'");
+assert.ok(manualBuild && manualApk, 'Manual test builds must retain a debug APK even if device tests fail');
+assert.equal(manualBuild.if, manualApk.if);
+assert.equal(manualBuild['working-directory'], 'android');
+assert.equal(manualApk.with.path, 'android/app/build/outputs/apk/debug/app-debug.apk');
+assert.ok(android.indexOf(manualBuild) < android.indexOf(manualApk) && android.indexOf(manualApk) < android.indexOf(deviceTests));
+assert.equal(android.filter((step) => step.with?.name === 'Android-development' && step.if === "github.event_name == 'pull_request'").length, 1);
 assert.equal(diagnostics.if, 'always()');
 assert.equal(diagnostics['continue-on-error'], true);
 assert.match(diagnostics.uses, /^actions\/upload-artifact@/);
@@ -114,6 +150,8 @@ assert.ok(preview.steps.some(step => step.uses?.startsWith('actions/download-art
 assert.ok(preview.steps.some(step => step.run?.includes('sha256sum -c SHA256SUMS.txt')));
 assert.ok(preview.steps.some(step => step.run?.includes('check-rust-packaged.sh --ci') && step['timeout-minutes'] < preview['timeout-minutes']));
 assert.ok(preview.steps.some(step => step.run?.includes('rust-desktop-remote-ui.cjs') && step['timeout-minutes'] <= 5));
+assert.ok(inventory.suites.some(suite => suite.file === 'tests/rust-preview-pane.e2e.cjs' && suite.group === 'linux-preview-ui'));
+assert.ok(preview.steps.some(step => step.if === "matrix.shard == 'companion'" && step.run === 'node scripts/run-tests.cjs linux-preview-ui'));
 assert.equal(preview.env.AGENTC2_PREVIEW_MATRIX_RUNS, '2');
 assert.equal(preview.env.AGENTC2_PACKAGED_SSH_HOST, 'agentc2-package-ci');
 console.log('PASS workflow connects the complete native matrix and isolated jobs to the release gate');

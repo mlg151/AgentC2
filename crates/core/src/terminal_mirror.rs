@@ -23,6 +23,8 @@ use screen::Screen;
 
 const SCROLLBACK: usize = 5000;
 const MAX_REDRAW_BYTES: usize = 4_000_000;
+// Bound the unfinished sequence retained between PTY reads.
+const MAX_INCOMPLETE_BYTES: usize = 4096;
 
 struct Size(usize, usize);
 
@@ -50,6 +52,8 @@ pub struct Mirror {
     primary: Option<Grid<Cell>>,
     parser: Processor,
     boundary: Boundary,
+    pending: Vec<u8>,
+    discarding: bool,
     sequence: u64,
 }
 
@@ -89,6 +93,8 @@ impl Mirror {
             primary: None,
             parser: Processor::new(),
             boundary: Boundary::default(),
+            pending: Vec::new(),
+            discarding: false,
             sequence: 0,
         }
     }
@@ -96,19 +102,46 @@ impl Mirror {
     /// The sequence counts PTY chunks, not redraws. The caller serializes feed,
     /// resize and subscription admission on the same owner task.
     pub fn feed(&mut self, bytes: &[u8]) -> u64 {
-        if !bytes.is_empty() {
-            self.flush_expired_sync(Instant::now());
-            self.parser.advance(
-                &mut Screen {
+        self.feed_chunk(bytes).0
+    }
+
+    /// Return this chunk's sequence and whether live viewers must resnapshot.
+    /// The mirror retains complete output on either side of a dropped control.
+    pub(crate) fn feed_chunk(&mut self, mut bytes: &[u8]) -> (u64, bool) {
+        if bytes.is_empty() {
+            return (self.sequence, false);
+        }
+        self.flush_expired_sync(Instant::now());
+        let mut dropped = self.discarding;
+        while !bytes.is_empty() {
+            if self.discarding {
+                let skipped = self.boundary.discard(bytes);
+                bytes = &bytes[skipped..];
+                self.discarding = !self.boundary.complete();
+                continue;
+            }
+
+            let (complete, scanned, overflow) = self.boundary.scan(bytes);
+            if complete > 0 {
+                let mut screen = Screen {
                     term: &mut self.term,
                     primary: &mut self.primary,
-                },
-                bytes,
-            );
-            self.boundary.observe(bytes);
-            self.sequence += 1;
+                };
+                self.parser.advance(&mut screen, &self.pending);
+                self.pending.clear();
+                self.parser.advance(&mut screen, &bytes[..complete]);
+            }
+            if overflow {
+                self.pending.clear();
+                self.discarding = true;
+                dropped = true;
+            } else {
+                self.pending.extend_from_slice(&bytes[complete..scanned]);
+            }
+            bytes = &bytes[scanned..];
         }
-        self.sequence
+        self.sequence += 1;
+        (self.sequence, dropped)
     }
 
     pub(crate) fn dimensions(&self) -> (u16, u16) {

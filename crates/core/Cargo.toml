@@ -18,6 +18,7 @@ getrandom = "0.4"
 hkdf = "0.12"
 hmac = "0.12"
 http = "1"
+libc = "0.2"
 portable-pty = "0.9"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"], optional = true }
@@ -30,8 +31,12 @@ sha2 = "0.10"
 subtle = "2"
 tokio = { version = "1", features = ["io-util", "net", "process", "time", "sync", "macros"] }
 tokio-tungstenite = "0.29"
+toml_edit = "=0.20.2"
 url = "2"
 uuid = { version = "1", features = ["v4", "v5"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 futures-util = { version = "0.3", features = ["sink"] }

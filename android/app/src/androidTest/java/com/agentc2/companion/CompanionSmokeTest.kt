@@ -1,98 +1,81 @@
 package com.agentc2.companion
 
-import android.content.Intent
-import android.webkit.WebView
-import android.widget.LinearLayout
-import android.os.SystemClock
-import android.view.MotionEvent
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
-import android.widget.Button
-import android.widget.EditText
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.SharedPreferences
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.*
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class CompanionSmokeTest {
-    private fun eventually(message: String, predicate: () -> Boolean) {
-        val deadline = SystemClock.uptimeMillis() + 15000
-        while (SystemClock.uptimeMillis() < deadline) {
-            if (predicate()) return
-            SystemClock.sleep(100)
+    @get:Rule val compose = createAndroidComposeRule<MainActivity>()
+
+    @Test fun pairingSurvivesRestartAndRejectsCredentialsFromAnotherOrigin() {
+        // Keep the real Android Keystore, but isolate the fixture's address book.
+        val context = object : ContextWrapper(compose.activity.applicationContext) {
+            override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
+                super.getSharedPreferences("pairing-test-$name", mode)
         }
-        fail(message)
+        val origin = "https://fixture.tail.ts.net:443"
+        val deployedOrigin = "https://Fixture.Tail.ts.net:443"
+        val other = "https://other.tail.ts.net:443"
+        val first = Pairings(context)
+        first.prefs.edit().clear().commit()
+        try {
+            assertNull(first.read(origin))
+            val storageFailure = object : ContextWrapper(context) {
+                override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
+                    object : SharedPreferences by first.prefs {
+                        override fun edit(): SharedPreferences.Editor =
+                            object : SharedPreferences.Editor by first.prefs.edit() {
+                                override fun putString(key: String?, value: String?) = this
+                                override fun putStringSet(key: String?, values: Set<String>?) = this
+                                override fun commit() = false
+                            }
+                    }
+            }
+            assertThrows(IllegalStateException::class.java) { Pairings(storageFailure).save(origin, "unsaved") }
+            assertFalse(first.hasCredential(origin))
+            first.save(deployedOrigin, "fixture-cookie")
+            val restored = Pairings(context)
+            assertEquals("fixture-cookie", restored.read(origin))
+            assertTrue(restored.hasCredential(origin))
+            val stored = requireNotNull(restored.prefs.getString("device.$deployedOrigin", null))
+            assertNotEquals("fixture-cookie", stored)
+            restored.prefs.edit().putString("device.$other", stored).commit()
+            assertNull(restored.read(other))
+            restored.save(other, "other-cookie")
+            restored.prefs.edit().putString("baseline.$origin", "seen")
+                .putString("summary.$origin", "pending").putLong("sync.$origin", 1L).commit()
+            restored.save(origin, "replacement-cookie")
+            assertFalse(restored.forget(origin, "fixture-cookie"))
+            assertEquals("replacement-cookie", first.read(origin))
+            assertTrue(restored.prefs.contains("baseline.$origin"))
+            assertTrue(restored.forget(origin, "replacement-cookie"))
+            assertTrue(first.forget(origin, "replacement-cookie"))
+            assertNull(first.read(origin))
+            assertFalse(first.prefs.contains("device.$deployedOrigin"))
+            assertEquals("other-cookie", first.read(other))
+            for (prefix in listOf("baseline", "summary", "sync")) {
+                assertFalse(first.prefs.contains("$prefix.$origin"))
+            }
+        } finally {
+            first.prefs.edit().clear().commit()
+        }
     }
 
-    private fun javascript(web: WebView, script: String): String? {
-        val latch = CountDownLatch(1)
-        var value: String? = null
-        InstrumentationRegistry.getInstrumentation().runOnMainSync {
-            web.evaluateJavascript(script) { value = it; latch.countDown() }
-        }
-        assertTrue("WebView JavaScript callback timed out", latch.await(10, TimeUnit.SECONDS))
-        return value
-    }
-
-    @Test fun realDocumentPickerAndRotationPreserveThePageAndDraft() {
-        val instrumentation = InstrumentationRegistry.getInstrumentation()
-        val activity = instrumentation.startActivitySync(Intent(instrumentation.targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
-        lateinit var web: WebView
-        instrumentation.runOnMainSync {
-            activity.findViewById<EditText>(1).setText("https://desktop.tail.ts.net")
-            activity.findViewById<Button>(2).performClick()
-            val root = activity.findViewById<LinearLayout>(3)
-            web = root.getChildAt(root.childCount - 1) as WebView
-            web.loadDataWithBaseURL("https://desktop.tail.ts.net:443/", """
-                <meta name="viewport" content="width=device-width, initial-scale=1">
-                <input id="image" type="file" accept="image/*" style="display:none">
-                <button onclick="document.getElementById('image').click()" style="position:absolute;left:0;top:0;width:200px;height:100px">Choose image</button>
-                <input id="draft" value="retained draft" style="position:absolute;left:0;top:120px">
-            """.trimIndent(), "text/html", "UTF-8", "https://desktop.tail.ts.net:443/companion.html")
-        }
-        eventually("Fixture page did not load") { javascript(web, "document.getElementById('draft')?.value") == "\"retained draft\"" }
-        instrumentation.runOnMainSync { assertTrue("Fixture must retain the trusted origin: ${web.url}", web.url!!.contains("desktop.tail.ts.net")) }
-        val location = IntArray(2)
-        instrumentation.runOnMainSync { web.getLocationOnScreen(location) }
-        val down = SystemClock.uptimeMillis()
-        instrumentation.sendPointerSync(MotionEvent.obtain(down, down, MotionEvent.ACTION_DOWN, location[0] + 40f, location[1] + 40f, 0))
-        instrumentation.sendPointerSync(MotionEvent.obtain(down, down + 50, MotionEvent.ACTION_UP, location[0] + 40f, location[1] + 40f, 0))
-        eventually("The real Android document picker did not open") {
-            var pickerOpened = false
-            instrumentation.runOnMainSync { pickerOpened = !activity.hasWindowFocus() }
-            pickerOpened
-        }
-        android.os.ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand("input keyevent KEYCODE_BACK")).use { it.readBytes() }
-        eventually("Did not return from the document picker") {
-            var focused = false
-            instrumentation.runOnMainSync { focused = activity.hasWindowFocus() }
-            focused
-        }
-        assertEquals("\"retained draft\"", javascript(web, "document.getElementById('draft').value"))
-        instrumentation.runOnMainSync { activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE }
-        eventually("Activity did not rotate") { activity.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE }
-        assertEquals("\"retained draft\"", javascript(web, "document.getElementById('draft').value"))
-        instrumentation.runOnMainSync { activity.finish() }
-    }
-
-    @Test fun launchRejectsAnUntrustedDesktopAndAcceptsTailnetAddress() {
-        val instrumentation = InstrumentationRegistry.getInstrumentation()
-        val intent = Intent(instrumentation.targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        val activity = instrumentation.startActivitySync(intent) as MainActivity
-        instrumentation.runOnMainSync {
-            activity.findViewById<Button>(5).performClick()
-            val input = activity.findViewById<EditText>(1)
-            input.setText("https://example.org")
-            activity.findViewById<Button>(2).performClick()
-            assertNotNull(input.error)
-            input.setText("http://100.64.0.1:8787")
-            activity.findViewById<Button>(2).performClick()
-            assertEquals("http://100.64.0.1:8787", activity.getPreferences(0).getString("origin", ""))
-            activity.findViewById<Button>(4).performClick()
-            activity.findViewById<Button>(5).performClick()
-            activity.finish()
-        }
+    @Test fun nativePairingRejectsPublicOriginsAndKeepsEditsAcrossRecreation() {
+        val field = compose.onNode(hasSetTextAction())
+        field.performTextReplacement("https://untrusted.example")
+        compose.onNodeWithText("Connect").performScrollTo().performClick()
+        compose.onNodeWithText("Use a private Tailscale address or pairing link.").assertExists()
+        field.performTextReplacement("https://desktop.example.ts.net")
+        compose.activityRule.scenario.recreate()
+        compose.onNode(hasSetTextAction()).assertTextContains("https://desktop.example.ts.net")
     }
 }

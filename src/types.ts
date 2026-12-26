@@ -30,6 +30,7 @@ export interface Session {
   canStop?: boolean;
   hostId: string;
   hostName: string;
+  terminalGeneration?: string;
   stale?: boolean;
   missing?: boolean;
   exitCode?: number | null;
@@ -88,7 +89,9 @@ export interface ExerciseInspection { operationId: string; baseCommit: string; b
 export interface ExercisePromotionPreview { contestantId: string; target: string; branch: string; headCommit: string; revision: string; patchBytes: number; paths: number; ready: boolean; test: ExerciseTest | null }
 export interface FlashRequest { id: string; name: string; provider: 'claude'; tool: string; action: string; session: string; turn: string; createdAt: number; expiresAt: number; state: 'pending' | 'submitted' | 'resolved' | 'expired'; decision: 'allow' | 'deny' | null; resolvedAt?: number; hostId: string; hostName: string; connected: boolean; branch: string }
 export interface CleanupPolicy { hostId: string; provider: Exclude<Provider, 'terminal'>; enabled: boolean; days: number }
-export interface Settings { hosts: HostConfig[]; presets: LaunchPreset[]; notifications: boolean; cleanup?: CleanupPolicy[]; roe?: { version: 1; hostDefaults: Record<string, RoeProfile> }; opOrders?: OpOrder[] }
+export interface ScheduledJob { id: string; name: string; hostId: string; presetId: string; prompt: string; enabled: boolean; schedule: { type: 'interval'; minutes: number } | { type: 'cron'; expression: string } }
+export interface ScheduledRun { id: string; jobId: string; jobName: string; hostId: string; provider: Exclude<Provider, 'terminal'>; sessionKey: string | null; status: 'running' | 'unknown' | 'uncertain' | 'completed' | 'failed'; exitCode: number | null; startedAt: string; finishedAt: string | null; durationMs: number | null; error: string; launchId?: string; retryBlocked?: boolean; launching?: boolean; launchLeaseUntil?: string; retryRequested?: boolean }
+export interface Settings { hosts: HostConfig[]; presets: LaunchPreset[]; notifications: boolean; cleanup?: CleanupPolicy[]; roe?: { version: 1; hostDefaults: Record<string, RoeProfile> }; opOrders?: OpOrder[]; scheduledJobs?: ScheduledJob[] }
 export interface CleanupInput { hostId: string; provider: Exclude<Provider, 'terminal'>; days: number; ids?: string[]; allowPinned?: boolean }
 export interface CleanupItem { key: string; id: string; provider: Provider; title: string; eligible: boolean; reason: string; bytes: number | null; updatedAt: string | null; files: string[]; estimated: boolean; missing?: boolean }
 export interface CleanupPreview { token: string; hostId: string; provider: Provider; items: CleanupItem[]; expiresAt: number; truncated: boolean }
@@ -97,12 +100,26 @@ export interface CleanupState { lastRuns: Record<string, string>; results: Clean
 export interface SessionMetadata { pinned: boolean; project: string; notes: string }
 export interface SituationWorkspace { version: 1; anchorKey: string | null; targetKey: string | null; focusedPane: 'anchor' | 'target'; callsigns: Record<string, string>; groupBy: 'host' | 'repository'; collapsedGroups: string[]; urgentFirst: boolean; rosterCollapsed: boolean; zen: boolean; ligatures: boolean; shortcuts: Record<string, string>; missionStartedAt: number }
 export interface Workspace { tabs: string[]; selectedKey: string | null; splitKey: string | null; metadata: Record<string, SessionMetadata>; situation?: SituationWorkspace }
-export interface AttentionItem { id: string; sessionKey: string; hostId: string; title: string; provider: Provider; createdAt: string; acknowledged: boolean; requestId?: string; kind: 'completed' | 'failed' | 'input'; confidence: 'confirmed' | 'inferred'; detail: string; signature: string }
+export interface AttentionItem {
+  id: string;
+  sessionKey: string;
+  hostId: string;
+  title: string;
+  provider: Provider;
+  createdAt: string;
+  acknowledged: boolean;
+  requestId?: string;
+  kind: 'completed' | 'failed' | 'input';
+  confidence: 'confirmed' | 'inferred';
+  detail: string;
+  signature: string;
+  sessionIdentity?: { transport: 'terminal'; terminalGeneration: string } | { transport: 'chat'; chatSessionId: string };
+}
 
 export interface TerminalState { id: string; cols: number; rows: number; controller: { id: string; name: string } | null; canControl: boolean; exitCode: number | null; connection: 'connecting' | 'connected' | 'reconnecting' | 'exited' }
 export interface TerminalSnapshot { text: string; sequence: number; state: TerminalState }
-export interface UnitPreview { key: string; text: string; sampledAt: number | null; error: boolean }
-export interface HistoryMatches { matches: { key: string; line: number; excerpt: string }[]; searched: number; total: number; truncated: boolean; errors: string[] }
+export interface UnitPreview { key: string; text: string; sampledAt: number | null; error: boolean; terminalGeneration?: string }
+export interface HistoryMatches { matches: { key: string; line: number; excerpt: string; terminalGeneration?: string }[]; searched: number; total: number; truncated: boolean; errors: string[] }
 export interface PairedDevice { id: string; name: string; createdAt: string; expiresAt: number }
 export interface RemoteConfig { enabled: boolean; port: number; url: string; transport?: 'https' | 'tailnet-http' }
 export interface RemoteStatus extends RemoteConfig { running: boolean; error: string; devices: PairedDevice[] }
@@ -234,6 +251,8 @@ export interface CentcomAuditEntry {
 }
 
 export interface CentcomState {
+  revision?: string;
+  configRevision?: string;
   providerTurn?: { commandId: string; turnId: string | null; status: 'submitting' | 'running' | 'cancelling' | 'uncertain'; hostId: string; sessionId: string; cursor: number } | null;
   config: CentcomConfig;
   session: {
@@ -279,15 +298,15 @@ export interface AgentHQApi {
   onPeerSyncStatus(callback: (state: PeerSyncStatus) => void): () => void;
   onPeerSyncApplied(callback: (state: PeerSyncApplied) => void): () => void;
   centcomState(): Promise<CentcomState>;
-  configureCentcom(config: CentcomConfig): Promise<CentcomState>;
+  configureCentcom(config: CentcomConfig, configRevision?: string): Promise<CentcomState>;
   startCentcom(prompt?: string): Promise<CentcomState>;
   submitCentcom(text: string): Promise<CentcomState>;
   interruptCentcom(): Promise<CentcomState>;
   pauseCentcom(paused: boolean): Promise<CentcomState>;
   resetCentcomSession(): Promise<CentcomState>;
-  decideCentcomDirective(id: string, decision: 'approve' | 'deny'): Promise<CentcomState>;
-  decideAllCentcomDirectives(decision: 'approve' | 'deny'): Promise<CentcomState>;
-  applyCentcomAutomation(id: string, decision: 'apply' | 'dismiss'): Promise<CentcomState>;
+  decideCentcomDirective(id: string, decision: 'approve' | 'deny', revision?: string): Promise<CentcomState>;
+  decideAllCentcomDirectives(decision: 'approve' | 'deny', ids?: string[], revision?: string): Promise<CentcomState>;
+  applyCentcomAutomation(id: string, decision: 'apply' | 'dismiss', revision?: string): Promise<CentcomState>;
   onCentcomState(callback: (state: CentcomState) => void): () => void;
   checkForUpdates(): Promise<AppUpdate>;
   updateState(): Promise<AppUpdate>;

@@ -17,8 +17,17 @@ evidence="$PWD/test-results/rust-macos"
 retained="${RUNNER_TEMP:?}/rust-tested-packages"
 mkdir -p "$retained"
 zip="$retained/$product.zip"
-if [[ ${3:-} == --retained ]]; then
-  dmgs=("$retained"/*.dmg)
+formats=(dmg zip)
+if [[ ${3:-} == --universal ]]; then
+  dmg=${4:?Pass the verified universal DMG}
+  [[ -n $candidate_version && -s $dmg ]]
+  formats=(universal)
+elif [[ ${3:-} == --retained ]]; then
+  if [[ -n $candidate_version ]]; then
+    dmgs=("$retained"/AgentC2_"${candidate_version}"_*.dmg)
+  else
+    dmgs=("$retained"/*.dmg)
+  fi
   if ((${#dmgs[@]} != 1)) || [[ ! -s ${dmgs[0]:-} || ! -s $zip ]]; then
     echo "Expected one retained DMG and $product.zip" >&2; exit 1
   fi
@@ -45,6 +54,7 @@ mounted=0
 # A private tmux server for the fixture and the real packaged attachment.
 export TMUX_TMPDIR="$fixture" TERM=xterm-256color
 unset TMUX
+if [[ ${formats[0]} == universal ]]; then export AGENTC2_DATA_DIR="$fixture/profile"; fi
 server=(tmux -S "$fixture/tmux-$(id -u)/default" -f /dev/null)
 bounded() {
   # Stock macOS lacks GNU timeout. Node is already required by the package job.
@@ -80,15 +90,17 @@ trap cleanup EXIT
 # archiver, then launch from each unpacked format, never from target/debug.
 mkdir -p "$mount" "$fixture/from-dmg" "$fixture/from-zip" "$fixture/tmux-$(id -u)"
 chmod 700 "$fixture/tmux-$(id -u)"
+format=${formats[0]}
 echo 'Mounting retained DMG'
 bounded 90 hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg" </dev/null >"$evidence/mount.log" 2>&1
 mounted=1
-ditto "$mount/$product.app" "$fixture/from-dmg/$product.app"
+mkdir -p "$fixture/from-$format"
+ditto "$mount/$product.app" "$fixture/from-$format/$product.app"
 bounded 30 hdiutil detach "$mount" >>"$evidence/mount.log" 2>&1
 mounted=0
-ditto -x -k "$zip" "$fixture/from-zip"
+if [[ $format != universal ]]; then ditto -x -k "$zip" "$fixture/from-zip"; fi
 
-if [[ -n ${AGENTC2_LEGACY_MAC_ZIP:-} ]]; then
+if [[ $format != universal && -n ${AGENTC2_LEGACY_MAC_ZIP:-} ]]; then
   ditto -x -k "$AGENTC2_LEGACY_MAC_ZIP" "$fixture/from-previous"
   legacy="$fixture/from-previous/AgentC2.app"
   [[ $(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$legacy/Contents/Info.plist") == com.agentc2.desktop ]]
@@ -300,7 +312,7 @@ fi
   if [[ $(tput -T xterm-256color smkx 2>/dev/null) == *$'\033[?1h\033='* ]]; then echo 'smkx marker=yes'; else echo 'smkx marker=no'; fi
 } >"$evidence/terminfo-markers.txt"
 
-for format in dmg zip; do
+for format in "${formats[@]}"; do
   app="$fixture/from-$format/$product.app"
   plist="$app/Contents/Info.plist"
   executable="$app/Contents/MacOS/$binary"
@@ -310,7 +322,11 @@ for format in dmg zip; do
   if [[ -n $candidate_version && $(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$plist") != "$candidate_version" ]]; then
     echo "Wrong version in $format; expected $candidate_version" >&2; exit 1
   fi
-  if [[ $(lipo -archs "$executable") != "$(uname -m)" ]]; then
+  if [[ $format == universal ]]; then
+    lipo "$executable" -verify_arch x86_64 arm64
+    codesign --verify --deep --strict "$app"
+    codesign --display --verbose=2 "$app" >"$evidence/universal-signing.txt" 2>&1
+  elif [[ $(lipo -archs "$executable") != "$(uname -m)" ]]; then
     echo "Wrong executable architecture in $format; expected $(uname -m)" >&2; exit 1
   fi
   session="macpty-$format"

@@ -42,6 +42,12 @@ try {
     if (!fs.existsSync(path.join(directory, asset))) fs.writeFileSync(path.join(directory, asset), `fixture ${asset}\n`);
   }
   const rustArgs = [directory];
+  assert.match(run('prepare-release', rustArgs).stderr, /mac-universal.dmg/);
+  const universal = 'AgentC2-' + version + '-mac-universal.dmg';
+  fs.writeFileSync(path.join(directory, universal), 'universal macOS');
+  const universalReport = `AgentC2-${version}-mac-universal-signing.txt`;
+  assert.match(run('prepare-release', rustArgs).stderr, /mac-universal-signing.txt/);
+  fs.writeFileSync(path.join(directory, universalReport), 'verified ad hoc signature and both slices');
   assert.match(run('prepare-release', rustArgs).stderr, /\.sig/);
   const fixtureSignature = (target) => Buffer.from(`test signature placeholder ${target}`).toString('base64');
   for (const [target, asset] of Object.entries(targets)) {
@@ -63,6 +69,15 @@ try {
   assert.equal(fs.existsSync(path.join(directory, 'latest.json')), false);
   fs.writeFileSync(macZip, zipBytes);
 
+  const stagedDirectory = path.join(directory, 'build-cache');
+  fs.mkdirSync(stagedDirectory);
+  assert.match(run('prepare-release', rustArgs).stderr, /Release asset is not a regular file: build-cache/);
+  fs.rmdirSync(stagedDirectory);
+  const rehearsalKey = path.join(directory, 'REHEARSAL_UPDATER_KEY.pub');
+  fs.writeFileSync(rehearsalKey, 'fixture rehearsal public key');
+  assert.match(run('prepare-release', rustArgs).stderr, /Rehearsal updater keys cannot be published/);
+  fs.unlinkSync(rehearsalKey);
+
   const rustResult = run('prepare-release', rustArgs);
   assert.equal(rustResult.status, 0, rustResult.stderr);
   const feed = JSON.parse(fs.readFileSync(path.join(directory, 'latest.json'), 'utf8'));
@@ -76,7 +91,7 @@ try {
   }
   assert.deepEqual(fs.readdirSync(directory).filter(name => /^latest.*\.ya?ml$/.test(name)), []);
   const checksums = fs.readFileSync(path.join(directory, 'SHA256SUMS.txt'), 'utf8');
-  for (const asset of Object.values(targets)) {
+  for (const asset of [...Object.values(targets), universal, universalReport]) {
     const digest = crypto.createHash('sha256').update(fs.readFileSync(path.join(directory, asset))).digest('hex');
     assert.ok(checksums.includes(digest + '  ' + asset + '\n'));
   }

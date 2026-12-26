@@ -32,6 +32,53 @@ impl TerminalHistory {
         Ok(Self::from_command(capture_command(route, name, home, "0")?))
     }
 
+    pub(crate) async fn capture_bound_preview(
+        route: Route<'_>,
+        identity: &TmuxIdentity,
+        home: &Path,
+    ) -> io::Result<String> {
+        Self::read_bound(route, identity, home, "0", 64 * 1024, 4096)
+            .await
+            .map(|capture| capture.text)
+    }
+
+    pub(crate) async fn capture_bound_history(
+        route: Route<'_>,
+        identity: &TmuxIdentity,
+        home: &Path,
+    ) -> io::Result<RetainedHistory> {
+        Self::read_bound(
+            route,
+            identity,
+            home,
+            "-50000",
+            MAX_CAPTURE_BYTES,
+            MAX_HISTORY_CHARS,
+        )
+        .await
+    }
+
+    async fn read_bound(
+        route: Route<'_>,
+        identity: &TmuxIdentity,
+        home: &Path,
+        start: &str,
+        bytes_limit: u64,
+        chars_limit: usize,
+    ) -> io::Result<RetainedHistory> {
+        let guarded = identity.guard(&["capture-pane", "-p", "-J", "-S", start]);
+        let command = tmux_command(route, home, false, &guarded.each_ref().map(String::as_str))?;
+        let bytes = timeout(Duration::from_secs(4), read_tmux(&command, bytes_limit))
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "Terminal output capture timed out")
+            })??;
+        if bytes.is_empty() {
+            return Err(io::Error::other("Terminal changed before capture"));
+        }
+        Ok(tail(&decode_capture(bytes)?, chars_limit))
+    }
+
     pub(crate) fn bound(
         route: Route<'_>,
         identity: &TmuxIdentity,
@@ -68,15 +115,18 @@ impl TerminalHistory {
     async fn read(&self) -> io::Result<RetainedHistory> {
         // ponytail: cap the buffered capture; stream decoded suffixes if
         // legitimate panes need more than 32 MiB of source output.
-        let mut text = String::from_utf8(read_tmux(&self.command, MAX_CAPTURE_BYTES).await?)
-            .map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "Terminal history is not UTF-8")
-            })?;
-        if text.contains('\r') {
-            text = text.replace("\r\n", "\n").replace('\r', "\n");
-        }
+        let text = decode_capture(read_tmux(&self.command, MAX_CAPTURE_BYTES).await?)?;
         Ok(tail(&text, MAX_HISTORY_CHARS))
     }
+}
+
+fn decode_capture(bytes: Vec<u8>) -> io::Result<String> {
+    let mut text = String::from_utf8(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Terminal history is not UTF-8"))?;
+    if text.contains('\r') {
+        text = text.replace("\r\n", "\n").replace('\r', "\n");
+    }
+    Ok(text)
 }
 
 pub(super) fn history_command(

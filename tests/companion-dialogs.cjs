@@ -271,6 +271,190 @@ async function updates() {
   assert.ok(detached);
 }
 
+async function schedules() {
+  const job = { id: 'nightly', name: 'Nightly', hostId, presetId: 'review', enabled: true,
+    prompt: 'Check the build', schedule: { type: 'interval', minutes: 60 } };
+  const run = { id: 'run-1', jobName: 'Nightly', hostId, provider: 'codex', startedAt: 1, status: 'uncertain',
+    exitCode: null, durationMs: null, retryBlocked: true, sessionKey: session.key, error: 'No receipt' };
+  const saved = [], opened = [], retries = [];
+  const props = { settings: { ...settings, scheduledJobs: [job] },
+    onSave: async value => saved.push(value), onOpenOutput: async (key, host) => opened.push([key, host]) };
+  const api = {
+    scheduledRuns: async () => [run],
+    scheduledRetry: async id => {
+      retries.push(id);
+      return [{ ...run, status: 'completed', exitCode: 0, durationMs: 2500, retryBlocked: false, error: '' }];
+    },
+  };
+  const view = dialog('ScheduledJobsDialog', props, api, {
+    modules: { '../companion/identifier': { randomIdentifier: () => 'extra' } },
+  });
+  await view.flush();
+  assert.match(view.body(), /No receipt/);
+  await view.click('Open session output');
+  assert.deepEqual(opened, [[session.key, hostId]]);
+  await view.click('Reconcile / retry');
+  assert.deepEqual(retries, [run.id]);
+  assert.match(view.body(), /2.5s/);
+  assert.doesNotMatch(view.body(), /Reconcile \/ retry/);
+  await view.click('Add scheduled job');
+  view.change('Job name', 'Morning');
+  view.change('Host', hostId);
+  view.change('Preset', 'review');
+  view.change('Interval minutes', '15');
+  view.change('Schedule type', 'cron');
+  view.change('Cron expression', '0 8 * * *');
+  view.change('Prompt', 'Review the results');
+  view.change('Enabled', false);
+  await view.click('Save schedules');
+  assert.deepEqual(saved[0].scheduledJobs, [job, { ...job, id: 'extra', name: 'Morning', prompt: 'Review the results',
+    enabled: false, schedule: { type: 'cron', expression: '0 8 * * *' } }]);
+  view.change('Schedule type', 'interval');
+  await view.click('Remove job');
+  view.change('Saved job', job.id);
+  await view.click('Save schedules');
+  assert.deepEqual(saved[1].scheduledJobs, [job]);
+  await view.click('Refresh history');
+  await view.click('Remove job');
+  assert.match(view.body(), /Add a scheduled job to define/);
+  await view.click('Save schedules');
+  assert.deepEqual(saved[2].scheduledJobs, []);
+  view.close();
+
+  const fallback = dialog('ScheduledJobsDialog', props, {
+    scheduledRuns: api.scheduledRuns, scheduledReconcile: async () => [],
+  });
+  await fallback.flush();
+  await fallback.click('Open session output');
+  assert.deepEqual(opened, [[session.key, hostId], [session.key, hostId]]);
+  await fallback.click('Reconcile / retry');
+  assert.match(fallback.body(), /no retry was requested/);
+  assert.deepEqual(retries, [run.id]);
+  fallback.close();
+
+  const output = dialog('ScheduledJobsDialog', {
+    ...props, onOpenOutput: async () => { throw Error('Scheduled host refused the output request'); },
+  }, { scheduledRuns: api.scheduledRuns });
+  await output.flush();
+  await output.click('Open session output');
+  assert.match(output.body(), /Scheduled host refused the output request/);
+  await output.click('Reconcile / retry');
+  assert.match(output.body(), /desktop app to retry/);
+  output.close();
+
+  let offline = true;
+  const interrupted = dialog('ScheduledJobsDialog', { ...props,
+    settings: { ...settings, hosts: [], presets: [], scheduledJobs: [] },
+  }, {
+    scheduledRuns: async () => {
+      if (offline) throw Error('History offline');
+      return [{ ...run, sessionKey: null }];
+    },
+    scheduledRetry: async () => { throw Error('Retry refused'); },
+  }, { modules: { '../companion/identifier': { randomIdentifier: () => 'without-host' } } });
+  await interrupted.flush();
+  assert.match(interrupted.body(), /History offline/);
+  offline = false;
+  await interrupted.click('Refresh history');
+  assert.match(interrupted.body(), /No session output/);
+  assert.equal(interrupted.button('Open session output').props.disabled, true);
+  await interrupted.click('Reconcile / retry');
+  assert.match(interrupted.body(), /Retry refused/);
+  await interrupted.click('Add scheduled job');
+  await interrupted.click('Save schedules');
+  assert.equal(saved.at(-1).scheduledJobs[0].hostId, '');
+  assert.equal(saved.at(-1).scheduledJobs[0].presetId, '');
+  interrupted.close();
+
+  const unavailable = dialog('ScheduledJobsDialog', {
+    ...props, settings: { ...settings, hosts: settings.hosts.map((host) => ({ ...host, enabled: false })) },
+    onSave: async () => { throw Error('Conflict'); },
+  }, {}, { modules: { '../companion/identifier': { randomIdentifier: () => 'new' } } });
+  await unavailable.flush();
+  assert.match(unavailable.body(), /desktop app to read/);
+  await unavailable.click('Add scheduled job');
+  assert.match(unavailable.body(), /· disabled/);
+  unavailable.change('Job name', '');
+  assert.equal(unavailable.text(unavailable.find((node) => node.type === 'legend')), 'New scheduled job');
+  await unavailable.click('Save schedules');
+  assert.match(unavailable.body(), /Conflict/);
+  unavailable.close();
+}
+
+async function overwatch() {
+  const sessions = Array.from({ length: 18 }, (_, i) => ({
+    ...session, key: 'host/tmux:unit-' + i, title: 'Unit ' + i,
+  }));
+  const selected = [], reads = [], listeners = new Map();
+  let tick, focused = false, fail = false;
+  const document = {
+    hidden: false,
+    querySelector: () => ({ focus: () => { focused = true; } }),
+    addEventListener: (type, fn) => listeners.set(type, fn),
+    removeEventListener: (type, fn) => { if (listeners.get(type) === fn) listeners.delete(type); },
+  };
+  const props = { sessions, situation: { callsigns: { [sessions[3].key]: '01' } },
+    attention: [], onSelect: unit => selected.push(unit.key) };
+  const view = dialog('Overwatch', props, {
+    terminalPreviews: async keys => {
+      reads.push(keys);
+      if (fail) throw Error('Preview offline');
+      return keys.map((key, index) => ({ key, text: key,
+        sampledAt: index === 1 ? Date.now() - 30000 : index === 2 ? null : Date.now(), error: index === 2 }));
+    },
+  }, {
+    modules: { '../workspace': { isManagedSession: () => true, unitState: () => ({ tone: 'ok', code: 'LIVE' }) } },
+    globals: { document, requestAnimationFrame: fn => { fn(); return 1; }, cancelAnimationFrame() {},
+      setTimeout: fn => { tick = fn; return 1; }, clearTimeout: () => { tick = null; } },
+  });
+  await view.flush();
+  assert.ok(focused);
+  assert.equal(reads[0].length, 12);
+  assert.equal(reads[0][0], sessions[3].key);
+  assert.match(view.body(), /Stale snapshot/);
+  assert.match(view.body(), /Unavailable/);
+  const key = (value, extra = {}) => {
+    let consumed = false;
+    listeners.get('keydown')({ key: value, preventDefault: () => { consumed = true; }, stopPropagation() {}, ...extra });
+    view.render();
+    return consumed;
+  };
+  assert.equal(key('a', { ctrlKey: true }), false);
+  assert.equal(key('a', { target: { closest: () => true } }), false);
+  assert.ok(key('a'));
+  assert.deepEqual(selected, [sessions[3].key]);
+  assert.ok(key('ArrowRight'));
+  await view.flush();
+  assert.equal(reads.at(-1).length, 6);
+  assert.ok(key('ArrowLeft'));
+  await view.flush();
+  for (const direction of ['Next', 'Previous']) {
+    view.find(node => node.props?.['aria-label'] === direction + ' Overwatch page').props.onClick();
+    await view.flush();
+  }
+  view.change('Overwatch grid size', '16');
+  await view.flush();
+  assert.equal(reads.at(-1).length, 16);
+  view.find(node => node.props?.['data-session-key'] === sessions[3].key).props.onClick();
+  assert.equal(selected.length, 2);
+  assert.equal(view.component('Modal').props.restoreFocus.current, false);
+  fail = true;
+  tick();
+  await view.flush();
+  assert.match(view.body(), /Preview offline/);
+  const count = reads.length;
+  document.hidden = true;
+  tick();
+  await view.flush();
+  assert.equal(reads.length, count);
+  view.render({ ...props, sessions: [], standalone: true });
+  assert.match(view.body(), /No runtime units/);
+  assert.match(view.body(), /Dock to main window/);
+  view.close();
+  assert.equal(listeners.size, 0);
+  assert.equal(tick, null);
+}
+
 async function chat() {
   const { desktopChatApi, companionChatApi } = loadRenderer('chatClient.ts');
   const client = companionChatApi({
@@ -300,7 +484,7 @@ async function chat() {
 }
 
 (async () => {
-  for (const test of [missions, diff, cleanup, flash, handoff, updates, chat]) {
+  for (const test of [missions, diff, cleanup, flash, handoff, updates, schedules, overwatch, chat]) {
     await test();
     console.log('PASS companion ' + test.name);
   }

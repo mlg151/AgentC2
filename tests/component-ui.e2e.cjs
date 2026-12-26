@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { phoneFixture } = require('./fixtures/companion-browser.cjs');
+const { startBrowserCoverage } = require('./fixtures/browser-coverage.cjs');
 const centcomDefaults = hostId => ({
   version: 1, hostId, provider: 'codex', model: 'gpt-6-astra', authority: 'gated', objective: '',
   triggers: { onSpecopsHalt: true, onLoopFault: true, onFlashTraffic: true, onUnitFailed: true,
@@ -74,6 +75,74 @@ async function configuration(page) {
   await page.getByRole('button', { name: 'Close settings', exact: true }).click(); await page.getByText('Dialog closed', { exact: true }).waitFor();
 }
 
+async function scheduledJobs(page) {
+  let saved;
+  const key = 'alpha/tmux:hq-0123456789ab';
+  const chatKey = 'beta/tmux:hq-23456789abcd';
+  const run = { id: 'run-1', jobId: 'job-1', jobName: 'Nightly audit', hostId: 'alpha', provider: 'codex', sessionKey: key, status: 'completed', exitCode: 0, startedAt: '2026-01-01T00:00:00.000Z', finishedAt: '2026-01-01T00:00:01.250Z', durationMs: 1250, error: '' };
+  handlers.set('scheduledRuns', async () => [run]);
+  handlers.set('saveSettings', async (input) => { saved = input; });
+  handlers.set('openOutput', async () => {});
+  const config = settings();
+  config.scheduledJobs = [];
+  config.presets = [...config.presets, { ...config.presets[0], id: 'claude', provider: 'claude', name: 'Claude', command: 'claude' }];
+  await mount(page, 'scheduled', { settings: config });
+  await page.getByRole('heading', { name: 'Execution history', exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Add scheduled job', exact: true }).click();
+  await page.getByLabel('Job name', { exact: true }).fill('Nightly audit');
+  await page.getByLabel(/^Host/).selectOption('beta');
+  await page.getByLabel(/^Preset/).selectOption('claude');
+  await page.getByLabel(/^Schedule type/).selectOption('cron');
+  await page.getByLabel(/^Cron expression/).fill('15 3 * * *');
+  await page.getByLabel('Prompt', { exact: true }).fill('Audit dependencies and report failures.');
+  await page.getByRole('button', { name: 'Save schedules', exact: true }).click();
+  await page.getByRole('status').filter({ hasText: 'Schedules saved' }).waitFor();
+  assert.equal(saved.scheduledJobs[0].hostId, 'beta');
+  assert.equal(saved.scheduledJobs[0].presetId, 'claude');
+  assert.equal(saved.scheduledJobs[0].schedule.expression, '15 3 * * *');
+  assert.equal(saved.scheduledJobs[0].prompt, 'Audit dependencies and report failures.');
+  await page.getByLabel(/^Schedule type/).selectOption('interval');
+  await page.getByLabel(/^Interval minutes/).fill('30');
+  await page.getByRole('button', { name: 'Save schedules', exact: true }).click();
+  await page.getByRole('status').filter({ hasText: 'Schedules saved' }).waitFor();
+  assert.deepEqual(saved.scheduledJobs[0].schedule, { type: 'interval', minutes: 30 });
+  let releaseOutput;
+  handlers.set('openOutput', async () => new Promise(resolve => { releaseOutput = resolve; }));
+  const opensBefore = calls.filter(([name]) => name === 'openOutput').length;
+  const outputButton = page.getByRole('button', { name: 'Open session output', exact: true });
+  await outputButton.evaluate(button => { button.click(); button.click(); });
+  await until(() => typeof releaseOutput === 'function', 'Scheduled output did not start opening');
+  assert.equal(calls.filter(([name]) => name === 'openOutput').length, opensBefore + 1);
+  assert.deepEqual(last('openOutput'), ['openOutput', key, 'alpha']);
+  await page.keyboard.press('Escape');
+  assert.equal(await page.getByRole('dialog', { name: 'Scheduled jobs' }).isVisible(), true);
+  releaseOutput();
+  await outputButton.waitFor();
+  handlers.set('openOutput', async () => { throw Error('Scheduled output is unavailable'); });
+  const chatRun = { ...run, id: 'run-chat', sessionKey: chatKey, hostId: 'beta', status: 'uncertain', retryBlocked: true };
+  handlers.set('scheduledRuns', async () => [chatRun]);
+  handlers.set('scheduledRetry', async () => [chatRun]);
+  await page.getByRole('button', { name: 'Refresh history', exact: true }).click();
+  await page.getByRole('button', { name: 'Reconcile / retry', exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Reconcile / retry', exact: true }).click();
+  assert.deepEqual(last('scheduledRetry'), ['scheduledRetry', 'run-chat']);
+  await page.getByRole('button', { name: 'Open session output', exact: true }).click();
+  assert.deepEqual(last('openOutput'), ['openOutput', chatKey, 'beta']);
+  await page.getByRole('alert').filter({ hasText: 'Scheduled output is unavailable' }).waitFor();
+  await page.screenshot({ path: path.join(directory, 'scheduled-jobs.png') });
+  await page.setViewportSize({ width: 960, height: 800 });
+  await page.screenshot({ path: path.join(directory, 'scheduled-jobs-narrow.png') });
+  const dimensions = await page.evaluate(() => ({ viewport: innerWidth, scroll: document.documentElement.scrollWidth, dialog: document.querySelector('.create-dialog')?.scrollWidth || 0 }));
+  assert.ok(dimensions.scroll <= dimensions.viewport, `Scheduled jobs overflow the narrow viewport: ${JSON.stringify(dimensions)}`);
+  await page.getByRole('button', { name: 'Remove job', exact: true }).click();
+  await page.getByRole('button', { name: 'Save schedules', exact: true }).click();
+  await page.getByRole('status').filter({ hasText: 'Schedules saved' }).waitFor();
+  assert.deepEqual(saved.scheduledJobs, []);
+  await page.screenshot({ path: path.join(directory, 'scheduled-jobs-empty.png') });
+  await close(page);
+  await page.setViewportSize({ width: 1440, height: 1000 });
+}
+
 async function remoteAccess(page) {
   let remote = { enabled: false, running: false, port: 43127, transport: 'https', url: '', devices: [], error: '' };
   let failure = '', expiry = 60000;
@@ -131,6 +200,27 @@ async function commander(page) {
   await page.getByRole('button', { name: 'Deny All', exact: true }).click(); assert.deepEqual(last('decideAllCentcomDirectives'), ['decideAllCentcomDirectives', 'deny']);
   const first = page.locator('article.centcom-directive-card').first(); await first.getByRole('button', { name: 'Deny', exact: true }).click(); assert.deepEqual(last('decideCentcomDirective'), ['decideCentcomDirective', 'approve-one', 'deny']);
   await first.getByRole('button', { name: 'Approve & Execute', exact: true }).click(); assert.deepEqual(last('decideCentcomDirective'), ['decideCentcomDirective', 'approve-one', 'approve']);
+  state = { ...state, revision: 'reviewed' };
+  await publish();
+  await page.getByRole('button', { name: 'Approve All Pending (2)', exact: true }).click();
+  assert.deepEqual(last('decideAllCentcomDirectives'), ['decideAllCentcomDirectives', 'approve', ['approve-one', 'deny-two'], 'reviewed']);
+  await first.getByRole('button', { name: 'Deny', exact: true }).click();
+  assert.deepEqual(last('decideCentcomDirective'), ['decideCentcomDirective', 'approve-one', 'deny', 'reviewed']);
+  const priorBulkCalls = calls.filter(([method]) => method === 'decideAllCentcomDirectives').length;
+  handlers.set('decideAllCentcomDirectives', async () => {
+    state = { ...state, revision: 'after-first-decision',
+      directives: [{ ...state.directives[0], state: 'uncertain' }, state.directives[1]] };
+    throw Error('Approval evidence changed');
+  });
+  await page.getByRole('button', { name: 'Approve All Pending (2)', exact: true }).click();
+  await page.getByRole('alert').filter({ hasText: 'Approval evidence changed' }).waitFor();
+  await page.getByRole('button', { name: 'Approve All Pending (2)', exact: true }).waitFor({ state: 'detached', timeout: 5000 });
+  assert.deepEqual(last('decideAllCentcomDirectives'), ['decideAllCentcomDirectives', 'approve', ['approve-one', 'deny-two'], 'reviewed']);
+  assert.equal(calls.filter(([method]) => method === 'decideAllCentcomDirectives').length, priorBulkCalls + 1);
+  await page.screenshot({ path: path.join(directory, 'centcom-bulk-outcome.png') });
+  handlers.set('decideAllCentcomDirectives', async () => state);
+  state = { ...state, revision: undefined };
+  await publish();
   for (const summary of ['Directive Parameters & Preconditions', 'Reviewed targets and authorization']) await first.locator('summary').filter({ hasText: summary }).click();
   await page.getByRole('button', { name: 'Automations', exact: true }).click(); await page.getByText(/No automation suggestions generated yet/).waitFor();
   state = { ...state, automations: [{ id: 'draft', kind: 'preset', state: 'proposed', title: 'Reviewed automation', rationale: 'Fixture', evidence: ['Reviewed evidence'], payload: {}, preview: { revision: 'fixture' }, createdAt: now }, { id: 'uncertain', kind: 'preset', state: 'uncertain', title: 'Uncertain automation', rationale: '', error: 'Readback unavailable', result: { matchesDraft: false }, createdAt: now }] }; await publish();
@@ -158,9 +248,9 @@ async function commanderDraft(page) {
   const initial = { config: centcomDefaults('alpha'), session: null, status: 'idle', costUsd: 0, costKnown: true, directives: [], automations: [], auditLog: [] };
   let pending;
   handlers.set('centcomState', () => new Promise((resolve, reject) => { pending = { resolve, reject }; }));
-  handlers.set('configureCentcom', async (config) => ({ ...initial, config: structuredClone(config) }));
+  handlers.set('configureCentcom', async (config) => ({ ...initial, config: structuredClone(config), configRevision: 'saved-config' }));
   await mount(page, 'centcom', { settings: settings() }); await until(() => pending, 'Initial commander request missing');
-  const live = { ...initial, config: { ...initial.config, model: 'event-model' }, status: 'running', costUsd: 3 };
+  const live = { ...initial, config: { ...initial.config, model: 'event-model' }, configRevision: 'reviewed-config', status: 'running', costUsd: 3 };
   await page.evaluate((state) => window.qaEmit('onCentcomState', state), live);
   await page.getByRole('button', { name: 'Configuration & ROE', exact: true }).click();
   await page.getByLabel('Model ID', { exact: true }).fill('unsaved-reviewed-model');
@@ -175,8 +265,63 @@ async function commanderDraft(page) {
   await page.getByLabel('Model ID', { exact: true }).scrollIntoViewIfNeeded();
   await page.screenshot({ path: path.join(directory, 'centcom-draft-preserved.png') });
   await page.getByRole('button', { name: 'Save Configuration', exact: true }).click(); await until(() => last('configureCentcom')[1].model === 'unsaved-reviewed-model', 'Edited commander config was not saved');
+  assert.equal(last('configureCentcom')[2], 'reviewed-config');
   const saved = last('configureCentcom')[1]; assert.equal(saved.hostId, 'beta'); assert.equal(saved.authority, 'autonomous'); assert.equal(saved.maxBudgetUsd, 2);
-  await page.screenshot({ path: path.join(directory, 'centcom-draft-saved.png') }); await close(page);
+  await page.screenshot({ path: path.join(directory, 'centcom-draft-saved.png') });
+  const model = page.getByLabel('Model ID', { exact: true });
+  await model.fill('keep-this-draft');
+  const concurrent = { ...live, config: { ...live.config, model: 'desktop-change' }, configRevision: 'concurrent-config' };
+  await page.evaluate((state) => window.qaEmit('onCentcomState', state), concurrent);
+  await page.getByRole('status').filter({ hasText: 'Commander configuration changed on the desktop' }).waitFor();
+  assert.equal(await model.inputValue(), 'keep-this-draft');
+  assert.equal(await page.getByRole('button', { name: 'Save Configuration', exact: true }).isDisabled(), true);
+  await model.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: path.join(directory, 'centcom-config-conflict.png') });
+  await page.getByRole('button', { name: 'Use Current Configuration', exact: true }).click();
+  assert.equal(await model.inputValue(), 'desktop-change');
+
+  const saveConfiguration = page.getByRole('button', { name: 'Save Configuration', exact: true });
+  handlers.set('centcomState', async () => ({ ...concurrent, config: { ...concurrent.config, model: 'late-desktop-change' }, configRevision: 'late-config' }));
+  handlers.set('configureCentcom', async () => { throw Error('Commander configuration changed; reload before saving.'); });
+  await model.fill('keep-this-rejected-draft');
+  const saveCount = calls.filter(([name]) => name === 'configureCentcom').length;
+  await saveConfiguration.click();
+  await page.getByRole('alert').filter({ hasText: 'Commander configuration changed; reload before saving.' }).waitFor();
+  await page.getByRole('status').filter({ hasText: 'Commander configuration changed on the desktop' }).waitFor({ timeout: 5000 });
+  assert.equal(await model.inputValue(), 'keep-this-rejected-draft');
+  assert.equal(await saveConfiguration.isDisabled(), true);
+  assert.equal(calls.filter(([name]) => name === 'configureCentcom').length, saveCount + 1);
+  assert.equal(last('configureCentcom')[2], 'concurrent-config');
+  await page.getByRole('button', { name: 'Use Current Configuration', exact: true }).click();
+  assert.equal(await model.inputValue(), 'late-desktop-change');
+
+  // Saving the displayed config without any edits must still include the
+  // revision. An edit made while that write is outstanding belongs to the user.
+  let finishSave;
+  handlers.set('configureCentcom', (config) => new Promise(resolve => {
+    finishSave = () => resolve({ ...concurrent, config, configRevision: 'late-config' });
+  }));
+  await saveConfiguration.click();
+  await until(() => finishSave, 'Unedited save did not reach the gateway');
+  assert.equal(last('configureCentcom')[2], 'late-config');
+  await model.fill('typed-during-save');
+  finishSave();
+  await page.waitForFunction(() => [...document.querySelectorAll('button')].some(b => b.textContent === 'Save Configuration' && !b.disabled));
+  assert.equal(await model.inputValue(), 'typed-during-save');
+
+  // A readback following a failed save may arrive after a newer push.
+  let finishRead;
+  handlers.set('configureCentcom', async () => { throw Error('Concurrent desktop edit'); });
+  handlers.set('centcomState', () => new Promise(resolve => { finishRead = () => resolve(initial); }));
+  await saveConfiguration.click();
+  await until(() => finishRead, 'Configuration readback missing');
+  await page.evaluate(state => window.qaEmit('onCentcomState', state), concurrent);
+  const useCurrent = page.getByRole('button', { name: 'Use Current Configuration', exact: true });
+  await useCurrent.waitFor();
+  finishRead();
+  await useCurrent.click();
+  assert.equal(await model.inputValue(), 'desktop-change');
+  await close(page);
   handlers.set('centcomState', async () => { throw Error('Initial commander state unavailable'); });
   await mount(page, 'centcom', { settings: settings() }); await page.getByRole('alert').filter({ hasText: 'Initial commander state unavailable' }).waitFor(); await close(page);
   for (const reject of [false, true]) {
@@ -235,6 +380,7 @@ async function projectOrders(page) {
 }
 
 (async () => {
+  let stopCoverage;
   try {
     fs.mkdirSync(directory, { recursive: true });
     // `strictPort: false` must be explicit: the repo config sets it true, and without
@@ -242,6 +388,7 @@ async function projectOrders(page) {
     server = await createServer({ root: path.resolve(__dirname, '..'), server: { port: 0, host: '127.0.0.1', strictPort: false } }); await server.listen();
     browser = await chromium.launch({ executablePath: process.env.AGENTC2_CHROMIUM || chromium.executablePath(), headless: true, args: ['--no-sandbox'] });
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } }); const page = await context.newPage();
+    stopCoverage = await startBrowserCoverage(page, 'component-ui');
     // Give cold Vite transforms the browser navigation budget, separate from UI assertions.
     page.setDefaultNavigationTimeout(30000);
     page.setDefaultTimeout(5000); page.on('pageerror', (error) => errors.push(error.message)); page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
@@ -249,9 +396,12 @@ async function projectOrders(page) {
     await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/component-ui.html`);
     assert.equal(await page.title(), 'AgentC2 Component QA'); await page.getByRole('button', { name: 'Fixture focus anchor', exact: true }).waitFor();
     assert.equal(await page.locator('vite-error-overlay').count(), 0);
-    await configuration(page); await remoteAccess(page); await peerSettings(page); await projectOrders(page); await commander(page); await commanderDraft(page);
+    await configuration(page); await scheduledJobs(page); await remoteAccess(page); await peerSettings(page); await projectOrders(page); await commander(page); await commanderDraft(page);
     await page.setViewportSize({ width: 960, height: 800 }); await mount(page, 'settings', { settings: settings() }); await page.screenshot({ path: path.join(directory, 'settings-narrow.png') }); await close(page);
     assert.deepEqual(errors, []);
-    console.log('PASS rendered settings persistence/error recovery, pairing/revocation, exact CENTCOM decisions/configuration/reset confirmation, focus restoration, and narrow layout');
-  } finally { await browser?.close(); await server?.close(); }
+    console.log('PASS rendered scheduled jobs and settings persistence/error recovery, pairing/revocation, exact CENTCOM decisions/configuration/reset confirmation, focus restoration, and narrow layout');
+  } finally {
+    try { await stopCoverage?.(); }
+    finally { await browser?.close(); await server?.close(); }
+  }
 })().catch((error) => { console.error(error); process.exitCode = 1; });

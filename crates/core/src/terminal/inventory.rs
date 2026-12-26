@@ -50,6 +50,17 @@ pub(crate) struct TmuxIdentity {
 }
 
 impl TmuxIdentity {
+    pub(crate) fn from_listing(target: &str, server: u32, created: u64) -> Option<Self> {
+        target
+            .strip_prefix('$')
+            .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))?;
+        Some(Self {
+            target: target.into(),
+            server,
+            created,
+        })
+    }
+
     pub(crate) fn target(&self) -> &str {
         &self.target
     }
@@ -149,11 +160,7 @@ fn live_terminal(line: &str) -> Option<LiveTmuxSession> {
     let [.., target, server, created, chat] = fields.as_slice() else {
         return None;
     };
-    if fields.len() != 17
-        || !target
-            .strip_prefix('$')
-            .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
-    {
+    if fields.len() != 17 {
         return None;
     }
     // The base parser owns the managed/provider classification and bounds.
@@ -161,11 +168,7 @@ fn live_terminal(line: &str) -> Option<LiveTmuxSession> {
     let end = fields[..13].iter().map(|field| field.len()).sum::<usize>() + 12;
     Some(LiveTmuxSession {
         row: session(&line[..end])?,
-        identity: TmuxIdentity {
-            target: (*target).into(),
-            server: server.parse().ok()?,
-            created: created.parse().ok()?,
-        },
+        identity: TmuxIdentity::from_listing(target, server.parse().ok()?, created.parse().ok()?)?,
         chat_session_id: (!chat.is_empty()).then(|| unescape_format(chat)),
     })
 }
@@ -174,6 +177,20 @@ fn live_terminal(line: &str) -> Option<LiveTmuxSession> {
 /// route. No helper installation, pane capture, or provider invocation.
 pub async fn list_sessions(route: Route<'_>, home: &Path) -> io::Result<Vec<TmuxSession>> {
     list(&inventory_command(route, home)?).await
+}
+
+/// Inventory rows plus the structured-chat identity stamped on placeholders.
+/// Scheduled observation uses this to avoid treating a placeholder as a
+/// completed terminal process when the chat roster is unavailable.
+pub async fn list_sessions_with_chat(
+    route: Route<'_>,
+    home: &Path,
+) -> io::Result<Vec<(TmuxSession, Option<String>)>> {
+    Ok(list_live_terminals(route, home)
+        .await?
+        .into_iter()
+        .map(|session| (session.row, session.chat_session_id))
+        .collect())
 }
 
 fn inventory_command(route: Route<'_>, home: &Path) -> io::Result<CommandBuilder> {

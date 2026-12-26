@@ -7,6 +7,10 @@ const { prepareRustUpdateManifests } = require('./rust-update-manifests.cjs');
 
 const version = checkVersion();
 const directory = path.resolve(process.argv[2] || 'release-assets');
+for (const asset of fs.readdirSync(directory, { withFileTypes: true })) {
+  assert.ok(asset.isFile(), `Release asset is not a regular file: ${asset.name}`);
+  assert.notEqual(asset.name, 'REHEARSAL_UPDATER_KEY.pub', 'Rehearsal updater keys cannot be published');
+}
 const required = [
   `AgentC2-${version}-android.apk`,
   `AgentC2-${version}-android-signing.txt`,
@@ -16,6 +20,8 @@ const required = [
   ...['win-x64', 'linux-x64'].map((target) => `AgentC2-${version}-${target}-signing.txt`),
 ];
 const macFiles = [
+  `AgentC2-${version}-mac-universal.dmg`,
+  `AgentC2-${version}-mac-universal-signing.txt`,
   ...['x64', 'arm64'].flatMap((arch) => ['dmg', 'zip'].map((extension) => `AgentC2-${version}-mac-${arch}.${extension}`)),
   ...['mac-x64', 'mac-arm64'].map((target) => `AgentC2-${version}-${target}-signing.txt`),
 ];

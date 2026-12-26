@@ -4,6 +4,7 @@ pub mod chat_lifecycle;
 pub use agentc2_core::chat_protocol;
 pub mod chat_remote;
 pub mod claude;
+mod cleanup_remote;
 pub mod codex;
 #[cfg(target_os = "linux")]
 pub mod health;
@@ -12,8 +13,10 @@ pub mod journal;
 pub mod opencode;
 #[cfg(target_os = "linux")]
 pub mod process_inventory;
+pub mod project_remote;
 mod provider_snapshot;
 pub mod telemetry;
+pub mod telemetry_remote;
 #[cfg(target_os = "linux")]
 pub mod worker;
 pub mod worker_bundle;

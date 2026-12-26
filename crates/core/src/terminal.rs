@@ -15,8 +15,9 @@ pub use history::{RetainedHistory, TerminalHistory};
 pub(crate) use inventory::{LiveTmuxSession, TmuxIdentity, list_live_terminals};
 pub use inventory::{
     TmuxSession, interrupt_pane_by_id, interrupt_session, interrupt_session_by_id, kill_session,
-    kill_session_by_id, list_sessions, run_host_command, run_tmux, run_tmux_output, session_exists,
-    session_id, session_option, session_option_checked, session_presence, set_session_title,
+    kill_session_by_id, list_sessions, list_sessions_with_chat, run_host_command, run_tmux,
+    run_tmux_output, session_exists, session_id, session_option, session_option_checked,
+    session_presence, set_session_title,
 };
 
 const TERM: &str = "xterm-256color";
@@ -628,7 +629,7 @@ fn remote_tmux_line(args: &[&str]) -> String {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_system32() -> std::path::PathBuf {
+pub(crate) fn windows_system32() -> std::path::PathBuf {
     std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()))
         .join("System32")
 }

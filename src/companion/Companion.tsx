@@ -13,6 +13,15 @@ import { PhoneTools } from './PhoneTools';
 
 function isManaged(session: Session) { return session.managed === true || session.kind === 'managed'; }
 
+function attentionSession(item: AttentionItem, sessions: Session[]) {
+  const session = sessions.find((row) => row.key === item.sessionKey);
+  const identity = item.sessionIdentity;
+  if (!session || !identity) return session;
+  if (session.stale || (session.transport ?? 'terminal') !== identity.transport) return undefined;
+  if (identity.transport === 'chat') return identity.chatSessionId && session.chatSessionId === identity.chatSessionId ? session : undefined;
+  return identity.terminalGeneration && session.terminalGeneration === identity.terminalGeneration ? session : undefined;
+}
+
 export default function Companion() {
   const [client] = useState(() => new CompanionClient());
   const [state, setState] = useState<CompanionState | null>(null);
@@ -30,7 +39,7 @@ export default function Companion() {
   const [error, setError] = useState('');
   const [createError, setCreateError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [selection, setSelection] = useState<Pick<Session, 'key' | 'terminalGeneration' | 'chatSessionId'> | null>(null);
   const [known, setKnown] = useState<Record<string, Session>>({});
   const [inbox, setInbox] = useState(false);
   const [showAcknowledged, setShowAcknowledged] = useState(false);
@@ -47,6 +56,9 @@ export default function Companion() {
   const seenAttention = useRef<Set<string> | null>(null);
   const connected = connection === 'connected';
   const capabilities = state?.capabilities;
+  function selectSession(session: Session | null) {
+    setSelection(session && { key: session.key, terminalGeneration: session.terminalGeneration, chatSessionId: session.chatSessionId });
+  }
   // The inbox shows attention for every session the phone can see, not only
   // managed ones: an attached external session still raises alerts, while its
   // rows keep attachment-only status and destructive controls stay gated by
@@ -74,7 +86,7 @@ export default function Companion() {
         const keys = new Set(value as string[]);
         setInventory((current) => current && { ...current, sessions: current.sessions.filter((session) => !keys.has(session.key)) });
         setKnown((current) => Object.fromEntries(Object.entries(current).filter(([key]) => !keys.has(key))));
-        setSelectedKey((key) => key && keys.has(key) ? null : key);
+        setSelection((current) => current && keys.has(current.key) ? null : current);
         refresh();
       }),
       client.on('health:updated', (value) => setHealth(value as HostHealth[])),
@@ -148,7 +160,8 @@ export default function Companion() {
         for (let attempt = 0; attempt < 4; attempt++) {
           const next = await client.request<Inventory>('inventory');
           setInventory(next);
-          if (next.sessions.some((session) => session.key === key)) { setSelectedKey(key); setError(''); return; }
+          const launched = next.sessions.find((session) => session.key === key);
+          if (launched) { selectSession(launched); setError(''); return; }
           await new Promise((resolve) => setTimeout(resolve, 350));
         }
         setError('The session started. Refresh sessions to find it; do not launch it again.');
@@ -183,7 +196,10 @@ export default function Companion() {
     if (!managedOnly) return true;
     return isManaged(session);
   });
-  const selected = selectedKey ? sessions.find((session) => session.key === selectedKey) ?? known[selectedKey] : null;
+  const currentSession = selection ? sessions.find((session) => session.key === selection.key) ?? known[selection.key] : null;
+  const sessionChanged = Boolean(selection && currentSession && !currentSession.stale
+    && (currentSession.terminalGeneration !== selection.terminalGeneration || currentSession.chatSessionId !== selection.chatSessionId));
+  const selected = sessionChanged ? null : currentSession;
   // Hoisted out of the selected view so the null-state path runs on every
   // render (the pre-pair page has no state yet), not only where state exists.
   const selectedNotes = state && selected ? state.metadata[selected.key]?.notes : undefined;
@@ -196,17 +212,34 @@ export default function Companion() {
     {!connected ? <p className="phone-banner">Reconnect to Tailscale and keep AgentC2 running on an awake computer. Displayed data may be stale.</p> : null}
     {alert && !inbox ? <div className="phone-alert" role="status"><div><strong>{alert.kind === 'input' ? 'Input needed' : alert.kind === 'failed' ? 'Session failed' : 'Completed'}{alert.confidence === 'inferred' ? ' · inferred' : ''}</strong><span>{alert.title}</span></div><button onClick={() => { setInbox(true); setAlert(null); }}>Review</button><button aria-label="Dismiss alert" onClick={() => setAlert(null)}>×</button></div> : null}
     {error ? <p role="alert" className="phone-error">{error}<button aria-label="Dismiss error" onClick={() => setError('')}>×</button></p> : null}
-    <nav className="phone-nav" aria-label="Companion navigation"><button className={!inbox ? 'active' : ''} onClick={() => { setInbox(false); setSelectedKey(null); }}><TerminalSquare size={17} />Sessions</button><button className={inbox ? 'active' : ''} onClick={() => setInbox(true)}><Bell size={17} />Attention <b>{unread.length}</b></button><button disabled={!connected} onClick={() => { setCreateError(''); setDialog(null); }}><Plus size={17} />New</button></nav>
+    <nav className="phone-nav" aria-label="Companion navigation"><button className={!inbox ? 'active' : ''} onClick={() => { setInbox(false); selectSession(null); }}><TerminalSquare size={17} />Sessions</button><button className={inbox ? 'active' : ''} onClick={() => setInbox(true)}><Bell size={17} />Attention <b>{unread.length}</b></button><button disabled={!connected} onClick={() => { setCreateError(''); setDialog(null); }}><Plus size={17} />New</button></nav>
     {state ? <PhoneTools client={client} state={state} inventory={inventory} selected={selected || null} connected={connected} onSettings={(settings) => setState((current) => ({ ...current!, settings }))} onSelect={(session) => {
       setInbox(false);
-      setSelectedKey(session?.key || null);
+      selectSession(session);
     }} onRefresh={refresh} /> : null}
     <main className="phone-main">
-      {inbox ? <section><div className="phone-section-heading"><h1>Attention inbox</h1><button disabled={!connected} onClick={() => acknowledge('all')}>Acknowledge all</button></div><p className="phone-muted">Review completion, failures, and input requests.</p><label className="checkbox-label"><input type="checkbox" checked={showAcknowledged} onChange={(e) => setShowAcknowledged(e.target.checked)} /> Show acknowledged</label>{attention.length ? attention.slice().reverse().map((item) => <article className="phone-attention" key={item.id}><div className="phone-section-heading"><strong>{item.title}</strong><span className={item.confidence === 'inferred' ? 'phone-inferred' : ''}>{item.confidence}</span></div><p>{item.detail}</p><small>{item.provider} · {item.kind} · {new Date(item.createdAt).toLocaleString()}</small><div className="phone-actions"><button onClick={() => { setSelectedKey(item.sessionKey); setInbox(false); }}>Open session</button><button disabled={!connected || item.acknowledged} onClick={() => acknowledge(item.id)}>{item.acknowledged ? 'Acknowledged' : 'Acknowledge'}</button></div></article>) : <div className="phone-empty">No attention items.</div>}</section> : selected ? <><div className="phone-detail-actions"><button className="phone-back" onClick={() => setSelectedKey(null)}><ArrowLeft size={16} />All sessions</button>{pinButton(selected)}</div>{selected.managed && (!capabilities || capabilities.includes('session:rename')) ? <PhoneRename key={selected.key} session={selected} connected={connected} client={client} onRefresh={refresh} /> : null}{selected.transport === 'chat' ? <PhoneChat key={`${selected.key}/${generation}`} client={client} session={selected} connected={connected} onResume={() => { setCreateError(''); setDialog(selected); }} onRefresh={refresh} capabilities={capabilities} /> : <PhoneTerminal key={`${selected.key}/${generation}`} client={client} session={selected} fault={inventory?.faults.find((fault) => fault.sessionKey === selected.key)} connected={connected} capabilities={capabilities} onResume={() => { setCreateError(''); setDialog(selected); }} onRefresh={refresh} />}{selectedNotes ? <section className="phone-notes"><h2>Notes & handoff</h2><pre>{selectedNotes}</pre></section> : null}</> : selectedKey ? <div className="phone-empty">Session unavailable. Refresh the session list.<button onClick={() => { setSelectedKey(null); refresh(); }}>Back to sessions</button></div> : <section>
+      {inbox ? <section>
+        <div className="phone-section-heading"><h1>Attention inbox</h1><button disabled={!connected} onClick={() => acknowledge('all')}>Acknowledge all</button></div>
+        <p className="phone-muted">Review completion, failures, and input requests.</p>
+        <label className="checkbox-label"><input type="checkbox" checked={showAcknowledged} onChange={(e) => setShowAcknowledged(e.target.checked)} /> Show acknowledged</label>
+        {attention.length ? attention.slice().reverse().map((item) => {
+          const target = attentionSession(item, sessions);
+          return <article className="phone-attention" key={item.id}>
+            <div className="phone-section-heading"><strong>{item.title}</strong><span className={item.confidence === 'inferred' ? 'phone-inferred' : ''}>{item.confidence}</span></div>
+            <p>{item.detail}</p>
+            <small>{item.provider} · {item.kind} · {new Date(item.createdAt).toLocaleString()}</small>
+            {item.sessionIdentity && !target ? <p className="phone-muted">The session for this alert needs a fresh review. Choose its current entry from Sessions.</p> : null}
+            <div className="phone-actions">
+              <button disabled={!connected || !target} onClick={() => { selectSession(target ?? null); setInbox(false); }}>Open session</button>
+              <button disabled={!connected || item.acknowledged} onClick={() => acknowledge(item.id)}>{item.acknowledged ? 'Acknowledged' : 'Acknowledge'}</button>
+            </div>
+          </article>;
+        }) : <div className="phone-empty">No attention items.</div>}
+      </section> : selected ? <><div className="phone-detail-actions"><button className="phone-back" onClick={() => selectSession(null)}><ArrowLeft size={16} />All sessions</button>{pinButton(selected)}</div>{selected.managed && (!capabilities || capabilities.includes('session:rename')) ? <PhoneRename key={selected.key} session={selected} connected={connected} client={client} onRefresh={refresh} /> : null}{selected.transport === 'chat' ? <PhoneChat key={`${selected.key}/${generation}`} client={client} session={selected} connected={connected} onResume={() => { setCreateError(''); setDialog(selected); }} onRefresh={refresh} capabilities={capabilities} /> : <PhoneTerminal key={`${selected.key}/${generation}`} client={client} session={selected} fault={inventory?.faults.find((fault) => fault.sessionKey === selected.key)} connected={connected} capabilities={capabilities} onResume={() => { setCreateError(''); setDialog(selected); }} onRefresh={refresh} />}{selectedNotes ? <section className="phone-notes"><h2>Notes & handoff</h2><pre>{selectedNotes}</pre></section> : null}</> : selection ? <div className="phone-empty"><p>{sessionChanged ? 'The selected session changed. Choose the current session from the list.' : 'Session unavailable. Refresh the session list.'}</p><button onClick={() => { selectSession(null); refresh(); }}>Back to sessions</button></div> : <section>
         <div className="phone-section-heading"><h1>Sessions</h1><button aria-label="Refresh sessions" disabled={!connected} onClick={refresh}><RefreshCw size={17} /></button></div>
         <input className="phone-search" aria-label="Search sessions" placeholder="Search sessions, projects, hosts…" value={query} onChange={(e) => setQuery(e.target.value)} />
         <div className="phone-filters"><select aria-label="Filter SSH host" value={host} onChange={(e) => setHost(e.target.value)}><option value="">All hosts</option>{state?.settings.hosts.filter((item) => item.enabled).map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select><select aria-label="Filter provider" value={provider} onChange={(e) => setProvider(e.target.value)}><option value="">All providers</option><option value="codex">Codex</option><option value="claude">Claude</option><option value="antigravity">Antigravity</option><option value="opencode">OpenCode</option><option value="terminal">Terminals</option></select><select aria-label="Filter project" value={project} onChange={(e) => setProject(e.target.value)}><option value="">All projects</option>{projects.map((name) => <option key={name}>{name}</option>)}</select><button aria-pressed={pinned} className={pinned ? 'active' : ''} onClick={() => setPinned(!pinned)}>Pinned</button><button aria-pressed={managedOnly} className={managedOnly ? 'active' : ''} onClick={() => setManagedOnly(!managedOnly)}>Managed only</button></div>
-        <div className="phone-session-list">{filtered.length ? filtered.map((session) => <div className="phone-session-entry" key={session.key}><button className="phone-session-row" onClick={() => setSelectedKey(session.key)}><ProviderMark provider={session.provider} small /><div><strong>{session.title}</strong><small>{session.hostName} · {projectFor(session, state?.metadata || {})}</small><span>{session.stale || !connected ? 'Stale' : session.state} · {session.kind}{state?.metadata[session.key]?.pinned ? ' · pinned' : ''}</span></div><span aria-hidden="true">›</span></button>{pinButton(session, true)}</div>) : <div className="phone-empty">{inventory ? 'No sessions match your filters.' : 'Loading sessions…'}</div>}</div>
+        <div className="phone-session-list">{filtered.length ? filtered.map((session) => <div className="phone-session-entry" key={session.key}><button className="phone-session-row" onClick={() => selectSession(session)}><ProviderMark provider={session.provider} small /><div><strong>{session.title}</strong><small>{session.hostName} · {projectFor(session, state?.metadata || {})}</small><span>{session.stale || !connected ? 'Stale' : session.state} · {session.kind}{state?.metadata[session.key]?.pinned ? ' · pinned' : ''}</span></div><span aria-hidden="true">›</span></button>{pinButton(session, true)}</div>) : <div className="phone-empty">{inventory ? 'No sessions match your filters.' : 'Loading sessions…'}</div>}</div>
       </section>}
     </main>
     <aside className="phone-health" aria-label="Host resources">{health.map((reading) => { const stale = !connected || !reading.connected || !reading.sampledAt || clock - reading.sampledAt > 20000; return <div key={reading.hostId}><strong>{reading.name}</strong><span>{stale ? 'Stale / unavailable' : `CPU ${reading.cpuPercent == null ? 'Sampling' : `${Math.round(reading.cpuPercent)}%`} · RAM ${Math.round((reading.memoryUsed || 0) / 1024 ** 3 * 10) / 10}/${Math.round((reading.memoryTotal || 0) / 1024 ** 3)} GiB`}</span>{reading.disks?.map((disk) => <small key={disk.path}>{disk.path} · {Math.round(disk.free / 1024 ** 3)} / {Math.round(disk.total / 1024 ** 3)} GiB free</small>)}</div>; })}</aside>

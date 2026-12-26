@@ -31,7 +31,7 @@ export async function installRemoteAccess(invoke) {
     try { await invoke('desktop_quit'); }
     catch { quit.disabled = false; }
   };
-  document.querySelector('main > header').append(button);
+  (document.querySelector('.maintenance > div') || document.querySelector('main > header')).append(button);
   document.body.append(dialog);
   let generation = 0;
   button.onclick = () => {

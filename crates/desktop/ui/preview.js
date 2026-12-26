@@ -1,5 +1,6 @@
+import { installCommander } from './commander.js';
 import init, { mount_preview, mount_situation_room, mount_overwatch, mount_orchestration } from './.generated/agentc2_ui.js';
-import { invoke, startTerminal, mountRoomTerminal } from './terminal.js';
+import { invoke, startTerminal, mountRoomTerminal, confirmStop } from './terminal.js';
 
 const startup = document.querySelector('#startup');
 if (typeof window.__AGENTC2_DESKTOP_TITLE === 'string') document.title = window.__AGENTC2_DESKTOP_TITLE;
@@ -7,6 +8,12 @@ const loadRemoteAccess = () => import('./remote.js').then(({ installRemoteAccess
   .catch((error) => console.error('Could not open desktop Remote access controls:', error));
 const loadUpdates = () => import('./updates.js').then(({ installUpdates }) => installUpdates(invoke))
   .catch((error) => console.error('Could not open desktop Updates controls:', error));
+const loadProjectInspector = workspace => import('./project_inspector.js')
+  .then(({ mountProjectInspector }) => mountProjectInspector(invoke, appendSessionTool, workspace))
+  .catch((error) => console.error('Could not open native Project inspector:', error));
+const loadOnboarding = workspace => import('./onboarding.js')
+  .then(({ mountOnboarding }) => mountOnboarding(invoke, workspace))
+  .catch((error) => console.error('Could not open desktop onboarding:', error));
 
 // The desktop's ordinary chat entry point: establish or recover the persistent
 // worker on the app's selected host before any chat interaction. The host is
@@ -49,7 +56,7 @@ const recoverChatWorker = async () => {
 // applied cursor, and receipt lookup resolves an uncertain submission by its
 // original command ID — neither ever replays a command.
 const chatEntryPoints = {
-  capabilities: async () => invoke('chat_worker_capabilities', { host: await selectedHost() }),
+  capabilities: async route => invoke('chat_worker_capabilities', { host: route ?? await selectedHost() }),
   prepare: async provider => invoke('chat_worker_capabilities', { host: await selectedHost(), prepareProvider: provider }),
   reconnect: recoverChatWorker,
   resume: async (sessionId, after, limit) => invoke('chat_worker_resume', { host: await selectedHost(), sessionId, after, limit }),
@@ -64,7 +71,15 @@ window.agentc2Worktree = {
   list: () => invoke('worktree_list').then(JSON.stringify),
   files: (payload) => invoke('worktree_files', { payload }).then(JSON.stringify),
   detail: (payload) => invoke('worktree_detail', { payload }).then(JSON.stringify),
+  hunk: (payload) => invoke('worktree_hunk', { payload }).then(JSON.stringify),
   inspect: (payload) => invoke('worktree_artifact', { payload }).then(JSON.stringify),
+  checkpoints: (payload) => invoke('worktree_checkpoints', { payload }).then(JSON.stringify),
+  createCheckpoint: (payload) => invoke('worktree_checkpoint_create', { payload }).then(JSON.stringify),
+  restoreCheckpoint: (payload) => invoke('worktree_checkpoint_restore', { payload }).then(JSON.stringify),
+  exercise: (payload) => {
+    const { action, input } = JSON.parse(payload);
+    return invoke('exercise_tool', { action, input }).then(JSON.stringify);
+  },
 };
 
 window.agentc2Chat = {
@@ -80,6 +95,12 @@ const loadCleanup = workspace => {
       .catch(error => console.error('Could not load session cleanup:', error));
   }
 };
+const loadScheduledJobs = workspace => {
+  if (workspace?.writable) {
+    void import('./scheduled_jobs.js').then(({ installScheduledJobs }) => installScheduledJobs(invoke))
+      .catch(error => console.error('Could not load scheduled jobs:', error));
+  }
+};
 
 function appendSessionTool(panel) {
   const main = document.querySelector('main');
@@ -92,11 +113,29 @@ function appendSessionTool(panel) {
     if (room) {
       const label = document.createElement('summary');
       label.textContent = 'Session tools';
+      const badge = document.createElement('span');
+      badge.setAttribute('role', 'status');
+      label.append(badge);
+      let checking = false;
+      async function refreshAttention() {
+        if (checking) return;
+        checking = true;
+        try {
+          const result = await invoke('attention_inbox');
+          const count = result?.items?.filter(item => !item.acknowledged).length;
+          badge.textContent = result?.error ? ' · Inbox offline' : count ? ' · ' + count + ' pending' : '';
+        } catch { badge.textContent = ' · Inbox unavailable'; }
+        finally { checking = false; }
+      }
+      void refreshAttention();
+      setInterval(refreshAttention, 5000);
       shelf.append(label);
     }
     shelf.setAttribute('aria-label', 'Session tools');
     main.append(shelf);
   }
+  const summary = panel.querySelector('summary');
+  if (summary) summary.title = panel.querySelector('p')?.textContent || 'Open ' + summary.textContent;
   panel.setAttribute('name', 'session-tools');
   shelf.append(panel);
 }
@@ -290,6 +329,7 @@ function mountPeerSync(workspace) {
   async function refresh() {
     try {
       current = await invoke('peer_sync_status');
+      if (!current) return;
     } catch (error) {
       say(`Desktop sync unavailable: ${error}`);
       return;
@@ -691,7 +731,7 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
   // push drain. Tauri maps these camelCase keys to the commands' parameters.
   const liveChat = {
     capabilities: () => invoke('chat_live_capabilities').then(JSON.stringify),
-    list: () => invoke('chat_live_list').then(JSON.stringify),
+    list: hostId => invoke('chat_live_list', hostId ? { hostId } : {}).then(JSON.stringify),
     open: (sessionId, hostId) => invoke('chat_live_open', { sessionId, hostId }).then(JSON.stringify),
     ready: (handle, after) => invoke('chat_live_ready', { handle, after: after ?? null }).then(JSON.stringify),
     history: (handle, after, limit) => invoke('chat_live_history', { handle, after, limit }).then(JSON.stringify),
@@ -709,23 +749,57 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
       : '';
     try {
       mount_situation_room(mountRoomTerminal,
-      () => invoke('terminal_inventory', { qualify: true }).then(JSON.stringify),
+      (hostId) => invoke('terminal_inventory', { qualify: true, ...(hostId ? { hostId } : {}) }).then(JSON.stringify),
       (keys) => invoke('terminal_previews', { keys }).then(JSON.stringify),
       (layout) => invoke('workspace_save_layout', { layout: typeof layout === 'string' ? JSON.parse(layout) : layout }),
       (request) => invoke('terminal_create', { ...request, deferAttach: true }),
-      () => chatEntryPoints.capabilities().then(JSON.stringify),
+      (route) => chatEntryPoints.capabilities(route).then(JSON.stringify),
       (key, field, value) => invoke('workspace_export_metadata', { key, edit: { [field]: value } }),
       () => invoke('workspace_snapshot').then(JSON.stringify),
-      (payload) => invoke('workspace_save_settings', payload),
+      (payload) => invoke('workspace_save_settings', payload).then(JSON.stringify),
       () => invoke('overwatch_undock'),
       () => invoke('terminal_history').then(JSON.stringify),
       initial,
+      () => invoke('telemetry_snapshot').then(JSON.stringify),
+      () => invoke('attention_inbox').then(JSON.stringify),
       snapshots,
       liveChat,
-      window.agentc2Worktree);
+      window.agentc2Worktree,
+      () => invoke('mission_board_snapshot').then(JSON.stringify),
+      (input) => invoke('mission_board_launch', { input }).then(JSON.stringify),
+      (id, action) => invoke('specops_control', { id, action }).then(JSON.stringify));
     } catch (error) {
       if (startup) startup.textContent = 'MOUNT-ERR: ' + error;
       return;
+    }
+    const launch = document.querySelector('.create-session');
+    if (launch) {
+      const focus = new MutationObserver(() => {
+        if (!launch.hidden) launch.querySelector('select:enabled, button[type="submit"]:enabled')?.focus();
+      });
+      focus.observe(launch, { attributes: true, attributeFilter: ['hidden'] });
+    }
+    const settings = document.querySelector('.room-settings');
+    settings?.addEventListener('invalid', event => {
+      const panel = event.target.closest('div[hidden]');
+      if (!panel) return;
+      const tab = panel.querySelector('h4')?.textContent === 'Presets' ? 'Presets' : 'Hosts';
+      [...settings.querySelectorAll('.settings-sections button')].find(button => button.textContent === tab)?.click();
+    }, true);
+    settings?.addEventListener('close', () => settings.querySelector('.cancel-settings')?.click());
+    document.addEventListener('click', async event => {
+      if (!event.target.closest?.('[data-setup]')) return;
+      settings?.close();
+      await loadOnboarding({ ...await invoke('workspace_snapshot'), onboardingRequired: true });
+    });
+    const header = document.querySelector('.situation-header');
+    if (header) {
+      const menu = document.createElement('details');
+      menu.className = 'maintenance';
+      menu.innerHTML = '<summary>More</summary><div aria-label="Maintenance"></div>';
+      menu.addEventListener('click', event => { if (event.target.closest('button')) menu.open = false; });
+      header.append(menu);
+      installCommander(invoke, menu.querySelector('div'));
     }
     mountFlashTraffic();
     mountSitRep(workspace);
@@ -733,10 +807,13 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     mountOpOrders(workspace);
     mountPeerSync(workspace);
     mountExercises(workspace);
+    loadProjectInspector(workspace);
+    loadOnboarding(workspace);
     startup.remove();
     loadRemoteAccess();
     loadUpdates();
     loadCleanup(workspace);
+    loadScheduledJobs(workspace);
     void establishChatWorker();
     // The same shared-snapshot poll keeps the room synced with edits from
     // another device while the room itself is not mid-save.
@@ -762,9 +839,9 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     // the panel polls both engines so approvals and outcomes stay current.
     try {
       mount_orchestration(
-        () => invoke('centcom_state').then(JSON.stringify),
+        () => invoke('centcom_request', { method: 'centcom:state', args: [] }).then(JSON.stringify),
         () => invoke('specops_list').then(JSON.stringify),
-        (collection, id, decision) => invoke('centcom_decide', { collection, id, decision }),
+        (id, decision, revision) => invoke('centcom_request', { method: 'centcom:decide-directive', args: [id, decision, revision] }),
         (id, action) => invoke('specops_control', { id, action }),
       );
     } catch (error) {
@@ -781,17 +858,19 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
     () => invoke('terminal_history').then(JSON.stringify),
     (key, field, value) => invoke('workspace_export_metadata', { key, edit: { [field]: value } }),
     () => invoke('workspace_snapshot').then(JSON.stringify),
-    (payload) => invoke('workspace_save_settings', payload),
+    (payload) => invoke('workspace_save_settings', payload).then(JSON.stringify),
     (layout) => invoke('workspace_save_layout', { layout }),
     () => invoke('local_host_resources').then(JSON.stringify),
     (session, signature) => invoke('attention_acknowledge', { session, signature }),
-    () => { mark('stop called'); return invoke('terminal_stop'); },
+    () => { mark('stop called'); return confirmStop(document.getElementById('terminal')).catch(error => window.alert(String(error))); },
     () => invoke('terminal_interrupt'),
     (title) => invoke('terminal_rename', { title }),
     // The launch dialog sends the full createSession request object; tauri
     // maps its camelCase keys to the command's named parameters.
     (request) => invoke('terminal_create', request),
-    () => chatEntryPoints.capabilities().then(JSON.stringify),
+    (route) => chatEntryPoints.capabilities(route).then(JSON.stringify),
+    () => invoke('telemetry_snapshot').then(JSON.stringify),
+    () => invoke('attention_inbox').then(JSON.stringify),
     snapshots,
     liveChat,
     window.agentc2Worktree);
@@ -801,6 +880,8 @@ Promise.all([init(), invoke('workspace_snapshot'), invoke('chat_snapshot'), invo
   mountOpOrders(workspace);
   mountPeerSync(workspace);
   mountExercises(workspace);
+  loadProjectInspector(workspace);
+  loadOnboarding(workspace);
   startup.remove();
   loadRemoteAccess();
   loadUpdates();
@@ -839,11 +920,38 @@ window._agentc2_open_session_tool = id => {
   return true;
 };
 
+// Remember the element that invoked the diff shortcut, including xterm's
+// textarea. The drawer itself is replaced as each review snapshot arrives.
+let diffOpener;
+
 // The Situation Room's global key handler: forward every keydown to the
 // WASM hook and preventDefault exactly when it consumed the event, so the
 // deployed command bindings, command mode, and Overwatch jump keys work
 // without a web-sys dependency inside the crate.
 window.addEventListener('keydown', (event) => {
+  if (event.isComposing || event.keyCode === 229 || document.querySelector('dialog[open]')) return;
+  if (event.key === 'Escape') {
+    const board = document.querySelector('.mission-board-backdrop:not([hidden]) [data-close-board]');
+    const diff = document.querySelector('[aria-label="Close worktree diff"]');
+    if (board || (diff && !document.querySelector('.quick-switcher, .overwatch-overlay'))) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) return;
+      // Use the normal close actions to discard board details and retire
+      // pending diff requests without changing the attached sessions.
+      (board || diff).click();
+      const opener = board ? document.querySelector('[aria-controls="mission-board"]') : diffOpener;
+      opener?.focus({ preventScroll: true });
+      return;
+    }
+    const menu = document.querySelector('.maintenance[open], .session-tool-shelf[open]');
+    if (menu) {
+      menu.open = false;
+      menu.querySelector('summary').focus();
+      event.preventDefault();
+      return;
+    }
+  }
   const hook = window._agentc2_key_event;
   if (typeof hook !== 'function') return;
   const target = event.target;
@@ -873,6 +981,7 @@ window.addEventListener('keydown', (event) => {
     // A broken hook must not brick the keyboard.
   }
   if (consumed) {
+    if (!document.querySelector('.diff-drawer')) diffOpener = target;
     event.preventDefault();
     if (terminal) event.stopPropagation();
   }
