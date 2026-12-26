@@ -471,6 +471,16 @@ fn import_recovery(centcom_base: &Path, specops_base: &Path, source: &Path) -> R
     Ok(())
 }
 
+struct StoreOwner(std::fs::File);
+
+impl Drop for StoreOwner {
+    fn drop(&mut self) {
+        // A fork can temporarily retain the same open file description before
+        // exec. Release ownership even if that copy has not closed yet.
+        let _ = self.0.unlock();
+    }
+}
+
 /// The two orchestration engines the preview serves, opened from an isolated
 /// preview directory so they never write a deployed operator store.
 pub struct Orchestration {
@@ -478,11 +488,8 @@ pub struct Orchestration {
     live: Option<Arc<LiveSpecopsHost>>,
     pub centcom: Mutex<CentcomEngine>,
     pub specops: Mutex<SpecopsEngine>,
-    /// Held for the store's lifetime: an exclusive platform file lock on
-    /// `owner.lock` so a second preview instance can never open (or race) the
-    /// same store while one is live. The kernel releases it on drop or process
-    /// exit, so a crash cannot leave a stale ownership claim behind.
-    _owner: std::fs::File,
+    /// Keep this last so both engines are dropped before ownership is released.
+    _owner: StoreOwner,
 }
 
 impl Orchestration {
@@ -560,12 +567,17 @@ impl Orchestration {
             .map_err(|error| format!("preview owner lock: {error}"))?;
         // Fail closed while any other live instance owns this store: a
         // staged approval is only durable under a single writer.
-        if owner.try_lock().is_err() {
-            return Err(
-                "another preview instance already owns this store; refusing to share it"
-                    .to_string(),
-            );
-        }
+        let owner = match owner.try_lock() {
+            Ok(()) => StoreOwner(owner),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(
+                    "another preview instance already owns this store; refusing to share it".into(),
+                );
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(format!("preview owner lock: {error}"));
+            }
+        };
         if let Some(source) = recovery {
             import_recovery(&base, &specops_base, source)?;
         }
@@ -875,8 +887,18 @@ mod tests {
             .unwrap()
             .decide_directive("b7f3a9c2d1e4f6a8b0c2d4e6f8a0b2c4", "approve")
             .expect("bound directive approves");
+        // A concurrently forked process can retain a copy of the same open
+        // file description until it execs, even with close-on-exec set.
+        #[cfg(target_os = "linux")]
+        let inherited = first
+            ._owner
+            .0
+            .try_clone()
+            .expect("copy the open lock descriptor");
         drop(first);
         let reopened = Orchestration::open(&home).expect("restart reopens the store");
+        #[cfg(target_os = "linux")]
+        drop(inherited);
         let state = reopened.centcom.lock().unwrap().public_state();
         assert_eq!(
             state["directives"].as_array().unwrap().len(),
