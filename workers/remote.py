@@ -303,7 +303,7 @@ def tmux_sessions():
     result = []
     listed = run([
         "tmux", "list-sessions", "-F",
-        "#{session_name}\t#{session_created}\t#{session_attached}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_dead}\t#{pane_dead_status}\t#{session_activity}\t#{pane_pid}\t#{@hq_process_exit}",
+        "#{session_name}\t#{session_created}\t#{session_attached}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_dead}\t#{pane_dead_status}\t#{session_activity}\t#{pane_pid}\t#{@hq_process_exit}\t#{session_id}\t#{pid}",
     ], timeout=5)
     if listed.returncode != 0:
         return result
@@ -328,8 +328,17 @@ def tmux_sessions():
             recorded = re.fullmatch(r"([0-9]+):([0-9]+)", fields[9])
             if recorded and recorded[1] == fields[8] and 0 <= int(recorded[2]) <= 255:
                 exit_code = int(recorded[2])
-        output = run(["tmux", "capture-pane", "-p", "-J", "-t", name, "-S", "-40"], timeout=3)
+        identity = None
+        if len(fields) > 11 and re.fullmatch(r"\$[0-9]+", fields[10]) and fields[11].isdigit() and created.isdigit():
+            target, server = fields[10:12]
+            identity = {"target": target, "server": int(server), "created": int(created)}
+        output = run(["tmux", "capture-pane", "-p", "-J", "-t", identity["target"] if identity else name, "-S", "-40"], timeout=3)
         events = session_events(name) if managed else []
+        if identity:
+            checked = run(["tmux", "display-message", "-p", "-t", identity["target"],
+                           "#{pid}|#{session_id}|#{session_created}"], timeout=3)
+            if checked.returncode != 0 or checked.stdout.strip() != f"{identity['server']}|{identity['target']}|{identity['created']}":
+                continue
         provider_session = next((event.get("session") for event in reversed(events)
                                  if event.get("source") == provider and isinstance(event.get("session"), str)), None)
         result.append({
@@ -352,6 +361,8 @@ def tmux_sessions():
             "providerSessionId": provider_session,
             "telemetry": provider_telemetry(provider, provider_session, HOME),
         })
+        if identity:
+            result[-1]["tmuxIdentity"] = identity
     return result
 
 

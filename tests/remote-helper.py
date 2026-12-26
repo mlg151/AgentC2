@@ -126,6 +126,31 @@ class StructuredInventory(unittest.TestCase):
 
 
 class ExitEvidence(unittest.TestCase):
+    def test_inventory_binds_a_terminal_only_when_the_observed_identity_is_still_present(self):
+        name = "hq-123456abcdef"
+        listing = "\t".join([name, "1000", "0", "codex", "/tmp", "0", "", "1001", "1234", "", "$4", "5678"])
+
+        def inventory(identity_after):
+            requests = []
+
+            def run(args, **_):
+                requests.append(args)
+                output = {"list-sessions": listing, "capture-pane": "Confirm? [y/n]", "display-message": identity_after}
+                return subprocess.CompletedProcess(args, 0, output[args[1]], "")
+
+            option = lambda _name, key: "codex" if key == "@hq_provider" else ""
+            with patch.dict(scope, {"run": run, "tmux_option": option}):
+                sessions = scope["tmux_sessions"]()
+            return sessions, requests
+
+        (original,), requests = inventory("5678|$4|1000")
+        self.assertEqual(original["tmuxIdentity"], {"server": 5678, "target": "$4", "created": 1000})
+        self.assertEqual(original["outputTail"], "Confirm? [y/n]")
+        capture = next(request for request in requests if request[1] == "capture-pane")
+        self.assertEqual(capture[capture.index("-t") + 1], "$4")
+        replaced, _ = inventory("5679|$4|1001")
+        self.assertEqual(replaced, [])
+
     def session(self, status="", record="1234:7", pid="1234", dead="1", managed=True):
         name = "hq-123456abcdef" if managed else "external"
         row = "\t".join([name, "1000", "0", "codex", "/tmp", dead, status, "1001", pid, record])

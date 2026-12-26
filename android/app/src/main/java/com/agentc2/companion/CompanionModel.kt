@@ -456,10 +456,15 @@ internal class CompanionModel(
                 else { detach(); status = "The session changed while offline." }
             }
             if (tab == "Attention" && alert.isNotEmpty()) {
-                val item = inbox.find { alert == it.optString("id") + ":" + it.optString("generation") }
-                val row = sessions.find { it.optString("key") == item?.optString("sessionKey") }
-                if (row != null && item?.optString("generation") == alert.substringAfterLast(':')) open(row)
-                else if (alert != ALERT_SUMMARY) status = "This item changed. Review the current inbox."
+                if (alert != ALERT_SUMMARY) {
+                    val item = inbox.singleOrNull { alert == it.optString("id") + ":" + it.optString("generation") }
+                    val row = item?.let { attentionSession(it, requireIdentity = true) }
+                    if (row == null) status = "The session for this alert needs a fresh review. Check the current inbox."
+                    else {
+                        status = ""
+                        open(row)
+                    }
+                }
                 alert = ""
             }
         }
@@ -559,6 +564,22 @@ internal class CompanionModel(
 
     fun canObserve(row: JSONObject): Boolean =
         connected && !row.optBoolean("stale") && row.optBoolean("canAttach", true)
+
+    fun attentionSession(item: JSONObject, requireIdentity: Boolean = false): JSONObject? {
+        val key = (item.opt("sessionKey") as? String)?.takeIf(String::isNotBlank) ?: return null
+        val row = sessions.singleOrNull { it.optString("key") == key && canObserve(it) } ?: return null
+        if (item.isNull("sessionIdentity")) return row.takeUnless { requireIdentity }
+        val identity = item.optJSONObject("sessionIdentity") ?: return null
+        val transport = identity.optString("transport")
+        if (transport != row.optString("transport", "terminal")) return null
+        val field = when (transport) {
+            "terminal" -> "terminalGeneration"
+            "chat" -> "chatSessionId"
+            else -> return null
+        }
+        val expected = (identity.opt(field) as? String)?.takeIf(String::isNotBlank) ?: return null
+        return row.takeIf { it.opt(field) == expected }
+    }
 
     fun open(row: JSONObject) {
         if (!canObserve(row)) {

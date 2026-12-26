@@ -2405,7 +2405,7 @@ fn private_attention_dir() -> tempfile::TempDir {
 /// The desktop raises these items into the shared store; the phone must see
 /// them seeded from the store rather than starting empty.
 fn seed_shared_store(log: &std::sync::Arc<agentc2_core::attention_log::AttentionLog>) {
-    use agentc2_core::attention_log::Item;
+    use agentc2_core::attention_log::{Item, SessionIdentity};
     log.transaction(|state| {
         state.items.push(Item {
             id: "item-1".into(),
@@ -2418,6 +2418,7 @@ fn seed_shared_store(log: &std::sync::Arc<agentc2_core::attention_log::Attention
             acknowledged: false,
             request_id: None,
             provider: String::new(),
+            session_identity: None,
         });
         state.items.push(Item {
             id: "item-2".into(),
@@ -2430,6 +2431,9 @@ fn seed_shared_store(log: &std::sync::Arc<agentc2_core::attention_log::Attention
             acknowledged: false,
             request_id: None,
             provider: String::new(),
+            session_identity: Some(SessionIdentity::Terminal {
+                terminal_generation: "a".repeat(64),
+            }),
         });
         Ok(())
     })
@@ -2504,6 +2508,14 @@ async fn phone_acknowledgements_survive_a_listener_restart() {
         "seeded items carry host-qualified session keys"
     );
     assert_eq!(items[0]["acknowledged"], true);
+    assert!(
+        items[0].get("sessionIdentity").is_none(),
+        "legacy alerts stay readable"
+    );
+    assert_eq!(
+        items[1]["sessionIdentity"],
+        json!({"transport":"terminal","terminalGeneration":"a".repeat(64)})
+    );
     assert_eq!(
         items[1]["acknowledged"], false,
         "only the acknowledged item flips"
@@ -2560,6 +2572,10 @@ async fn phone_acknowledgements_survive_a_listener_restart() {
     assert_eq!(reply["id"], "inventory");
     let items = reply["result"]["attention"].as_array().unwrap();
     assert_eq!(items[0]["acknowledged"], true, "a restart restores item-1");
+    assert_eq!(
+        items[1]["sessionIdentity"]["terminalGeneration"],
+        "a".repeat(64)
+    );
     assert_eq!(
         items[1]["acknowledged"], true,
         "\"all\" persisted the concrete id it acknowledged"

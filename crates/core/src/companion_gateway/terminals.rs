@@ -64,7 +64,7 @@ const VIEWS_PER_SOCKET: usize = 4;
 
 // Bind a phone's review to both the configured endpoint and the tmux session.
 // Keep the server PID and tmux ID out of the paired inventory.
-fn terminal_generation(route: &ConfiguredRoute, identity: &TmuxIdentity) -> String {
+pub(super) fn terminal_generation(route: &ConfiguredRoute, identity: &TmuxIdentity) -> String {
     let mut digest = Sha256::new();
     digest.update(b"AgentC2 terminal generation v1\0");
     digest.update((route.id.len() as u64).to_be_bytes());

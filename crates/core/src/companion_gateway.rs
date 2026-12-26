@@ -211,7 +211,7 @@ fn seed_attention(items: &[Item], host_id: &str) -> Value {
                 if host_id.is_empty() || name.is_empty() {return None;}
                 let id=if item.id.is_empty() { format!("legacy:{}", item.signature) } else { item.id.clone() };
                 let key=format!("{host_id}/tmux:{name}");
-                Some(json!({
+                let mut entry = json!({
                     "generation":crate::centcom::fingerprint(&json!([id,key,item.signature,item.at])),
                     // A pre-id state file still loads; give its items a
                     // stable derived id so the phone can acknowledge them.
@@ -227,7 +227,11 @@ fn seed_attention(items: &[Item], host_id: &str) -> Value {
                     "kind": item.kind,
                     "confidence": item.confidence,
                     "detail": item.detail,
-                }))
+                });
+                if let Some(identity) = &item.session_identity {
+                    entry["sessionIdentity"] = json!(identity);
+                }
+                Some(entry)
             })
             .collect::<Vec<_>>(),
     )

@@ -100,7 +100,21 @@ export interface CleanupState { lastRuns: Record<string, string>; results: Clean
 export interface SessionMetadata { pinned: boolean; project: string; notes: string }
 export interface SituationWorkspace { version: 1; anchorKey: string | null; targetKey: string | null; focusedPane: 'anchor' | 'target'; callsigns: Record<string, string>; groupBy: 'host' | 'repository'; collapsedGroups: string[]; urgentFirst: boolean; rosterCollapsed: boolean; zen: boolean; ligatures: boolean; shortcuts: Record<string, string>; missionStartedAt: number }
 export interface Workspace { tabs: string[]; selectedKey: string | null; splitKey: string | null; metadata: Record<string, SessionMetadata>; situation?: SituationWorkspace }
-export interface AttentionItem { id: string; sessionKey: string; hostId: string; title: string; provider: Provider; createdAt: string; acknowledged: boolean; requestId?: string; kind: 'completed' | 'failed' | 'input'; confidence: 'confirmed' | 'inferred'; detail: string; signature: string }
+export interface AttentionItem {
+  id: string;
+  sessionKey: string;
+  hostId: string;
+  title: string;
+  provider: Provider;
+  createdAt: string;
+  acknowledged: boolean;
+  requestId?: string;
+  kind: 'completed' | 'failed' | 'input';
+  confidence: 'confirmed' | 'inferred';
+  detail: string;
+  signature: string;
+  sessionIdentity?: { transport: 'terminal'; terminalGeneration: string } | { transport: 'chat'; chatSessionId: string };
+}
 
 export interface TerminalState { id: string; cols: number; rows: number; controller: { id: string; name: string } | null; canControl: boolean; exitCode: number | null; connection: 'connecting' | 'connected' | 'reconnecting' | 'exited' }
 export interface TerminalSnapshot { text: string; sequence: number; state: TerminalState }

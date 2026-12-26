@@ -1,7 +1,7 @@
 use serde_json::Value;
 
 use crate::{
-    terminal::{Route, valid_ssh_target},
+    terminal::{Route, TmuxIdentity, valid_ssh_target},
     workspace_store::{WorkspaceStore, host_port},
 };
 
@@ -59,6 +59,17 @@ impl ConfiguredRoute {
         document["settings"]["hosts"]
             .as_array()
             .is_some_and(|hosts| Self::enabled(hosts).contains(self))
+    }
+
+    /// Convert the helper's tmux listing into the same opaque generation used
+    /// by the phone roster and terminal:open.
+    pub fn terminal_generation_from_inventory(&self, listed: &Value) -> Option<String> {
+        let identity = TmuxIdentity::from_listing(
+            listed["target"].as_str()?,
+            u32::try_from(listed["server"].as_u64()?).ok()?,
+            listed["created"].as_u64()?,
+        )?;
+        Some(super::terminals::terminal_generation(self, &identity))
     }
 
     pub fn route(&self) -> Route<'_> {

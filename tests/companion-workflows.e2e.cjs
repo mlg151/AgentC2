@@ -217,20 +217,34 @@ const path = require('node:path');
     assert.equal(store.data.workspace.selectedKey, null, 'Phone changes must preserve desktop selection');
 
     await page.getByRole('button', { name: 'Sessions', exact: true }).click();
-    sessions.push(unit('hq-444444444444', 'Beta live chat', {
+    const liveChat = unit('hq-444444444444', 'Beta live chat', {
       key: 'beta/tmux:hq-444444444444', hostId: 'beta', hostName: 'Beta host',
       transport: 'chat', chatSessionId: chatId, canAttach: true,
-    }));
+    });
+    sessions.push(liveChat);
+    store.data.attention.push({ id: 'beta-chat-alert', sessionKey: liveChat.key, hostId: 'beta',
+      title: liveChat.title, provider: 'codex', createdAt: new Date().toISOString(), acknowledged: false,
+      signature: 'beta-chat-alert', kind: 'input', confidence: 'confirmed', detail: 'Review the pending chat request',
+      sessionIdentity: { transport: 'chat', chatSessionId: chatId } });
     events.emit('inventory:updated', await service.inventory());
-    await rows.filter({ hasText: 'Beta live chat' }).click();
+    events.emit('state:updated');
+    await page.getByRole('button', { name: /^Attention/ }).click();
+    const chatAlert = page.locator('.phone-attention').filter({ hasText: liveChat.title });
+    await chatAlert.getByRole('button', { name: 'Open session' }).click();
     const chat = page.getByLabel('Structured agent chat');
     await chat.getByText('Read-only structured chat on Beta.', { exact: true }).waitFor();
     assert.deepEqual(chatCalls, [['open', chatId, 'beta']]);
     assert.equal(await chat.getByRole('textbox', { name: 'Message to agent' }).isDisabled(), true);
     await page.screenshot({ path: path.join(screenshots, 'phone-live-chat-observer.png'), fullPage: true });
-    await page.getByRole('button', { name: 'Sessions', exact: true }).click();
-    await rows.filter({ hasText: 'Beta live chat' }).waitFor();
+    liveChat.chatSessionId = 'chat-00000000000000000000000000000045';
+    events.emit('inventory:updated', await service.inventory());
+    await page.getByText('The selected session changed. Choose the current session from the list.', { exact: true }).waitFor();
     assert.deepEqual(chatCalls, [['open', chatId, 'beta'], ['close', chatHandle]]);
+    await page.getByRole('button', { name: 'Back to sessions', exact: true }).click();
+    await rows.filter({ hasText: 'Beta live chat' }).waitFor();
+    await page.getByRole('button', { name: /^Attention/ }).click();
+    assert.equal(await chatAlert.getByRole('button', { name: 'Open session' }).isDisabled(), true);
+    await page.getByRole('button', { name: 'Sessions', exact: true }).click();
 
     sessions[0].terminalGeneration = 'a'.repeat(64);
     events.emit('inventory:updated', await service.inventory());
@@ -239,7 +253,7 @@ const path = require('node:path');
     const openCount = terminalOpens.length;
     sessions[0].terminalGeneration = 'b'.repeat(64);
     events.emit('inventory:updated', await service.inventory());
-    await page.getByText('The selected terminal changed. Choose the current session from the list.', { exact: true }).waitFor();
+    await page.getByText('The selected session changed. Choose the current session from the list.', { exact: true }).waitFor();
     assert.equal(terminalOpens.length, openCount, 'The replacement must not be opened without a new selection');
     assert.equal(terminalOpens.at(-1)[4], 'a'.repeat(64));
     await page.screenshot({ path: path.join(screenshots, 'phone-terminal-replaced.png') });

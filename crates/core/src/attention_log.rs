@@ -74,6 +74,17 @@ pub struct Record {
 /// fields only — never message text — and it serialises exactly as the
 /// renderer's `AttentionItem` parses it.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(
+    tag = "transport",
+    rename_all = "lowercase",
+    rename_all_fields = "camelCase"
+)]
+pub enum SessionIdentity {
+    Terminal { terminal_generation: String },
+    Chat { chat_session_id: String },
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Item {
     /// Stable item identity, as the deployed store's `crypto.randomUUID()`
@@ -95,6 +106,10 @@ pub struct Item {
     /// The provider that raised the signal, when the hook log names one.
     #[serde(default)]
     pub provider: String,
+    /// The live session observed when the signal was recorded. Legacy rows
+    /// stay unbound, since their original target cannot be verified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_identity: Option<SessionIdentity>,
 }
 
 /// A session's replay resume point: the newest event id reduced, plus the
@@ -490,6 +505,7 @@ pub fn replay(state: &mut AttentionState, session: &str, events: &[HookEvent]) -
             acknowledged: false,
             request_id: candidate.request_id,
             provider: candidate.provider.clone().unwrap_or_default(),
+            session_identity: None,
         });
     }
     // The deployed cursor advance: the newest retained event id, with the

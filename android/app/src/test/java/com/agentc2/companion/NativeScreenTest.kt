@@ -1302,6 +1302,60 @@ class NativeScreenTest {
         }
     }
 
+    @Test fun attentionTapRejectsSameNamedReplacementsAndOpensOnlyTheVerifiedSession() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val session = "hq-123456789abc"
+        val original = "a".repeat(64)
+        val replacement = "b".repeat(64)
+        val oldChat = "chat-a"
+        val caps = obj("capabilities" to JSONArray().put("alerts:stream"))
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.bootstrap = caps
+            attachSocket(model).also {
+                model.keys.prefs.edit().putStringSet("origins", setOf(model.address)).apply()
+            }
+        }
+        fun terminal(host: String, generation: String) = obj("id" to session, "key" to "$host/tmux:$session",
+            "hostId" to host, "hostName" to host, "transport" to "terminal", "terminalGeneration" to generation, "canAttach" to true)
+        fun tap(rows: List<org.json.JSONObject>, identity: org.json.JSONObject?) = compose.runOnIdle {
+            model.route(android.content.Intent().putExtra("origin", model.address)
+                .putExtra("alert", "request:event-generation").putExtra("kind", "input"))
+            wire.reply(model, "state", caps)
+            wire.reply(model, "inventory", obj("sessions" to JSONArray(rows), "attention" to JSONArray().put(
+                obj("id" to "request", "generation" to "event-generation", "kind" to "input", "confidence" to "confirmed",
+                    "createdAt" to "2026-06-01T14:30:00Z", "sessionKey" to "build/tmux:$session", "sessionIdentity" to identity)
+            )))
+        }
+        val terminalIdentity = obj("transport" to "terminal", "terminalGeneration" to original)
+        val waiting = listOf(terminal("qa", original), terminal("build", replacement))
+        tap(waiting, terminalIdentity)
+        compose.onNodeWithText("The session for this alert needs a fresh review. Check the current inbox.").assertIsDisplayed()
+        compose.onNodeWithText("Open", substring = false).assertIsNotEnabled()
+        capture("attention-session-changed")
+        compose.runOnIdle { assertTrue(wire.sent.isEmpty()) }
+
+        tap(waiting, null)
+        compose.onNodeWithText("The session for this alert needs a fresh review. Check the current inbox.").assertIsDisplayed()
+        compose.runOnIdle { assertTrue(wire.sent.isEmpty()) }
+
+        val newChat = obj("id" to session, "key" to "build/tmux:$session", "hostId" to "build", "transport" to "chat",
+            "chatSessionId" to "chat-b", "canAttach" to true)
+        tap(listOf(newChat), obj("transport" to "chat", "chatSessionId" to oldChat))
+        compose.onNodeWithText("Open", substring = false).assertIsNotEnabled()
+        compose.runOnIdle { assertTrue(wire.sent.isEmpty()) }
+
+        tap(listOf(terminal("qa", original), terminal("build", original)), terminalIdentity)
+        compose.runOnIdle {
+            val open = wire.sent.single()
+            assertEquals("terminal:open", open.getString("method"))
+            val args = open.getJSONArray("args")
+            assertEquals(session, args.getString(0))
+            assertEquals("build", args.getString(3))
+            assertEquals(original, args.getString(4))
+        }
+    }
+
     @Test fun commanderConfigurationKeepsTheDraftWhenDesktopChangesCloseItsReview() {
         val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
         fun configuration(objective: String) = obj("authority" to "gated", "objective" to objective)

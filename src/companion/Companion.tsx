@@ -13,6 +13,15 @@ import { PhoneTools } from './PhoneTools';
 
 function isManaged(session: Session) { return session.managed === true || session.kind === 'managed'; }
 
+function attentionSession(item: AttentionItem, sessions: Session[]) {
+  const session = sessions.find((row) => row.key === item.sessionKey);
+  const identity = item.sessionIdentity;
+  if (!session || !identity) return session;
+  if (session.stale || (session.transport ?? 'terminal') !== identity.transport) return undefined;
+  if (identity.transport === 'chat') return identity.chatSessionId && session.chatSessionId === identity.chatSessionId ? session : undefined;
+  return identity.terminalGeneration && session.terminalGeneration === identity.terminalGeneration ? session : undefined;
+}
+
 export default function Companion() {
   const [client] = useState(() => new CompanionClient());
   const [state, setState] = useState<CompanionState | null>(null);
@@ -30,7 +39,7 @@ export default function Companion() {
   const [error, setError] = useState('');
   const [createError, setCreateError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [selection, setSelection] = useState<Pick<Session, 'key' | 'terminalGeneration'> | null>(null);
+  const [selection, setSelection] = useState<Pick<Session, 'key' | 'terminalGeneration' | 'chatSessionId'> | null>(null);
   const [known, setKnown] = useState<Record<string, Session>>({});
   const [inbox, setInbox] = useState(false);
   const [showAcknowledged, setShowAcknowledged] = useState(false);
@@ -48,7 +57,7 @@ export default function Companion() {
   const connected = connection === 'connected';
   const capabilities = state?.capabilities;
   function selectSession(session: Session | null) {
-    setSelection(session && { key: session.key, terminalGeneration: session.terminalGeneration });
+    setSelection(session && { key: session.key, terminalGeneration: session.terminalGeneration, chatSessionId: session.chatSessionId });
   }
   // The inbox shows attention for every session the phone can see, not only
   // managed ones: an attached external session still raises alerts, while its
@@ -188,7 +197,8 @@ export default function Companion() {
     return isManaged(session);
   });
   const currentSession = selection ? sessions.find((session) => session.key === selection.key) ?? known[selection.key] : null;
-  const sessionChanged = Boolean(selection && currentSession && !currentSession.stale && currentSession.terminalGeneration !== selection.terminalGeneration);
+  const sessionChanged = Boolean(selection && currentSession && !currentSession.stale
+    && (currentSession.terminalGeneration !== selection.terminalGeneration || currentSession.chatSessionId !== selection.chatSessionId));
   const selected = sessionChanged ? null : currentSession;
   // Hoisted out of the selected view so the null-state path runs on every
   // render (the pre-pair page has no state yet), not only where state exists.
@@ -208,7 +218,24 @@ export default function Companion() {
       selectSession(session);
     }} onRefresh={refresh} /> : null}
     <main className="phone-main">
-      {inbox ? <section><div className="phone-section-heading"><h1>Attention inbox</h1><button disabled={!connected} onClick={() => acknowledge('all')}>Acknowledge all</button></div><p className="phone-muted">Review completion, failures, and input requests.</p><label className="checkbox-label"><input type="checkbox" checked={showAcknowledged} onChange={(e) => setShowAcknowledged(e.target.checked)} /> Show acknowledged</label>{attention.length ? attention.slice().reverse().map((item) => <article className="phone-attention" key={item.id}><div className="phone-section-heading"><strong>{item.title}</strong><span className={item.confidence === 'inferred' ? 'phone-inferred' : ''}>{item.confidence}</span></div><p>{item.detail}</p><small>{item.provider} · {item.kind} · {new Date(item.createdAt).toLocaleString()}</small><div className="phone-actions"><button onClick={() => { selectSession(sessions.find((session) => session.key === item.sessionKey) ?? null); setInbox(false); }}>Open session</button><button disabled={!connected || item.acknowledged} onClick={() => acknowledge(item.id)}>{item.acknowledged ? 'Acknowledged' : 'Acknowledge'}</button></div></article>) : <div className="phone-empty">No attention items.</div>}</section> : selected ? <><div className="phone-detail-actions"><button className="phone-back" onClick={() => selectSession(null)}><ArrowLeft size={16} />All sessions</button>{pinButton(selected)}</div>{selected.managed && (!capabilities || capabilities.includes('session:rename')) ? <PhoneRename key={selected.key} session={selected} connected={connected} client={client} onRefresh={refresh} /> : null}{selected.transport === 'chat' ? <PhoneChat key={`${selected.key}/${generation}`} client={client} session={selected} connected={connected} onResume={() => { setCreateError(''); setDialog(selected); }} onRefresh={refresh} capabilities={capabilities} /> : <PhoneTerminal key={`${selected.key}/${generation}`} client={client} session={selected} fault={inventory?.faults.find((fault) => fault.sessionKey === selected.key)} connected={connected} capabilities={capabilities} onResume={() => { setCreateError(''); setDialog(selected); }} onRefresh={refresh} />}{selectedNotes ? <section className="phone-notes"><h2>Notes & handoff</h2><pre>{selectedNotes}</pre></section> : null}</> : selection ? <div className="phone-empty"><p>{sessionChanged ? 'The selected terminal changed. Choose the current session from the list.' : 'Session unavailable. Refresh the session list.'}</p><button onClick={() => { selectSession(null); refresh(); }}>Back to sessions</button></div> : <section>
+      {inbox ? <section>
+        <div className="phone-section-heading"><h1>Attention inbox</h1><button disabled={!connected} onClick={() => acknowledge('all')}>Acknowledge all</button></div>
+        <p className="phone-muted">Review completion, failures, and input requests.</p>
+        <label className="checkbox-label"><input type="checkbox" checked={showAcknowledged} onChange={(e) => setShowAcknowledged(e.target.checked)} /> Show acknowledged</label>
+        {attention.length ? attention.slice().reverse().map((item) => {
+          const target = attentionSession(item, sessions);
+          return <article className="phone-attention" key={item.id}>
+            <div className="phone-section-heading"><strong>{item.title}</strong><span className={item.confidence === 'inferred' ? 'phone-inferred' : ''}>{item.confidence}</span></div>
+            <p>{item.detail}</p>
+            <small>{item.provider} · {item.kind} · {new Date(item.createdAt).toLocaleString()}</small>
+            {item.sessionIdentity && !target ? <p className="phone-muted">The session for this alert needs a fresh review. Choose its current entry from Sessions.</p> : null}
+            <div className="phone-actions">
+              <button disabled={!connected || !target} onClick={() => { selectSession(target ?? null); setInbox(false); }}>Open session</button>
+              <button disabled={!connected || item.acknowledged} onClick={() => acknowledge(item.id)}>{item.acknowledged ? 'Acknowledged' : 'Acknowledge'}</button>
+            </div>
+          </article>;
+        }) : <div className="phone-empty">No attention items.</div>}
+      </section> : selected ? <><div className="phone-detail-actions"><button className="phone-back" onClick={() => selectSession(null)}><ArrowLeft size={16} />All sessions</button>{pinButton(selected)}</div>{selected.managed && (!capabilities || capabilities.includes('session:rename')) ? <PhoneRename key={selected.key} session={selected} connected={connected} client={client} onRefresh={refresh} /> : null}{selected.transport === 'chat' ? <PhoneChat key={`${selected.key}/${generation}`} client={client} session={selected} connected={connected} onResume={() => { setCreateError(''); setDialog(selected); }} onRefresh={refresh} capabilities={capabilities} /> : <PhoneTerminal key={`${selected.key}/${generation}`} client={client} session={selected} fault={inventory?.faults.find((fault) => fault.sessionKey === selected.key)} connected={connected} capabilities={capabilities} onResume={() => { setCreateError(''); setDialog(selected); }} onRefresh={refresh} />}{selectedNotes ? <section className="phone-notes"><h2>Notes & handoff</h2><pre>{selectedNotes}</pre></section> : null}</> : selection ? <div className="phone-empty"><p>{sessionChanged ? 'The selected session changed. Choose the current session from the list.' : 'Session unavailable. Refresh the session list.'}</p><button onClick={() => { selectSession(null); refresh(); }}>Back to sessions</button></div> : <section>
         <div className="phone-section-heading"><h1>Sessions</h1><button aria-label="Refresh sessions" disabled={!connected} onClick={refresh}><RefreshCw size={17} /></button></div>
         <input className="phone-search" aria-label="Search sessions" placeholder="Search sessions, projects, hosts…" value={query} onChange={(e) => setQuery(e.target.value)} />
         <div className="phone-filters"><select aria-label="Filter SSH host" value={host} onChange={(e) => setHost(e.target.value)}><option value="">All hosts</option>{state?.settings.hosts.filter((item) => item.enabled).map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select><select aria-label="Filter provider" value={provider} onChange={(e) => setProvider(e.target.value)}><option value="">All providers</option><option value="codex">Codex</option><option value="claude">Claude</option><option value="antigravity">Antigravity</option><option value="opencode">OpenCode</option><option value="terminal">Terminals</option></select><select aria-label="Filter project" value={project} onChange={(e) => setProject(e.target.value)}><option value="">All projects</option>{projects.map((name) => <option key={name}>{name}</option>)}</select><button aria-pressed={pinned} className={pinned ? 'active' : ''} onClick={() => setPinned(!pinned)}>Pinned</button><button aria-pressed={managedOnly} className={managedOnly ? 'active' : ''} onClick={() => setManagedOnly(!managedOnly)}>Managed only</button></div>

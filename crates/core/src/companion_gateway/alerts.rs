@@ -93,11 +93,16 @@ mod tests {
     use super::*;
     #[test]
     fn alerts_are_host_scoped_and_omit_content() {
-        let items = ["one","two"].iter().map(|host| json!({"id":host,"sessionKey":format!("{host}/tmux:same"),"confidence":"confirmed","kind":"completed","createdAt":"2026-01-01T00:00:00Z","detail":"private", "signature":"private"})).collect();
+        let items = ["one","two"].iter().map(|host| json!({"id":host,"sessionKey":format!("{host}/tmux:same"),"confidence":"confirmed","kind":"completed","createdAt":"2026-01-01T00:00:00Z","detail":"private", "signature":"private","sessionIdentity":{"transport":"chat","chatSessionId":"private-chat"}})).collect();
         let snapshot = pending(&Value::Array(items));
         assert_eq!(snapshot.len(), 2);
         assert_ne!(snapshot[0]["target"], snapshot[1]["target"]);
         assert_ne!(snapshot[0]["generation"], snapshot[1]["generation"]);
+        assert!(
+            snapshot
+                .iter()
+                .all(|item| item.get("sessionIdentity").is_none())
+        );
         assert!(!json!(snapshot).to_string().contains("private"));
     }
 }

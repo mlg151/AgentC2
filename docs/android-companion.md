@@ -26,6 +26,8 @@ When you tap a CENTCOM notification, the app asks the paired desktop for the cur
 
 On reconnect, multiple new alerts can appear in one private notification. A group of CENTCOM reviews opens the current review queue. A mixed group opens **Attention**, where **Open CENTCOM reviews** opens that queue. Dismissing the summary leaves the underlying items pending for review.
 
+A session notification opens an observer only after the paired desktop confirms the original terminal generation or chat ID. When the session has changed or the alert needs a fresh review, Android opens **Attention**. Select a current session from **Sessions** when you want to inspect its replacement. The browser companion also checks the saved identity before opening a session from **Attention**.
+
 From the main **Tools** tab, open **Flash Traffic** to review verified Claude permission requests, their hosts, requested actions and expiry times. Choose **Observe** on an available request to open its terminal without taking control. In the terminal, choose **Tools → Flash Traffic** to refresh pending requests for that host and terminal. Take control and confirm the exact request to approve it once or deny it. If the decision reply is lost, refresh Flash Traffic to check the outcome.
 
 Open **Faults** in the main **Tools** tab to find the terminal for a Loop Breaker fault. **Observe** opens the terminal in read-only mode. Take control and confirm **Review current fault** in the terminal's tools. The desktop applies the preset's auto-interrupt policy if review detects a new fault. Review the named target and fault evidence before confirming an interrupt or reset. When an interrupt's outcome is uncertain, inspect the terminal and refresh the fault before acting again.

@@ -601,6 +601,7 @@ pub fn record_attention(log: &AttentionLog, runs: &[ScheduledRun]) -> io::Result
                     acknowledged: false,
                     request_id: Some(run.id.clone()),
                     provider: run.provider.clone(),
+                    session_identity: None,
                 });
             }
         }

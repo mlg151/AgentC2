@@ -357,9 +357,9 @@ private fun Inbox(m: CompanionModel) {
     m.inbox.forEach { item ->
         Text(item.optString("kind") + " · " + item.optString("confidence"))
         Text(item.optString("sessionKey") + " · " + item.optString("createdAt"))
-        val row = m.sessions.find { it.optString("key") == item.optString("sessionKey") }
+        val row = m.attentionSession(item)
         Row {
-            Action("Open", row != null && m.canObserve(row)) { row?.let { m.open(it) } }
+            Action("Open", row != null) { row?.let { m.open(it) } }
             Action("Acknowledge") { m.call("acknowledge", item.optString("id")) { m.refresh() } }
         }
         HorizontalDivider()
