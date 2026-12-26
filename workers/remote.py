@@ -464,6 +464,16 @@ def inventory(payload=None):
             used, capacity = values.get("contextUsedTokens"), values.get("contextCapacityTokens")
             session["telemetry"] = {"status": "reported" if usage else "unknown", "sampledAt": usage["timestamp"] if usage else None, "source": "structured-chat", "context": {"usedTokens": used, "capacityTokens": capacity, "percent": min(100, used * 100 / capacity)} if used is not None and capacity else None, "totalTokens": values.get("totalTokens"), "tokensPerMinute": None, "costUsd": values.get("costUsd"), "costBasis": "provider estimate" if values.get("costUsd") is not None else None}
             session["resolvedRequestIds"] = [event["data"]["requestId"] for event in page["events"] if event["type"] == "request.resolved"]
+            # v1 history reports the complete live request table separately
+            # from its bounded events page. Project IDs only, and distinguish
+            # a confirmed empty table from a missing or invalid response.
+            pending = page.get("pendingRequests")
+            page_session = page.get("session")
+            if (isinstance(page_session, dict) and page_session.get("id") == chat["id"]
+                    and isinstance(pending, list) and all(
+                        isinstance(item, dict) and item.get("state") in ("pending", "submitted")
+                        and isinstance(item.get("requestId"), str) and item["requestId"] for item in pending)):
+                session["pendingRequestIds"] = [item["requestId"] for item in pending]
             if chat["state"] in ("starting", "unknown"):
                 session["state"] = chat["state"]
     sessions += unmanaged_processes(worker_pid)

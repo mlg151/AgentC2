@@ -1,0 +1,24 @@
+{
+  "monitorConnections": 3,
+  "controlConnections": 2,
+  "alertWrites": 0,
+  "blocked": 0,
+  "controlMethods": [
+    "state",
+    "inventory",
+    "state",
+    "inventory"
+  ],
+  "api": [
+    "/api/v1/pair"
+  ],
+  "externalInput": "inferred",
+  "structuredInput": "confirmed",
+  "structuredCompletion": "confirmed",
+  "summaryCounts": [
+    2,
+    1
+  ],
+  "delivery": "API 29 emulator, 360 dp, API-only trusted TLS fixture",
+  "revocationClose": 4001
+}

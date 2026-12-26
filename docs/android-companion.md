@@ -30,6 +30,8 @@ When you tap a CENTCOM notification, the app asks the paired desktop for the cur
 
 On reconnect, multiple new alerts can appear in one private notification. A group of CENTCOM reviews opens the current review queue. A mixed group opens **Attention**, where **Open CENTCOM reviews** opens that queue. Dismissing the summary leaves the underlying items pending for review.
 
+The desktop reconciles structured chat alerts against the pending requests for the same conversation. A resolved request clears its alert even when newer output has pushed the resolution out of the recent event page. The inventory helper projects request IDs from the deployed v1 history response. Older inventory helpers can still provide explicit resolution events. An alert without a verified conversation remains in **Attention** for explicit acknowledgement.
+
 A session notification opens an observer only after the paired desktop confirms the original terminal generation or chat ID. When the session has changed or the alert needs a fresh review, Android opens **Attention**. Select a current session from **Sessions** when you want to inspect its replacement. The browser companion also checks the saved identity before opening a session from **Attention**.
 
 The desktop supplies opaque, host-qualified inbox IDs for older rows saved without an ID. The same ID is used in the alert snapshot and the refreshed inbox. An acknowledgement from a previously loaded client that uses the earlier legacy ID is applied only when it identifies a single stored row. A notification created before this change can fall back to **Attention**. The desktop preserves the existing v1 attention file format.

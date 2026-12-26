@@ -11,7 +11,7 @@ use agentc2_core::{
     workspace_store::WorkspaceStore,
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 fn reduce(state: &mut AttentionState, route: &ConfiguredRoute, rows: &[Value]) {
     for row in rows.iter().take(500) {
@@ -57,22 +57,23 @@ fn reduce(state: &mut AttentionState, route: &ConfiguredRoute, rows: &[Value]) {
             for item in state.items.iter_mut().rev().take(raised) {
                 item.session_identity.clone_from(&observed);
             }
-        }
-        for item in state
-            .items
-            .iter_mut()
-            .filter(|item| item.session == key && !item.acknowledged)
-        {
-            if let Some(id) = &item.request_id
-                && item
-                    .session_identity
-                    .as_ref()
-                    .is_none_or(|identity| observed.as_ref() == Some(identity))
-                && row["resolvedRequestIds"]
-                    .as_array()
-                    .is_some_and(|resolved| resolved.contains(&json!(id)))
-            {
-                item.acknowledged = true;
+            let pending: Option<HashSet<_>> = row["pendingRequestIds"].as_array().and_then(|ids| {
+                ids.iter()
+                    .map(|id| id.as_str().filter(|id| !id.is_empty()))
+                    .collect()
+            });
+            let resolved = row["resolvedRequestIds"].as_array();
+            for item in state.items.iter_mut().filter(|item| {
+                item.session == key && !item.acknowledged && item.session_identity == observed
+            }) {
+                if let Some(id) = item.request_id.as_deref() {
+                    item.acknowledged = match &pending {
+                        Some(ids) => !ids.contains(id),
+                        // Older inventory helpers only expose explicit resolution events.
+                        None => resolved
+                            .is_some_and(|ids| ids.iter().any(|value| value.as_str() == Some(id))),
+                    };
+                }
             }
         }
         let tail = row["outputTail"].as_str().unwrap_or_default();
@@ -236,6 +237,56 @@ mod tests {
         assert!(!state.items[3].acknowledged);
         reduce(&mut state, &route("build"), &[resolved("chat-fixture")]);
         assert!(state.items[3].acknowledged);
+    }
+
+    #[test]
+    fn structured_alerts_reconcile_after_resolution_leaves_the_history_window() {
+        let route = route("build");
+        let mut state = AttentionState::default();
+        reduce(
+            &mut state,
+            &route,
+            &[json!({
+                "key":"tmux:chat", "transport":"chat", "chatSessionId":"chat-original",
+                "events":[
+                    {"id":"e1","at":"2026-12-01T10:00:00Z","kind":"input","requestId":"resolved-request"},
+                    {"id":"e2","at":"2026-12-01T10:00:01Z","kind":"input","requestId":"still-pending"}
+                ]
+            })],
+        );
+        let mut legacy = state.items[0].clone();
+        legacy.id = "legacy-alert".into();
+        legacy.session_identity = None;
+        state.items.push(legacy);
+        let row = |chat, pending| {
+            json!({"key":"tmux:chat","transport":"chat","chatSessionId":chat,
+                "events":[],"resolvedRequestIds":[],"pendingRequestIds":pending})
+        };
+        for snapshot in [
+            row("chat-replacement", json!([])),
+            row("chat-original", Value::Null),
+            row("chat-original", json!([42])),
+        ] {
+            reduce(&mut state, &route, &[snapshot]);
+            assert!(state.items.iter().all(|item| !item.acknowledged));
+        }
+        reduce(
+            &mut state,
+            &route,
+            &[row("chat-original", json!(["still-pending"]))],
+        );
+        assert!(
+            state.items[0].acknowledged,
+            "the complete pending set confirms resolution"
+        );
+        assert!(
+            !state.items[1].acknowledged,
+            "another request still awaits input"
+        );
+        assert!(
+            !state.items[2].acknowledged,
+            "a legacy alert without a conversation identity needs explicit acknowledgement"
+        );
     }
 
     #[test]
