@@ -291,6 +291,7 @@ impl Terminals {
         &self,
         key: &str,
         send: Option<(&Value, &str)>,
+        authorize: &dyn Fn() -> Result<(), String>,
     ) -> Result<Value, crate::centcom::DirectiveFailure> {
         use crate::centcom::DirectiveFailure as Failure;
         let (host, name) = key
@@ -354,6 +355,9 @@ impl Terminals {
         let guarded = session
             .identity
             .guard_managed(name, session.row.provider, &args);
+        // The live roster and ownership checks may wait on SSH or another
+        // terminal action. Recheck the caller after that wait, at dispatch.
+        authorize().map_err(Failure::new)?;
         let output = run_tmux_output(
             route.route(),
             &self.home,

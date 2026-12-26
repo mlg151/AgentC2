@@ -1142,10 +1142,39 @@ mod commander_contract_tests {
 #[test]
 fn live_commander_reads_and_sends_only_approved_input() {
     use agentc2_core::companion_gateway::{Commander, Terminals};
-    use std::process::Command;
+    use std::{os::unix::fs::PermissionsExt, process::Command};
     const CHILD: &str = "AGENTC2_C2_TMUX_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let scratch = tempfile::tempdir().unwrap();
+        let command = Command::new("sh")
+            .args(["-c", "command -v tmux"])
+            .output()
+            .unwrap();
+        assert!(command.status.success(), "tmux is required");
+        let executable = String::from_utf8(command.stdout).unwrap();
+        let bin = scratch.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let shim = bin.join("tmux");
+        std::fs::write(
+            &shim,
+            r#"#!/bin/sh
+counter="$HOME/dispatch-lookups"
+if [ "$1" = list-sessions ] && [ -f "$counter" ]; then
+    read -r count < "$counter"
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$counter"
+    if [ "$count" = 3 ]; then
+        touch "$HOME/approval-revoked"
+    fi
+fi
+exec "$AGENTC2_FIXTURE_TMUX" "$@"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap();
         let status = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -1155,6 +1184,8 @@ fn live_commander_reads_and_sends_only_approved_input() {
             .env(CHILD, "1")
             .env("TMUX_TMPDIR", scratch.path())
             .env("HOME", scratch.path())
+            .env("PATH", path)
+            .env("AGENTC2_FIXTURE_TMUX", executable.trim())
             .env_remove("TMUX")
             .status()
             .unwrap();
@@ -1278,4 +1309,52 @@ fn live_commander_reads_and_sends_only_approved_input() {
         after.matches("BULK ADMITTED").count()
     );
     assert!(!after.contains("BULK FENCED"));
+
+    let review = {
+        let mut engine = service.centcom.lock().unwrap();
+        let result = engine.submit_directive(
+            &json!({"id":"dispatch-revocation","kind":"agentc2.action","params":{
+                "operation":"unit.send","input":{"key":format!("local/tmux:{NAME}"),"text":"REVOKED DURING LOOKUP"}
+            }}),
+            "dispatch-revocation",
+            "commander",
+        );
+        assert_eq!(result["status"], "pending");
+        [
+            result["id"].clone(),
+            json!("approve"),
+            engine.review_state()["revision"].clone(),
+        ]
+    };
+    // The third live lookup happens inside the executor, after the two binding
+    // checks. Lose authority while that lookup is in flight.
+    let revoked = home.join("approval-revoked");
+    std::fs::write(home.join("dispatch-lookups"), "0\n").unwrap();
+    let viewer = service
+        .invoke("centcom:decide-directive", &review, &|| {
+            if revoked.exists() {
+                Err("The companion connection is no longer authorized".into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+    assert!(
+        revoked.exists(),
+        "the dispatch lookup must reach the revocation boundary"
+    );
+    assert!(!tmux(&["capture-pane", "-p", "-t", NAME]).contains("REVOKED DURING LOOKUP"));
+    let outcome = viewer["directives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["id"] == review[0])
+        .unwrap();
+    assert_eq!(outcome["state"], "failed");
+    assert!(
+        outcome["error"]
+            .as_str()
+            .unwrap()
+            .contains("no longer authorized")
+    );
 }

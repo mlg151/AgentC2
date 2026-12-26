@@ -57,8 +57,12 @@ impl DirectiveExecutor for Fleet {
             return Err("Unsupported operation or preconditions. Review the unit directly.".into());
         }
         let registry = self.0.get().ok_or("Terminal registry unavailable")?;
-        let row = tauri::async_runtime::block_on(registry.commander_target(target(input)?, None))
-            .map_err(|error| error.message)?;
+        let row = tauri::async_runtime::block_on(registry.commander_target(
+            target(input)?,
+            None,
+            &|| Ok(()),
+        ))
+        .map_err(|error| error.message)?;
         Ok(json!({"targets":[row],"authority":authority,"requestEvidence":fingerprint(input)}))
     }
     fn execute(&self, _: &str, _: &Value, _: &Value) -> Result<Value, DirectiveFailure> {
@@ -72,6 +76,7 @@ impl DirectiveExecutor for Fleet {
         input: &Value,
         _: &Value,
         evidence: &Value,
+        authorize: &dyn Fn() -> Result<(), String>,
     ) -> Result<Value, DirectiveFailure> {
         if operation != "unit.send" || evidence["requestEvidence"] != fingerprint(input) {
             return Err(DirectiveFailure::new("The reviewed request changed"));
@@ -86,6 +91,7 @@ impl DirectiveExecutor for Fleet {
         tauri::async_runtime::block_on(registry.commander_target(
             target(input).map_err(DirectiveFailure::new)?,
             Some((&evidence["targets"][0], text)),
+            authorize,
         ))
     }
 }

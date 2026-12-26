@@ -372,8 +372,12 @@ protocol, journal, or on-disk configuration migration.
 
 For a bulk decision, the desktop checks the reviewed revision and pending set
 under the commander lock. Each directive requires current companion authority,
-and approval checks it again before dispatch. An earlier committed decision
-remains visible if a later directive fails validation or loses authority.
+and approval checks it again before dispatch. For a reviewed `unit.send`,
+the live executor checks authority after the final roster and ownership
+lookup, immediately before invoking tmux. If the connection loses authority
+during that lookup, the directive fails without sending input. An earlier
+committed decision remains visible if a later directive fails validation
+or loses authority.
 The gateway publishes the resulting `centcom:updated` snapshot while holding
 the commander lock, in the same order as the mutations. The companion reads
 current state after a failed decision. Reusing the original request ID replays

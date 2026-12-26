@@ -1030,7 +1030,9 @@ pub trait DirectiveExecutor: Send + Sync {
         input: &Value,
         preconditions: &Value,
         _evidence: &Value,
+        authorize: &dyn Fn() -> Result<(), String>,
     ) -> Result<Value, DirectiveFailure> {
+        authorize().map_err(DirectiveFailure::new)?;
         self.execute(operation, input, preconditions)
     }
 
@@ -2363,12 +2365,12 @@ impl CentcomEngine {
             .ok_or_else(|| DirectiveFailure::new("No directive executor is wired"))?;
         let (operation, input) =
             Self::operation_request(record, "action").map_err(DirectiveFailure::new)?;
-        authorize().map_err(DirectiveFailure::new)?;
         executor.execute_reviewed(
             &operation,
             &input,
             &record["preconditions"],
             &record["binding"]["evidence"],
+            authorize,
         )
     }
 
