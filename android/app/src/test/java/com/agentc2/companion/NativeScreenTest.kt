@@ -160,6 +160,62 @@ class NativeScreenTest {
         compose.onNodeWithText("Delete selected histories").assertDoesNotExist()
     }
 
+    @Test fun historyCleanupReconnectReadsOutcomesWithoutResendingDeletion() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val key = "qa/antigravity:saved-123"
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.tab = "Tools"
+            model.bootstrap = obj("capabilities" to JSONArray(listOf("cleanup:state", "cleanup:preview", "cleanup:execute")),
+                "settings" to obj("hosts" to JSONArray(listOf(obj("id" to "build", "name" to "Build"),
+                    obj("id" to "qa", "name" to "QA")))))
+            attachSocket(model)
+        }
+        fun tap(label: String) = compose.onNodeWithText(label).performScrollTo().performClick()
+        tap("History cleanup")
+        tap("History host · Build (build)")
+        compose.onNodeWithText("QA (qa)").performClick()
+        tap("History provider · Codex")
+        compose.onNodeWithText("Antigravity").performClick()
+        compose.onNodeWithText("Minimum age in days").performScrollTo().performTextReplacement("0")
+        compose.onNodeWithText("Preview old histories").performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithText("Minimum age in days").performTextReplacement("45")
+        tap("Include pinned histories in this preview")
+        tap("Preview old histories")
+        compose.runOnIdle {
+            val input = wire.sent.single { it.optString("method") == "cleanup:preview" }.getJSONArray("args").getJSONObject(0)
+            assertEquals("qa", input.getString("hostId"))
+            assertEquals("antigravity", input.getString("provider"))
+            assertEquals(45, input.getInt("days"))
+            assertTrue(input.getBoolean("allowPinned"))
+            wire.reply(model, "cleanup:preview", obj("token" to "qa-first", "hostId" to "qa", "provider" to "antigravity",
+                "days" to 45, "allowPinned" to true, "expiresAt" to System.currentTimeMillis() + 300_000,
+                "items" to JSONArray().put(obj("key" to key, "id" to "saved-123", "title" to "Shared name", "eligible" to true))))
+        }
+        tap("Shared name")
+        tap("Delete selected histories")
+        compose.onNodeWithText("Confirm").performClick()
+        compose.runOnIdle {
+            assertEquals(1, wire.sent.count { it.optString("method") == "cleanup:execute" })
+            model.leaveForeground()
+        }
+        compose.onNodeWithText("Reconnect to review cleanup outcomes.").assertExists()
+        val restored = compose.runOnIdle { attachSocket(model) }
+        compose.waitUntil(5000) { compose.runOnIdle { restored.sent.any { it.optString("method") == "cleanup:state" } } }
+        compose.runOnIdle {
+            restored.reply(model, "cleanup:state", obj("lastRuns" to obj(), "results" to JSONArray(listOf(
+                obj("key" to key, "hostId" to "qa", "provider" to "antigravity", "status" to "unknown",
+                    "detail" to "Check QA before taking further action"),
+                obj("key" to "build/antigravity:saved-123", "hostId" to "build", "provider" to "antigravity",
+                    "status" to "deleted", "detail" to "Different host result")
+            ))))
+            assertTrue(restored.sent.none { it.optString("method") in listOf("cleanup:preview", "cleanup:execute") })
+        }
+        compose.onNodeWithText("Check QA before taking further action", substring = true).performScrollTo().assertExists()
+        compose.onNodeWithText("Different host result", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Delete selected histories").assertDoesNotExist()
+    }
+
     @Test fun terminalToolsKeepRequestsScopedToTheObservedHost() {
         val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
         val wire = compose.runOnIdle {
