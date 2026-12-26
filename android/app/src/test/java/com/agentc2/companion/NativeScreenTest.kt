@@ -31,6 +31,135 @@ class NativeScreenTest {
         }
     }
 
+    @Test fun historyCleanupRequiresReviewOfTheExactEligibleSelection() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.tab = "Tools"
+            model.bootstrap = obj(
+                "capabilities" to JSONArray(listOf("cleanup:state", "cleanup:preview", "cleanup:execute")),
+                "settings" to obj("hosts" to JSONArray().put(obj("id" to "build", "name" to "Build host")))
+            )
+            attachSocket(model)
+        }
+        fun tap(label: String) = compose.onNodeWithText(label).performScrollTo().performClick()
+        fun reply(method: String, result: Any) = compose.runOnIdle { wire.reply(model, method, result) }
+        tap("History cleanup")
+        reply("cleanup:state", obj("results" to JSONArray(), "lastRuns" to obj()))
+        tap("Preview old histories")
+        compose.runOnIdle {
+            val input = wire.sent.single { it.optString("method") == "cleanup:preview" }
+                .getJSONArray("args").getJSONObject(0)
+            assertEquals("build", input.getString("hostId"))
+            assertEquals("codex", input.getString("provider"))
+            assertEquals(30, input.getInt("days"))
+            assertTrue(!input.getBoolean("allowPinned") && !input.has("ids"))
+        }
+        reply("cleanup:preview", obj("token" to "preview-build", "hostId" to "build", "provider" to "codex",
+            "days" to 30, "allowPinned" to false, "expiresAt" to System.currentTimeMillis() + 300_000,
+            "items" to JSONArray(listOf(
+                obj("key" to "build/codex:history-old", "id" to "history-old", "title" to "Old notes",
+                    "provider" to "codex", "eligible" to true, "files" to JSONArray().put("history/notes.jsonl")),
+                obj("key" to "build/codex:history-live", "id" to "history-live", "title" to "Live notes",
+                    "provider" to "codex", "eligible" to false, "reason" to "Session is live"),
+                obj("key" to "build/codex:history-other", "id" to "history-other", "title" to "Other notes",
+                    "provider" to "codex", "eligible" to true)
+            ))))
+        compose.onNodeWithText("Delete selected histories").performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithText("Live notes").performScrollTo().assertIsNotEnabled()
+        tap("Review 1 path")
+        compose.onNodeWithText("history/notes.jsonl").performScrollTo().assertExists()
+        tap("Old notes")
+        tap("Delete selected histories")
+        compose.onNodeWithText("Permanently delete 1 history from Build host (build)", substring = true).assertExists()
+        capture("history-cleanup-review", requireNotNull(ShadowDialog.getLatestDialog().window))
+        compose.onNodeWithText("Cancel").performClick()
+        compose.runOnIdle { assertTrue(wire.sent.none { it.optString("method") == "cleanup:execute" }) }
+        tap("Delete selected histories")
+        compose.onNodeWithText("Confirm").performClick()
+        compose.runOnIdle {
+            val args = wire.sent.single { it.optString("method") == "cleanup:execute" }.getJSONArray("args")
+            assertEquals("preview-build", args.getString(0))
+            assertEquals(listOf("build/codex:history-old"), (0 until args.getJSONArray(1).length()).map {
+                args.getJSONArray(1).getString(it)
+            })
+        }
+        reply("cleanup:execute", JSONArray().put(obj("key" to "build/codex:history-old", "hostId" to "build",
+            "provider" to "codex", "status" to "skipped", "detail" to "History changed after review")))
+        compose.onNodeWithText("History changed after review", substring = true).performScrollTo().assertExists()
+        compose.onNodeWithText("Delete selected histories").assertDoesNotExist()
+    }
+
+    @Test fun savedHistoryPreviewRejectsAResponseForAnotherConversation() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val id = "conversation-123"
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.bootstrap = obj("capabilities" to JSONArray(listOf("cleanup:state", "cleanup:preview", "cleanup:execute")),
+                "settings" to obj("hosts" to JSONArray().put(obj("id" to "build", "name" to "Build"))))
+            model.inventory = obj("sessions" to JSONArray().put(obj("id" to id, "key" to "build/claude:$id",
+                "title" to "Saved build notes", "kind" to "conversation", "provider" to "claude", "hostId" to "build",
+                "canAttach" to false)))
+            attachSocket(model)
+        }
+        compose.onNodeWithText("Clean up this history").performScrollTo().performClick()
+        compose.onNodeWithText("Preview selected history").performScrollTo().performClick()
+        compose.runOnIdle {
+            val input = wire.sent.single { it.optString("method") == "cleanup:preview" }.getJSONArray("args").getJSONObject(0)
+            assertEquals("build", input.getString("hostId"))
+            assertEquals("claude", input.getString("provider"))
+            assertEquals(1, input.getJSONArray("ids").length())
+            assertEquals(id, input.getJSONArray("ids").getString(0))
+            wire.reply(model, "cleanup:preview", obj("token" to "other-preview", "hostId" to "build", "provider" to "claude",
+                "days" to 30, "allowPinned" to false, "expiresAt" to System.currentTimeMillis() + 300_000,
+                "items" to JSONArray().put(obj("key" to "build/claude:another-id", "id" to "another-id", "eligible" to true))))
+        }
+        compose.onNodeWithText("did not match the requested scope", substring = true).performScrollTo().assertExists()
+        compose.onNodeWithText("Delete selected histories").assertDoesNotExist()
+        compose.runOnIdle { assertTrue(wire.sent.none { it.optString("method") == "cleanup:execute" }) }
+    }
+
+    @Test fun retentionSavesTheReviewedBaselineAndKeepsOtherPolicies() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val untouched = obj("hostId" to "qa", "provider" to "opencode", "days" to 90, "enabled" to true)
+        val before = obj("hosts" to JSONArray(listOf(obj("id" to "build", "name" to "Build"), obj("id" to "qa", "name" to "QA"))),
+            "presets" to JSONArray(), "cleanup" to JSONArray().put(untouched), "notifications" to false)
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.tab = "Tools"
+            model.bootstrap = obj("capabilities" to JSONArray(listOf("cleanup:state", "cleanup:preview", "cleanup:execute",
+                "cleanup:save-retention")), "settings" to before)
+            attachSocket(model)
+        }
+        fun tap(label: String) = compose.onNodeWithText(label).performScrollTo().performClick()
+        tap("History cleanup")
+        tap("Automatic retention")
+        tap("Automatically delete old, unpinned histories")
+        compose.onNodeWithText("Retention age in days").performScrollTo().performTextReplacement("60")
+        tap("Preview retention / run now")
+        compose.runOnIdle {
+            val input = wire.sent.single { it.optString("method") == "cleanup:preview" }.getJSONArray("args").getJSONObject(0)
+            assertEquals(60, input.getInt("days"))
+            assertTrue(!input.getBoolean("allowPinned") && !input.has("ids"))
+            wire.reply(model, "cleanup:preview", obj("token" to "retention-preview", "hostId" to "build", "provider" to "codex",
+                "days" to 60, "allowPinned" to false, "expiresAt" to System.currentTimeMillis() + 300_000, "items" to JSONArray()))
+        }
+        tap("Save retention")
+        compose.onNodeWithText("Confirm").performClick()
+        compose.runOnIdle {
+            val args = wire.sent.single { it.optString("method") == "cleanup:save-retention" }.getJSONArray("args")
+            assertEquals(before.toString(), args.getJSONObject(1).toString())
+            val policies = args.getJSONArray(0)
+            assertEquals(2, policies.length())
+            assertEquals(untouched.toString(), policies.getJSONObject(0).toString())
+            assertEquals(obj("hostId" to "build", "provider" to "codex", "days" to 60, "enabled" to true).toString(),
+                policies.getJSONObject(1).toString())
+            wire.reply(model, "cleanup:save-retention", org.json.JSONObject(before.toString()).put("cleanup", policies))
+        }
+        compose.onNodeWithText("Retention saved.").performScrollTo().assertExists()
+        compose.onNodeWithText("Delete selected histories").assertDoesNotExist()
+    }
+
     @Test fun terminalToolsKeepRequestsScopedToTheObservedHost() {
         val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
         val wire = compose.runOnIdle {

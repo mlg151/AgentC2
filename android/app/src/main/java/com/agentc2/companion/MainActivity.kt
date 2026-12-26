@@ -141,6 +141,8 @@ private fun Companion(m: CompanionModel) {
 private fun Roster(m: CompanionModel) {
     Field("Search sessions, hosts or projects", m.query) { m.query = it }
     var launch by rememberSaveable { mutableStateOf(false) }
+    var cleanupTarget by remember(m.address) { mutableStateOf<JSONObject?>(null) }
+    cleanupTarget?.let { target -> HistoryCleanupDialog(m, target) { cleanupTarget = null } }
     Row {
         Action(if (m.pins) "All sessions" else "Pinned only") { m.pins = !m.pins }
         Action("New session") { launch = !launch }
@@ -175,6 +177,9 @@ private fun Roster(m: CompanionModel) {
                         Action(if (pinned) "Unpin" else "Pin") { m.call("session:pin", sessionKey, !pinned) { m.refresh() } }
                     }
                     if (row.optBoolean("canResume")) Launch(m, row)
+                    if (m.supportsHistoryCleanup() && isSavedHistory(row)) {
+                        Action("Clean up this history", m.connected) { cleanupTarget = row }
+                    }
                 }
             }
         }
@@ -563,7 +568,8 @@ private fun Tools(m: CompanionModel) {
     Overwatch(m)
     HistorySearch(m)
     Action("Faults") { m.detail = m.inventory.optJSONArray("faults")?.toString(2) ?: "No faults" }
-    val tools = mapOf("Host health" to "health", "History cleanup" to "cleanup:state", "OpOrders" to "oporder:list",
+    HistoryCleanupAction(m)
+    val tools = mapOf("Host health" to "health", "OpOrders" to "oporder:list",
         "Flash Traffic" to "flash:list", "Scheduled jobs" to "scheduled:runs", "SPECOPS" to "specops:list")
     tools.forEach { (label, method) ->
         if (m.supports(method) || method == "health") Action(label) {
