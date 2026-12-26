@@ -61,9 +61,13 @@ The [signed rehearsal at `2defd67`](https://github.com/mlg151/AgentC2/actions/ru
 
 At `6202eaa`, the Apple Silicon runner created its DMG, then immediately received `Resource temporarily unavailable` from DiskImages during verification. Both architecture-specific and universal packaging now wait for the image metadata to become readable before the checksum verification. Fixture coverage verifies recovery from transient contention and propagation of an unreadable image or checksum failure. The Apple Silicon runner passed the revised DMG creation and verification step at `a6a36b6`. The proposed merge revision still needs the complete installed macOS and universal package checks. [Failed Apple Silicon job](https://github.com/mlg151/AgentC2/actions/runs/51869111978/job/160362093564), [Retest](https://github.com/mlg151/AgentC2/actions/runs/51870406648/job/160366422375)
 
+The Apple Silicon runner at `4d2795e` also passed the installed DMG and ZIP terminal checks after verifying the disk image. [Apple Silicon package job](https://github.com/mlg151/AgentC2/actions/runs/51872537312/job/160373314967)
+
 The Windows contracts job at `a6a36b6` missed the fixture's delay because Git Bash used its system `sleep`. The fixture now intercepts the delay in the verifier's Bash process. A local reproduction with a shadowed `sleep` failed before the fix and passed after it. Production coverage aggregation on that run reported the Windows shard missing. The Windows packaged runtime and Linux SSH jobs passed. [Windows contracts job](https://github.com/mlg151/AgentC2/actions/runs/51870406648/job/160366345875), [Coverage acceptance job](https://github.com/mlg151/AgentC2/actions/runs/51870406648/job/160371899633)
 
 The Windows contracts job passed on `4d2795e`, including the updated DMG fixture. [Windows contracts retest](https://github.com/mlg151/AgentC2/actions/runs/51872537312/job/160373220471)
+
+Production coverage acceptance passed on `4d2795e` with all six required shards. The aggregate reported 95.52% statements, 90.58% branches, 94.63% functions and 96.62% lines. The separate Android and changed-code 100% checks still failed. [Production coverage acceptance](https://github.com/mlg151/AgentC2/actions/runs/51872537312/job/160379001995), [Changed-code coverage](https://github.com/mlg151/AgentC2/actions/runs/51872537312/job/160375402802)
 
 The required worker upgrade suite also covers a private Python runtime whose old copied executable cannot load its shared library. The candidate repairs the executable link in the existing private environment and retains its installed packages. The deployed fixtures stay frozen. The suite verifies pending commands, approvals, SDK preparation, history and uncertain receipts through the handoff.
 
