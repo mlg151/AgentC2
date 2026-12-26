@@ -4,6 +4,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
 import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -1028,6 +1029,76 @@ class NativeScreenTest {
         compose.onNodeWithText("deny").assertIsNotEnabled()
         compose.onNodeWithText("Check command receipt").performClick()
         compose.runOnIdle { assertEquals(1, wire.sent.count { it.getString("method") == "chat:receipt" }) }
+    }
+
+    private fun openComposerTerminal(model: CompanionModel, screen: String): TestSocket {
+        val wire = compose.runOnIdle {
+            model.paired = true
+            attachSocket(model).also {
+                model.open(obj("key" to "build/tmux:fixture", "id" to "fixture", "title" to "Build terminal",
+                    "hostId" to "build", "hostName" to "Build", "terminalGeneration" to "a".repeat(64)))
+                it.reply(model, "terminal:open", "build-handle")
+                it.reply(model, "terminal:ready", obj("state" to obj("canControl" to false), "sequence" to 0, "text" to screen))
+            }
+        }
+        compose.onNodeWithText("Take control").performClick()
+        compose.runOnIdle { wire.reply(model, "terminal:take", obj("canControl" to true)) }
+        return wire
+    }
+
+    @Test fun terminalSendWaitsForTheFirstWriteAndPreservesTheNextDraft() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val wire = openComposerTerminal(model, "Fixture ready")
+        val field = compose.onNode(hasSetTextAction())
+        val send = compose.onNodeWithText("Send")
+        field.performTextReplacement("first draft")
+        send.performClick()
+        send.assertIsNotEnabled()
+        field.performTextReplacement("next draft")
+        send.assertIsNotEnabled()
+        capture("terminal-send-pending")
+        compose.runOnIdle {
+            val args = wire.sent.single { it.getString("method") == "terminal:write" }.getJSONArray("args")
+            assertEquals("build-handle", args.getString(0))
+            assertEquals("first draft\r", args.getString(1))
+            wire.reply(model, "terminal:write", JSONObject.NULL)
+            assertEquals("next draft", model.drafts[model.draftKey])
+        }
+        send.assertIsEnabled()
+    }
+
+    @Test fun multilineTerminalComposerFollowsTheSnapshotAndLivePasteMode() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val wire = openComposerTerminal(model, "Fixture ready\u001b[?2004h")
+        val field = compose.onNode(hasSetTextAction())
+        val send = compose.onNodeWithText("Send")
+        fun sendAndCheck(expected: String) {
+            field.performTextReplacement("first line\nsecond line")
+            send.performClick()
+            compose.runOnIdle {
+                val args = wire.sent.single { it.getString("method") == "terminal:write" }.getJSONArray("args")
+                assertEquals("build-handle", args.getString(0))
+                assertEquals(expected, args.getString(1))
+                wire.reply(model, "terminal:write", JSONObject.NULL)
+            }
+        }
+        sendAndCheck("\u001b[200~first line\rsecond line\u001b[201~\r")
+        compose.runOnIdle {
+            model.receive(obj("event" to "terminal:data", "value" to obj("id" to "build-handle", "sequence" to 1, "data" to "\u001b[?20")))
+            model.receive(obj("event" to "terminal:data", "value" to obj("id" to "build-handle", "sequence" to 2, "data" to "04l")))
+        }
+        sendAndCheck("first line\rsecond line\r")
+        field.performTextReplacement("preserved during refresh")
+        compose.runOnIdle {
+            model.receive(obj("event" to "terminal:data", "value" to obj("id" to "build-handle", "sequence" to 4, "data" to "gap")))
+        }
+        send.assertIsNotEnabled()
+        compose.runOnIdle {
+            wire.reply(model, "terminal:ready", obj("sequence" to 4, "text" to "Refreshed\u001b[?2004h",
+                "state" to obj("canControl" to true)))
+            assertEquals("preserved during refresh", model.drafts[model.draftKey])
+        }
+        sendAndCheck("\u001b[200~first line\rsecond line\u001b[201~\r")
     }
 
     @Test fun unavailableChatReceiptCanBeClearedAfterReviewWithoutResendingTheDraft() {

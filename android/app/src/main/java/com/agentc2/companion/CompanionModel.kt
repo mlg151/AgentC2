@@ -63,6 +63,10 @@ internal class CompanionModel(
     private var sequence = 0L
     private var vt = TerminalScreen()
     private var terminalSize = 80 to 24
+    private var terminalSnapshotReady by mutableStateOf(false)
+    private var writingTerminalDraft by mutableStateOf(false)
+    val canSendTerminalDraft get() = connected && control && !chat && handle.isNotEmpty() &&
+        terminalSnapshotReady && !writingTerminalDraft && !busy
     private var gateway: Gateway? = null
     private var socket: WebSocket? = null
     private var epoch = 0
@@ -207,6 +211,8 @@ internal class CompanionModel(
         view++
         openingView = false
         handle = ""
+        terminalSnapshotReady = false
+        writingTerminalDraft = false
         forgettableReceipt = ""
         callbacks.clear()
         launchRunning = false
@@ -561,6 +567,8 @@ internal class CompanionModel(
         forgettableReceipt = ""
         sequence = 0
         terminalSize = 80 to 24
+        terminalSnapshotReady = false
+        writingTerminalDraft = false
     }
 
     fun canObserve(row: JSONObject): Boolean =
@@ -616,18 +624,23 @@ internal class CompanionModel(
 
     private fun ready() {
         val id = handle
-        val args = if (chat) arrayOf<Any>(id, sequence) else arrayOf(id)
-        call(if (chat) "chat:ready" else "terminal:ready", *args) { packet ->
-            if (handle != id || packet !is JSONObject) return@call
+        val version = view
+        val chatView = chat
+        val args = if (chatView) arrayOf<Any>(id, sequence) else arrayOf(id)
+        if (!chatView) terminalSnapshotReady = false
+        call(if (chatView) "chat:ready" else "terminal:ready", *args,
+            failureIsCurrent = { view == version && handle == id }) { packet ->
+            if (view != version || handle != id || packet !is JSONObject) return@call
+            if (!chatView && packet.optLong("sequence") < sequence) return@call
             val state = packet.optJSONObject("state")
             control = state?.optBoolean("canControl") == true
-            if (chat) page(packet) else {
-                if (packet.optLong("sequence") < sequence) return@call
+            if (chatView) page(packet) else {
                 sequence = packet.optLong("sequence")
                 terminalSize = reportedTerminalSize(state)
                 vt = TerminalScreen(terminalSize.first, terminalSize.second)
                 vt.write(packet.optString("text"))
                 transcript = vt.render()
+                terminalSnapshotReady = true
             }
         }
     }
@@ -641,6 +654,23 @@ internal class CompanionModel(
     fun resizeTerminal(columns: Int, lines: Int) {
         if (connected && control && handle.isNotEmpty() && !chat) {
             call("terminal:resize", handle, columns.coerceIn(20, 400), lines.coerceIn(3, 150))
+        }
+    }
+
+    fun sendTerminalDraft() {
+        if (!canSendTerminalDraft) return
+        val id = handle
+        val version = view
+        val key = draftKey
+        val draft = drafts[key]?.takeIf { it.isNotBlank() } ?: return
+        fun isCurrent() = view == version && handle == id
+
+        writingTerminalDraft = true
+        call("terminal:write", id, vt.paste(draft) + "\r", onError = { writingTerminalDraft = false },
+            onNoReply = { writingTerminalDraft = false }, failureIsCurrent = ::isCurrent) {
+            if (!isCurrent()) return@call
+            writingTerminalDraft = false
+            if (drafts[key] == draft) drafts.remove(key)
         }
     }
 

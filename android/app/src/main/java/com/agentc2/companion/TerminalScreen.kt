@@ -16,6 +16,7 @@ internal class TerminalScreen(private val cols: Int = 80, private val rows: Int 
     private var sequence = ""
     private var stringMode = false
     private var discardSequence = false
+    private var bracketedPaste = false
 
     private fun lineFeed() {
         if (screen.y != screen.bottom) {
@@ -73,8 +74,11 @@ internal class TerminalScreen(private val cols: Int = 80, private val rows: Int 
                 }
                 if (command == 'J' && args[0] == 3) history.clear()
             }
-            'h', 'l' -> if (sequence.startsWith("\u001b[?") && n in listOf(47, 1047, 1049)) {
-                screen = if (command == 'h') Buffer(cols, rows) else primary
+            'h', 'l' -> if (sequence.startsWith("\u001b[?")) {
+                if (2004 in args) bracketedPaste = command == 'h'
+                if (args.any { it == 47 || it == 1047 || it == 1049 }) {
+                    screen = if (command == 'h') Buffer(cols, rows) else primary
+                }
             }
             else -> return
         }
@@ -110,6 +114,7 @@ internal class TerminalScreen(private val cols: Int = 80, private val rows: Int 
                 sequence == "\u001b" -> {
                     if (c in "]P_^") stringMode = true
                     if (c == 'M') reverseIndex()
+                    if (c == 'c') bracketedPaste = false
                     sequence = if (c == '[') "\u001b[" else ""
                 }
                 sequence.isNotEmpty() -> {
@@ -144,6 +149,12 @@ internal class TerminalScreen(private val cols: Int = 80, private val rows: Int 
             }
         }
     }
+
+    fun paste(text: String): String {
+        val normalized = text.replace("\r\n", "\r").replace('\n', '\r')
+        return if (bracketedPaste) "\u001b[200~$normalized\u001b[201~" else normalized
+    }
+
     fun render(): String = ((if (screen === primary) history else emptyList<String>()) +
         screen.lines.map { it.joinToString("").trimEnd() }).joinToString("\n").trimEnd()
 }

@@ -116,6 +116,43 @@ class NativeProtocolTest {
         assertEquals("terminal:close", wire.sent.single().getString("method"))
     }
 
+    @Test fun lateTerminalWriteErrorsDoNotUnlockAnotherTerminalOrRetryInput() {
+        val wire = attachSocket(model)
+        fun control(host: String, handle: String) {
+            model.open(obj("id" to "build", "hostId" to host, "key" to "$host/tmux:build"))
+            wire.reply(model, "terminal:open", handle)
+            wire.reply(model, "terminal:ready", obj("sequence" to 1, "text" to "ready", "state" to obj("canControl" to false)))
+            model.take()
+            wire.reply(model, "terminal:take", obj("canControl" to true))
+        }
+        fun send(text: String): JSONObject {
+            model.drafts[model.draftKey] = text
+            model.sendTerminalDraft()
+            return wire.sent.last { it.getString("method") == "terminal:write" }
+        }
+        control("old", "old-handle")
+        val old = send("First draft")
+        control("current", "current-handle")
+        val current = send("Current draft")
+        assertEquals("current-handle", current.getJSONArray("args").getString(0))
+        model.receive(obj("id" to old.getString("id"), "error" to "Old view closed"))
+        assertFalse(model.canSendTerminalDraft)
+        assertEquals("", model.status)
+        model.sendTerminalDraft()
+        assertEquals(2, wire.sent.count { it.getString("method") == "terminal:write" })
+
+        shadowOf(Looper.getMainLooper()).idleFor(45, TimeUnit.SECONDS)
+        assertTrue(model.canSendTerminalDraft)
+        assertEquals("Current draft", model.drafts[model.draftKey])
+        assertTrue(model.status.contains("Check the outcome before trying again"))
+        assertEquals(2, wire.sent.count { it.getString("method") == "terminal:write" })
+
+        val rejected = send("Reviewed replacement draft")
+        model.receive(obj("id" to rejected.getString("id"), "error" to "Take control of this session first"))
+        assertTrue(model.canSendTerminalDraft)
+        assertEquals("Reviewed replacement draft", model.drafts[model.draftKey])
+    }
+
     @Test fun failedObserverOpenReturnsToTheRosterWithoutRepeatingTheRequest() {
         val wire = attachSocket(model)
         val row = obj("id" to "build", "hostId" to "desk", "key" to "desk/tmux:build", "canAttach" to true)
@@ -601,5 +638,9 @@ class NativeProtocolTest {
         assertEquals("  fe\u0301\n界", screen.render())
         screen.write("\u001b[H\u001b[0J\u001b[?1047h한😀\u001b[?1047l")
         assertEquals("", screen.render())
+        screen.write("\u001b[?25;2004h")
+        assertEquals("\u001b[200~first\rsecond\u001b[201~", screen.paste("first\r\nsecond"))
+        screen.write("\u001bc")
+        assertEquals("first\rsecond", screen.paste("first\nsecond"))
     }
 }

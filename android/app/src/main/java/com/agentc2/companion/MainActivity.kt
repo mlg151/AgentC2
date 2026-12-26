@@ -463,14 +463,10 @@ private fun Session(m: CompanionModel) {
             Row(Modifier.fillMaxWidth()) {
                 OutlinedTextField(draft, { m.drafts[key] = it }, Modifier.weight(1f), maxLines = 4, label = { Text("Message") })
                 val steer = m.chat && m.turn.isNotEmpty()
-                Action(if (steer) "Steer" else "Send", draft.isNotBlank() && !m.busy && !m.unresolved) {
+                val canSend = if (m.chat) !m.busy && !m.unresolved else m.canSendTerminalDraft
+                Action(if (steer) "Steer" else "Send", draft.isNotBlank() && canSend) {
                     if (m.chat) m.submit(if (steer) "steer" else "send", obj("text" to draft, "expectedTurnId" to m.turn.ifEmpty { null }))
-                    else {
-                        val text = if (draft.contains('\n')) "\u001b[200~$draft\u001b[201~" else draft
-                        m.call("terminal:write", id, text + "\r") {
-                            if (m.drafts[key] == draft) m.drafts.remove(key)
-                        }
-                    }
+                    else m.sendTerminalDraft()
                 }
             }
         }
