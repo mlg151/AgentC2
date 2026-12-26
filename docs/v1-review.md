@@ -81,6 +81,14 @@ The required worker upgrade suite also covers a private Python runtime whose old
 
 The [signed Linux rehearsal at `2defd67`](https://github.com/mlg151/AgentC2/actions/runs/51855276054/job/160317430939) upgraded and rolled back both the installed DEB and AppImage against the v0.5.1 baseline. The same phone credential, worker, live processes, and cleanup tombstone survived. The local updater test also rejected a mismatched payload and installed the checksum-verified rehearsal AppImage into a disposable copy with its executable permissions intact. Repeat these checks with the signed artifacts from the proposed merge revision.
 
+### Local coverage and regression results at `8abf526`
+
+The clean Android build passed `verifyCoverage` with 3,226 of 3,226 production lines and 3,587 of 3,587 branches covered. All 269 JVM tests and both API 36 emulator tests passed without skips. An incremental build had generated extra Compose callback branches. The [clean build procedure](android-companion.md) reproduces the CI checkout.
+
+A fresh Node and browser collection combined with that Android report passed both 100% changed-line and branch checks for 33 production files against `0832dd6` and `v0.5.7`. The test inventory, Rust formatting and all eight worker upgrade tests also passed. The six-shard aggregate and platform rehearsals remain separate checks.
+
+The CENTCOM dispatch regression revoked authorization during the final live tmux lookup. The original executor sent the input. The corrected executor recorded a failure and the pane received no input. The local terminal suite passed. The signed AppImage and live SSH probes still require their separate fixtures.
+
 ### Android and CENTCOM
 
 - At `c3780ca`, all 113 JVM tests and two API 36 emulator instrumentation tests passed locally. They cover the deployed terminal frame fixture, measured terminal resizing, native pairing credential storage, activity recreation, launch review after a lost reply, alert reconciliation, host-scoped Overwatch snapshots and retained-history search.
