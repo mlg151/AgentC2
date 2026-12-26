@@ -155,7 +155,7 @@ internal fun SessionTools(m: CompanionModel, row: JSONObject) {
             }
         }
     }
-    if (!m.chat && m.supports("flash:list")) FlashTraffic(m, row)
+    if (!m.chat && m.supports("flash:list")) TerminalFlashTraffic(m, row)
     if (!row.isNull("worktreeOperation") && listOf("sitrep:preview", "sitrep:launch", "sitrep:cancel").all(m::supports)) {
         key(handle) { Handoff(m, row) }
     }
@@ -169,45 +169,6 @@ internal fun SessionTools(m: CompanionModel, row: JSONObject) {
             Action(file.optString("path")) {
                 m.call("diff:detail", scope().put("fileId", file.optString("id"))) {
                     if (m.handle == handle && it is JSONObject) m.detail = it.toString(2)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun FlashTraffic(m: CompanionModel, session: JSONObject) {
-    val handle = m.handle
-    val host = session.optString("hostId")
-    val name = session.optString("id")
-    var requests by remember(handle) { mutableStateOf<List<JSONObject>?>(null) }
-    Action("Flash Traffic", m.connected && handle.isNotEmpty() && !m.busy) {
-        requests = null
-        m.call("flash:list") { rows ->
-            if (handle == m.handle) requests = (rows as? JSONArray).rows().filter {
-                it.optString("hostId") == host && it.optString("name") == name && it.optString("state") == "pending"
-            }
-        }
-    }
-    if (requests?.isEmpty() == true) Text("No pending requests for this terminal.")
-    requests.orEmpty().forEach { request ->
-        val evidence = "$host / $name\n" + request.optString("tool") + "\n" + request.optString("action")
-        val id = request.optString("id")
-        SelectionContainer { Text(evidence) }
-        if (!m.control) Text("Take control to respond.")
-        key(handle, id) {
-            Row {
-                listOf("deny", "allow").forEach { decision ->
-                    val enabled = m.control && m.connected && m.supports("flash:decide") &&
-                        request.optBoolean("connected") && !m.busy && id.isNotBlank()
-                    Confirm(decision, evidence, enabled) {
-                        requests = null
-                        m.busy = true
-                        val input = obj("hostId" to host, "name" to name, "id" to id, "decision" to decision)
-                        m.call("flash:decide", input) {
-                            if (m.handle == handle) { m.busy = false; m.status = "Decision submitted. Refresh Flash Traffic to verify." }
-                        }
-                    }
                 }
             }
         }

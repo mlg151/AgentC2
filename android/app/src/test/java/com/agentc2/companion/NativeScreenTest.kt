@@ -31,6 +31,88 @@ class NativeScreenTest {
         }
     }
 
+    @Test fun flashQueueJumpsOnlyToTheRequestingHostAndTerminalGeneration() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.tab = "Tools"
+            model.bootstrap = obj("capabilities" to JSONArray(listOf("flash:list", "flash:decide")))
+            attachSocket(model)
+        }
+        compose.onNodeWithText("Flash Traffic").performScrollTo().performClick()
+        val now = System.currentTimeMillis() / 1000
+        compose.runOnIdle {
+            val requests = JSONArray(listOf("build", "qa", "offline", "archived").mapIndexed { index, host ->
+                obj("hostId" to host, "hostName" to host, "name" to "alpha", "provider" to "claude",
+                    "state" to if (host == "archived") "resolved" else "pending", "connected" to (host != "offline"),
+                    "id" to "$index".repeat(32), "tool" to "Edit", "action" to "Review $host file",
+                    "createdAt" to now, "expiresAt" to now + 60, "branch" to "fixture")
+            })
+            wire.reply(model, "flash:list", requests)
+        }
+        compose.waitUntil(5000) { compose.runOnIdle { wire.sent.any { it.optString("method") == "inventory" } } }
+        compose.runOnIdle {
+            val rows = JSONArray(listOf("build" to "b", "qa" to "a", "offline" to "c", "archived" to "d").map { (host, marker) ->
+                obj("key" to "$host/tmux:alpha", "id" to "alpha", "hostId" to host, "hostName" to host, "provider" to "claude",
+                    "transport" to "terminal", "canAttach" to true, "managed" to true, "terminalGeneration" to marker.repeat(64))
+            })
+            wire.reply(model, "inventory", obj("sessions" to rows))
+            assertTrue(wire.sent.none { it.optString("method") in listOf("terminal:open", "terminal:take", "flash:decide") })
+        }
+        val list = compose.onNode(hasAnyAncestor(isDialog()) and hasScrollAction())
+        fun row(label: String): SemanticsNodeInteraction {
+            list.performScrollToNode(hasText(label))
+            return compose.onNodeWithText(label)
+        }
+        row("Review qa file").assertExists()
+        row("Observe offline / alpha").assertIsNotEnabled()
+        row("Observe archived / alpha").assertIsNotEnabled()
+        list.performScrollToIndex(0)
+        row("Observe qa / alpha").assertIsEnabled()
+        capture("flash-queue-hosts", requireNotNull(ShadowDialog.getLatestDialog().window))
+        compose.onNodeWithText("Observe qa / alpha").performClick()
+        compose.runOnIdle {
+            val args = wire.sent.single { it.optString("method") == "terminal:open" }.getJSONArray("args")
+            assertEquals("alpha", args.getString(0))
+            assertEquals("qa", args.getString(3))
+            assertEquals("a".repeat(64), args.getString(4))
+            assertTrue(wire.sent.none { it.optString("method") in listOf("terminal:take", "flash:decide") })
+            assertTrue(!model.control)
+        }
+    }
+
+    @Test fun flashDecisionExpiresWhileTheUserReviewsTheAction() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.selected = obj("id" to "alpha", "key" to "build/tmux:alpha", "hostId" to "build",
+                "hostName" to "Build", "title" to "alpha", "provider" to "claude")
+            model.bootstrap = obj("capabilities" to JSONArray(listOf("flash:list", "flash:decide")))
+            model.handle = "controlled-terminal"
+            model.control = true
+            attachSocket(model)
+        }
+        compose.onNodeWithText("Tools").performClick()
+        compose.onNodeWithText("Flash Traffic").performScrollTo().performClick()
+        val expiry = System.currentTimeMillis() / 1000 + 30
+        compose.runOnIdle {
+            wire.reply(model, "flash:list", JSONArray().put(obj("hostId" to "build", "name" to "alpha", "state" to "pending",
+                "connected" to true, "id" to "d".repeat(32), "tool" to "Edit", "action" to "Review exact change",
+                "provider" to "claude", "expiresAt" to expiry)))
+        }
+        compose.onNodeWithText("Approve once").performScrollTo().performClick()
+        compose.runOnIdle {
+            val before = android.os.SystemClock.elapsedRealtime()
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(35, java.util.concurrent.TimeUnit.SECONDS)
+            assertTrue(android.os.SystemClock.elapsedRealtime() - before >= 35_000)
+        }
+        compose.onNodeWithText("Confirm").performClick()
+        compose.runOnIdle {
+            assertTrue(wire.sent.none { it.optString("method") == "flash:decide" })
+            assertEquals("Permission request or terminal control changed. Refresh Flash Traffic.", model.status)
+        }
+    }
+
     @Test fun opOrdersApplyOnlyTheDraftAndRevisionShownInReview() {
         val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
         val wire = compose.runOnIdle {
@@ -374,27 +456,28 @@ class NativeScreenTest {
         reply("diff:detail", obj("summary" to "one change"))
         compose.runOnIdle { assertTrue(model.detail.contains("one change")) }
         tap("Flash Traffic")
-        reply("flash:list", JSONArray(listOf("other", "build").map { host ->
+        val expires = System.currentTimeMillis() / 1000 + 60
+        reply("flash:list", JSONArray(listOf("other" to "a", "build" to "b").map { (host, marker) ->
             obj("hostId" to host, "name" to "alpha", "state" to "pending", "connected" to true,
-                "id" to "request-$host", "tool" to "test", "action" to "review")
+                "id" to marker.repeat(32), "tool" to "test", "action" to "review", "provider" to "claude", "expiresAt" to expires)
         }))
         compose.onNodeWithText("Take control to respond.").assertExists()
-        compose.onNodeWithText("allow").assertIsNotEnabled()
+        compose.onNodeWithText("Approve once").assertIsNotEnabled()
         compose.onNodeWithText("Take control").performClick()
         reply("terminal:take", obj("canControl" to true))
-        tap("deny")
+        tap("Deny")
         compose.onNodeWithText("Cancel").performClick()
         compose.runOnIdle { assertTrue(wire.sent.none { it.getString("method") == "flash:decide" }) }
-        tap("deny")
+        tap("Deny")
         compose.onNodeWithText("Confirm").performClick()
         compose.runOnIdle {
             val decision = wire.sent.single { it.getString("method") == "flash:decide" }
                 .getJSONArray("args").getJSONObject(0)
-            assertEquals("request-build", decision.getString("id"))
+            assertEquals("b".repeat(32), decision.getString("id"))
             assertEquals("deny", decision.getString("decision"))
         }
         reply("flash:decide", obj())
-        compose.onNodeWithText("deny").assertDoesNotExist()
+        compose.onNodeWithText("Deny").assertDoesNotExist()
     }
 
     @Test fun terminalResizeUsesTheMeasuredPhoneViewport() {

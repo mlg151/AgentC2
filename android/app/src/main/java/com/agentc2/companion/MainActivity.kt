@@ -587,8 +587,9 @@ private fun Tools(m: CompanionModel) {
     Action("Faults") { m.detail = m.inventory.optJSONArray("faults")?.toString(2) ?: "No faults" }
     HistoryCleanupAction(m)
     OpOrders(m)
+    FlashQueue(m)
     val tools = mapOf("Host health" to "health",
-        "Flash Traffic" to "flash:list", "Scheduled jobs" to "scheduled:runs", "SPECOPS" to "specops:list")
+        "Scheduled jobs" to "scheduled:runs", "SPECOPS" to "specops:list")
     tools.forEach { (label, method) ->
         if (m.supports(method) || method == "health") Action(label) {
             m.call(method) { m.detail = if (it is JSONObject) it.toString(2) else it.toString() }
