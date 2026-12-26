@@ -107,6 +107,17 @@ async function reconnect(label) { const previous = current; await mount({ connec
       polls[1].resolve(receipt(polls[1].commandId)); await send.waitFor();
     }
 
+    handlers.set('receipt', async () => { throw Error('Receipt transport offline'); });
+    await draft.fill('Keep the same command after a failed poll');
+    await send.click();
+    const unavailable = page.getByRole('alert').filter({ hasText: 'Receipt transport offline' });
+    await unavailable.waitFor();
+    const afterLostPoll = commands().length;
+    handlers.set('receipt', async (_id, id) => receipt(id));
+    await unavailable.getByRole('button', { name: 'Check action status' }).click();
+    await send.waitFor();
+    assert.equal(commands().length, afterLostPoll);
+
     // A readback may turn an acknowledged send into an uncertain action.
     // The original text must stay out of the composer after acknowledgment.
     handlers.set('submit', async (_id, command) => receipt(command.commandId, 'accepted'));
@@ -157,6 +168,50 @@ async function reconnect(label) { const previous = current; await mount({ connec
     await journalCheck.click();
     await journalCheck.waitFor({ state: 'hidden' });
     assert.equal(commands().length, beforeJournal, 'receipt reconciliation resubmitted the command');
+
+    // Old snapshots may omit the receipt list. A delayed page must not
+    // re-open a command that has already been reconciled.
+    const legacy = snapshot('Legacy receipt page');
+    delete legacy.pendingCommands;
+    delete legacy.session.state;
+    await page.evaluate(value => window.dispatchEvent(new CustomEvent('chat:events', { detail: value })), legacy);
+    await page.getByText('Legacy receipt page', { exact: true }).waitFor();
+    pendingCommandSnapshot = [receipt(journalId, 'accepted'), receipt(journalId, 'completed')];
+    await publish('Obsolete receipts');
+    await page.getByText('Obsolete receipts', { exact: true }).waitFor();
+    assert.equal(await journalCheck.count(), 0);
+    pendingCommandSnapshot = [];
+
+    // Two controls can be in recovery together. A timer or an unknown
+    // response for one must not rewrite the other one's pending state.
+    session.state = 'running';
+    session.activeTurnId = 'pending-controls';
+    await publish('Running with two controls');
+    let pendingStop;
+    handlers.set('submit', async (_id, command) => {
+      if (command.operation === 'stop') pendingStop = command.commandId;
+      return receipt(command.commandId, 'accepted');
+    });
+    handlers.set('receipt', async (_id, id) => receipt(id, id === pendingStop ? 'unknown' : 'dispatching'));
+    await interrupt.click();
+    await until(() => calls.some(([name, id, cmd]) => name === 'receipt' && id === current && cmd === commands().at(-1)[2].commandId), 'Interrupt readback missing');
+    page.once('dialog', dialog => dialog.accept());
+    await stop.click();
+    await uncertain.waitFor();
+    handlers.set('receipt', async (_id, id) => {
+      if (id === pendingStop) throw Error('Stop readback unavailable');
+      return receipt(id, 'dispatching');
+    });
+    await uncertain.getByRole('button', { name: 'Check action status' }).click();
+    const lostStop = page.getByRole('alert').filter({ hasText: 'Stop readback unavailable' });
+    await lostStop.waitFor();
+    handlers.set('receipt', async (_id, id) => receipt(id));
+    await uncertain.getByRole('button', { name: 'Check action status' }).click();
+    await uncertain.waitFor({ state: 'hidden' });
+    session.state = 'idle';
+    session.activeTurnId = null;
+    await publish('Controls settled');
+    await send.waitFor();
 
     // Journal receipts settle persisted queue entries and failed terminal
     // removal retains both the review entry and its recovery fence.
@@ -318,7 +373,7 @@ async function reconnect(label) { const previous = current; await mount({ connec
     await page.getByText(queuedText, { exact: true }).waitFor();
     assert.equal(await draft.inputValue(), '');
     let completeDispatch;
-    handlers.set('submit', async (_id, command) => new Promise(resolve => { completeDispatch = () => resolve(receipt(command.commandId)); }));
+    handlers.set('submit', async (_id, command) => new Promise(resolve => { completeDispatch = () => resolve(receipt(command.commandId, 'accepted')); }));
     session.state = 'idle';
     session.activeTurnId = null;
     await publish('Ready to dispatch persisted prompt');
@@ -332,6 +387,8 @@ async function reconnect(label) { const previous = current; await mount({ connec
       };
       window.restoreQueueStorage = () => { Storage.prototype.setItem = original; };
     }, persistenceKey);
+    // The initial acknowledgement leaves the queue dispatching. It is the
+    // terminal poll that attempts to remove the persisted entry.
     completeDispatch();
     const persistenceAlert = page.getByRole('alert').filter({ hasText: 'the action outcome remains uncertain' });
     await persistenceAlert.getByRole('button', { name: 'Check action status' }).waitFor();
@@ -366,6 +423,25 @@ async function reconnect(label) { const previous = current; await mount({ connec
     await page.getByRole('button', { name: 'Cancel queued prompt 1', exact: true }).click();
     await page.getByText('Original prompt', { exact: true }).waitFor({ state: 'hidden' });
 
+    for (const text of ['First prompt', 'Second prompt']) {
+      await draft.fill(text);
+      await page.getByRole('button', { name: 'Queue', exact: true }).click();
+    }
+    await page.getByRole('button', { name: 'Move queued prompt 1 down' }).click();
+    assert.deepEqual(await page.locator('.chat-queue-text').allTextContents(), ['Second prompt', 'First prompt']);
+    await page.getByRole('button', { name: 'Move queued prompt 2 up' }).click();
+    assert.deepEqual(await page.locator('.chat-queue-text').allTextContents(), ['First prompt', 'Second prompt']);
+    for (const direction of ['1 down', '2 up']) {
+      await page.getByRole('button', { name: 'Move queued prompt ' + direction }).evaluate((button, key) => {
+        const changed = JSON.parse(localStorage.getItem(key)).reverse();
+        localStorage.setItem(key, JSON.stringify(changed));
+        window.dispatchEvent(new StorageEvent('storage', { key, storageArea: localStorage }));
+        button.click();
+      }, duplicateKey);
+      const expected = direction === '1 down' ? ['Second prompt', 'First prompt'] : ['First prompt', 'Second prompt'];
+      await page.locator('.chat-queue-text').first().filter({ hasText: expected[0] }).waitFor();
+      assert.deepEqual(await page.locator('.chat-queue-text').allTextContents(), expected);
+    }
     const otherTab = await context.newPage();
     await otherTab.goto(new URL('/package.json', page.url()).href);
     await otherTab.evaluate((key) => localStorage.setItem(key, JSON.stringify([
@@ -375,6 +451,9 @@ async function reconnect(label) { const previous = current; await mount({ connec
     await page.getByText('Queued behind review in another tab', { exact: true }).waitFor();
     assert.equal(await page.getByRole('button', { name: 'Move queued prompt 2 up' }).isDisabled(), true);
     await page.locator('.chat-queue').screenshot({ path: path.join(directory, 'chat-queue-review-barrier.png') });
+    await page.getByRole('button', { name: 'Cancel queued prompt 2', exact: true }).click();
+    await page.getByText('Queued behind review in another tab', { exact: true }).waitFor({ state: 'hidden' });
+    await page.getByText('Awaiting review in another tab', { exact: true }).waitFor();
     await otherTab.evaluate((key) => localStorage.setItem(key, '[{"text":"Missing command identity"}]'), duplicateKey);
     await page.getByRole('alert').filter({ hasText: 'The saved prompt queue could not be read.' }).waitFor();
     await otherTab.evaluate((key) => localStorage.removeItem(key), duplicateKey);
@@ -393,6 +472,29 @@ async function reconnect(label) { const previous = current; await mount({ connec
     await page.getByRole('alert').filter({ hasText: 'The saved prompt queue changed or could not be read.' }).waitFor();
     assert.equal(await draft.inputValue(), 'Keep my draft after an unobserved queue change');
     assert.equal(commands().length, beforeDuplicates);
+    // A storage event can update the queue ref in the same task as a
+    // user gesture, before React commits the replacement buttons.
+    for (const duplicates of [false, true]) {
+      await page.getByRole('alert').getByRole('button', { name: 'Dismiss chat error' }).click();
+      await send.evaluate((button, { key, duplicates }) => {
+        const entry = { commandId: '00000000-0000-4000-8000-000000000000', text: 'Other tab', status: 'review' };
+        localStorage.setItem(key, JSON.stringify(duplicates ? [entry, entry] : [entry]));
+        window.dispatchEvent(new StorageEvent('storage', { key, storageArea: localStorage }));
+        const random = crypto.getRandomValues;
+        try {
+          if (duplicates) crypto.getRandomValues = bytes => bytes.fill(0);
+          button.click();
+        } finally { crypto.getRandomValues = random; }
+      }, { key: duplicateKey, duplicates });
+      await page.getByRole('alert').filter({ hasText: duplicates ? 'duplicate command IDs' : 'Earlier queued or review prompts' }).waitFor();
+      assert.equal(commands().length, beforeDuplicates);
+      await page.evaluate(key => {
+        localStorage.removeItem(key);
+        window.dispatchEvent(new StorageEvent('storage', { key, storageArea: localStorage }));
+      }, duplicateKey);
+      await send.waitFor();
+    }
+    assert.equal(await draft.inputValue(), 'Keep my draft after an unobserved queue change');
     await page.evaluate((key) => localStorage.removeItem(key), duplicateKey);
     await draft.fill('');
 

@@ -294,6 +294,33 @@ async function commanderDraft(page) {
   assert.equal(last('configureCentcom')[2], 'concurrent-config');
   await page.getByRole('button', { name: 'Use Current Configuration', exact: true }).click();
   assert.equal(await model.inputValue(), 'late-desktop-change');
+
+  // Saving the displayed config without any edits must still include the
+  // revision. An edit made while that write is outstanding belongs to the user.
+  let finishSave;
+  handlers.set('configureCentcom', (config) => new Promise(resolve => {
+    finishSave = () => resolve({ ...concurrent, config, configRevision: 'late-config' });
+  }));
+  await saveConfiguration.click();
+  await until(() => finishSave, 'Unedited save did not reach the gateway');
+  assert.equal(last('configureCentcom')[2], 'late-config');
+  await model.fill('typed-during-save');
+  finishSave();
+  await page.waitForFunction(() => [...document.querySelectorAll('button')].some(b => b.textContent === 'Save Configuration' && !b.disabled));
+  assert.equal(await model.inputValue(), 'typed-during-save');
+
+  // A readback following a failed save may arrive after a newer push.
+  let finishRead;
+  handlers.set('configureCentcom', async () => { throw Error('Concurrent desktop edit'); });
+  handlers.set('centcomState', () => new Promise(resolve => { finishRead = () => resolve(initial); }));
+  await saveConfiguration.click();
+  await until(() => finishRead, 'Configuration readback missing');
+  await page.evaluate(state => window.qaEmit('onCentcomState', state), concurrent);
+  const useCurrent = page.getByRole('button', { name: 'Use Current Configuration', exact: true });
+  await useCurrent.waitFor();
+  finishRead();
+  await useCurrent.click();
+  assert.equal(await model.inputValue(), 'desktop-change');
   await close(page);
   handlers.set('centcomState', async () => { throw Error('Initial commander state unavailable'); });
   await mount(page, 'centcom', { settings: settings() }); await page.getByRole('alert').filter({ hasText: 'Initial commander state unavailable' }).waitFor(); await close(page);
