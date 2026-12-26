@@ -256,6 +256,10 @@ class NativeProtocolTest {
             override fun cancel() { cancelled++ }
         }
         val service = AlertService { _, _, policy, listener ->
+            listener.bindCredentialRevocation {
+                prefs.edit().remove("device.${policy.origin}").apply()
+                true
+            }
             attempts.add(policy.origin to listener)
             socket
         }

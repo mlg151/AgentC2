@@ -28,10 +28,13 @@ internal fun obj(vararg fields: Pair<String, Any?>) =
 internal interface DeviceCredentials {
     fun save(origin: String, cookie: String)
     fun read(origin: String): String?
-    fun forget(origin: String)
+    /** True when the confirmed credential was removed or the pairing was already absent. */
+    fun forget(origin: String, expectedCookie: String): Boolean
 }
 
 internal class Pairings(context: Context) : DeviceCredentials {
+    private companion object { val credentialWrites = Any() }
+
     // Keep the Activity's original address book. Browser cookies have no
     // reliable device/origin binding and must be replaced by a fresh invite.
     val prefs = context.getSharedPreferences("MainActivity", Context.MODE_PRIVATE)
@@ -62,9 +65,11 @@ internal class Pairings(context: Context) : DeviceCredentials {
         cipher.init(Cipher.ENCRYPT_MODE, key())
         cipher.updateAAD(origin.toByteArray())
         val saved = Base64.encodeToString(cipher.iv + cipher.doFinal(cookie.toByteArray()), Base64.NO_WRAP)
-        check(prefs.edit().putString("device.$origin", saved)
-            .putStringSet("origins", prefs.getStringSet("origins", emptySet()).orEmpty() + origin)
-            .putString("origin", origin).commit())
+        synchronized(credentialWrites) {
+            check(prefs.edit().putString("device.$origin", saved)
+                .putStringSet("origins", prefs.getStringSet("origins", emptySet()).orEmpty() + origin)
+                .putString("origin", origin).commit())
+        }
     }
     override fun read(origin: String): String? = runCatching {
         val storedOrigin = credentialOrigin(origin) ?: return null
@@ -74,12 +79,15 @@ internal class Pairings(context: Context) : DeviceCredentials {
         cipher.updateAAD(storedOrigin.toByteArray())
         String(cipher.doFinal(bytes, 12, bytes.size - 12))
     }.getOrNull()
-    override fun forget(origin: String) {
+    override fun forget(origin: String, expectedCookie: String): Boolean = synchronized(credentialWrites) {
+        if (!hasCredential(origin)) return@synchronized true
+        if (read(origin) != expectedCookie) return@synchronized false
         val changes = prefs.edit()
         for (address in addressesFor(origin) + origin) {
             for (prefix in listOf("device", "baseline", "summary", "sync")) changes.remove("$prefix.$address")
         }
         changes.apply()
+        true
     }
 }
 
@@ -88,13 +96,19 @@ internal class CompanionSocketListener(
     private val message: (String) -> Unit,
     private val disconnected: (Boolean) -> Unit
 ) : WebSocketListener() {
+    private var forgetCredential: () -> Boolean = { false }
+
+    fun bindCredentialRevocation(forget: () -> Boolean) {
+        forgetCredential = forget
+    }
+
     override fun onMessage(webSocket: WebSocket, text: String) = message(text)
 
     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = disconnected(false)
 
     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
         webSocket.close(1000, null)
-        disconnected(code == 4001)
+        disconnected(code == 4001 && forgetCredential())
     }
 }
 
@@ -134,15 +148,18 @@ internal class Gateway private constructor(
     }
     fun socket(listener: WebSocketListener, alerts: Boolean = false): WebSocket {
         val cookie = requireNotNull(pairings.read(origin)) { "Pair this device again." }
+        if (listener is CompanionSocketListener) {
+            listener.bindCredentialRevocation { pairings.forget(origin, cookie) }
+        }
         return clientForRequest().newWebSocket(request(if (alerts) "alerts" else "socket", cookie).build(), listener)
     }
-    fun logout() {
-        val cookie = pairings.read(origin) ?: return
+    fun logout(): Boolean {
+        val cookie = pairings.read(origin) ?: return false
         val post = request("logout", cookie).post("{}".toRequestBody("application/json".toMediaType())).build()
         clientForRequest().newCall(post).execute().use {
             check(it.isSuccessful || it.code == 401) { "Desktop unreachable. Revoke this device on the desktop." }
         }
-        pairings.forget(origin)
+        return pairings.forget(origin, cookie)
     }
     companion object {
         private val sharedClient = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)

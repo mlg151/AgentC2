@@ -30,9 +30,14 @@ import javax.net.SocketFactory
 class NativeGatewayTest {
     private val credentials = object : DeviceCredentials {
         val values = mutableMapOf<String, String>()
-        override fun read(origin: String) = values[origin]
-        override fun save(origin: String, cookie: String) { values[origin] = cookie }
-        override fun forget(origin: String) { values.remove(origin) }
+        @Synchronized override fun read(origin: String) = values[origin]
+        @Synchronized override fun save(origin: String, cookie: String) { values[origin] = cookie }
+        @Synchronized override fun forget(origin: String, expectedCookie: String): Boolean {
+            if (origin !in values) return true
+            if (values[origin] != expectedCookie) return false
+            values.remove(origin)
+            return true
+        }
     }
 
     private fun awaitMain(predicate: () -> Boolean) {
@@ -116,7 +121,6 @@ class NativeGatewayTest {
             val model = CompanionModel(RuntimeEnvironment.getApplication()) { _, policy ->
                 Gateway(credentials, policy, client)
             }
-            model.keys.prefs.edit().putString("device.$origin", "fixture").commit()
             model.address = origin
             model.paired = true
             val main = shadowOf(Looper.getMainLooper())
@@ -132,13 +136,13 @@ class NativeGatewayTest {
                 model.connect(origin)
                 awaitMain { model.status.startsWith("Offline") || model.status.startsWith("Device disconnected") }
                 assertTrue(model.paired)
-                assertTrue(model.keys.prefs.contains("device.$origin"))
+                assertNotNull(credentials.read(origin))
                 assertEquals("agenthq-tailnet=fixture", server.takeRequest(5, TimeUnit.SECONDS)?.getHeader("Cookie"))
 
                 main.idleFor(2, TimeUnit.SECONDS)
                 assertEquals("agenthq-tailnet=fixture", server.takeRequest(5, TimeUnit.SECONDS)?.getHeader("Cookie"))
                 awaitMain { model.status.startsWith("Offline") }
-                assertTrue(model.keys.prefs.contains("device.$origin"))
+                assertNotNull(credentials.read(origin))
 
                 model.leaveForeground()
                 main.idleFor(60, TimeUnit.SECONDS)
@@ -146,7 +150,7 @@ class NativeGatewayTest {
                 model.enterForeground()
                 assertEquals("agenthq-tailnet=fixture", server.takeRequest(5, TimeUnit.SECONDS)?.getHeader("Cookie"))
                 awaitMain { model.status.startsWith("Device disconnected") }
-                assertFalse(model.keys.prefs.contains("device.$origin"))
+                assertNull(credentials.read(origin))
                 assertFalse(model.paired)
             } finally {
                 model.leaveForeground()
@@ -168,7 +172,7 @@ class NativeGatewayTest {
                     else -> "agenthq-tailnet=fixture"
                 }
                 override fun save(origin: String, cookie: String) = error("Reconnect cannot pair")
-                override fun forget(origin: String) = error("Transport setup cannot revoke the pairing")
+                override fun forget(origin: String, expectedCookie: String) = error("Transport setup cannot revoke the pairing")
             }
             server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -295,6 +299,54 @@ class NativeGatewayTest {
         gateway.logout()
         assertEquals("__Host-agenthq=fixture", requests.last().header("Cookie"))
         assertNull(credentials.read(origin))
+    }
+
+    @Test fun delayedLogoutCannotForgetAReplacementPairing() {
+        val origin = "https://desk.tail.ts.net:443"
+        val oldCookie = "__Host-agenthq=original-fixture"
+        val newCookie = "__Host-agenthq=replacement-fixture"
+        credentials.save(origin, oldCookie)
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            assertEquals("/api/v1/logout", request.url.encodedPath)
+            assertEquals(oldCookie, request.header("Cookie"))
+            credentials.save(origin, newCookie)
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(204).message("Fixture")
+                .body("".toResponseBody()).build()
+        }.build()
+        assertFalse(Gateway(credentials, ConnectionPolicy.parse(origin)!!, client).logout())
+        assertEquals(newCookie, credentials.read(origin))
+    }
+
+    @Test fun revokingOldControlAndAlertSocketsCannotForgetAReplacementPairing() {
+        MockWebServer().use { server ->
+            server.start()
+            val client = OkHttpClient.Builder()
+                .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", server.port)))
+                .retryOnConnectionFailure(false).build()
+            val origin = "http://100.64.0.1:43127"
+            val current = "agenthq-tailnet=original-fixture"
+            val replacement = "agenthq-tailnet=replacement-fixture"
+            val gateway = Gateway(credentials, ConnectionPolicy.parse(origin)!!, client)
+            for (alerts in listOf(false, true)) for (saved in listOf(replacement, current, null)) {
+                credentials.save(origin, current)
+                val peer = LinkedBlockingQueue<WebSocket>()
+                val revoked = LinkedBlockingQueue<Boolean>()
+                server.enqueue(MockResponse().withWebSocketUpgrade(object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) { peer.add(webSocket) }
+                }))
+                val socket = gateway.socket(CompanionSocketListener({}, { revoked.add(it) }), alerts)
+                try {
+                    val request = requireNotNull(server.takeRequest(5, TimeUnit.SECONDS))
+                    assertTrue(request.requestLine.contains(if (alerts) "/api/v1/alerts " else "/api/v1/socket "))
+                    assertEquals(current, request.getHeader("Cookie"))
+                    if (saved == null) assertTrue(credentials.forget(origin, current)) else credentials.save(origin, saved)
+                    assertTrue(requireNotNull(peer.poll(5, TimeUnit.SECONDS)).close(4001, "fixture revoked"))
+                    assertEquals(saved != replacement, revoked.poll(5, TimeUnit.SECONDS))
+                    assertEquals(replacement.takeIf { saved == replacement }, credentials.read(origin))
+                } finally { socket.cancel() }
+            }
+        }
     }
 
     @Test fun invitationControlAndAlertsUseOnlyAuthenticatedApiEndpoints() {

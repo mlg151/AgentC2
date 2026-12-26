@@ -23,7 +23,7 @@ internal const val REVIEW_SUMMARY_KIND = "review-summary"
 
 /** This connection has no control channel, request API or session handle. */
 class AlertService internal constructor(
-    private val openAlerts: (AlertService, DeviceCredentials, ConnectionPolicy, WebSocketListener) -> WebSocket
+    private val openAlerts: (AlertService, DeviceCredentials, ConnectionPolicy, CompanionSocketListener) -> WebSocket
 ) : Service() {
     constructor() : this({ service, keys, policy, listener ->
         Gateway(keys, policy, service.applicationContext).socket(listener, true)
@@ -120,8 +120,7 @@ class AlertService internal constructor(
                 handler.post {
                     if (generation != attempt) return@post
                     generation++
-                    if (revoked) {
-                        keys.forget(origin)
+                    if (revoked && !keys.hasCredential(origin)) {
                         end()
                     } else {
                         retry("Disconnected · retrying")

@@ -231,7 +231,6 @@ internal class CompanionModel(
 
     private fun forgetDesktop(origin: String) {
         gateway = null
-        keys.forget(origin)
         if (keys.prefs.getString("monitor", null)?.let { ConnectionPolicy.parse(it)?.origin } == origin) monitor(false)
         clearDesktop()
         drafts.keys.removeAll { it.startsWith("$origin/") }
@@ -276,14 +275,16 @@ internal class CompanionModel(
         val current = gateway ?: return
         viewModelScope.launch {
             try {
-                withContext(Dispatchers.IO) { current.logout() }
-                if (gateway === current) {
+                val revoked = withContext(Dispatchers.IO) { current.logout() }
+                if (revoked && gateway === current) {
                     disconnectControl()
                     forgetDesktop(current.origin)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Exception) { status = "Logout failed. Revoke this device on the desktop." }
+            } catch (_: Exception) {
+                if (gateway === current) status = "Logout failed. Revoke this device on the desktop."
+            }
         }
     }
 
