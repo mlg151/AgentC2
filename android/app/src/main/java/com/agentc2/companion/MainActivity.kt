@@ -581,20 +581,17 @@ private fun Commander(m: CompanionModel) {
 @Composable
 private fun Tools(m: CompanionModel) {
     Text(m.address)
-    Action("Hosts & presets") { m.detail = m.bootstrap.optJSONObject("settings")?.toString(2).orEmpty() }
+    HostTools(m)
     Overwatch(m)
     HistorySearch(m)
     FaultQueue(m)
     HistoryCleanupAction(m)
     OpOrders(m)
     FlashQueue(m)
-    val tools = mapOf("Host health" to "health",
-        "Scheduled jobs" to "scheduled:runs", "SPECOPS" to "specops:list")
-    tools.forEach { (label, method) ->
-        if (m.supports(method) || method == "health") Action(label) {
-            m.call(method) { m.detail = if (it is JSONObject) it.toString(2) else it.toString() }
-        } else Text("$label · available on desktop")
-    }
+    ScheduledRuns(m)
+    if (m.supports("specops:list")) Action("SPECOPS", m.connected) {
+        m.call("specops:list") { m.detail = if (it is JSONObject) it.toString(2) else it.toString() }
+    } else Text("SPECOPS · available on desktop")
     Exercises(m)
     if (m.detail.isNotBlank()) SelectionContainer { Text(m.detail) }
     Confirm("Forget this device", "Revoke this phone on " + m.address + "?") { m.logout() }

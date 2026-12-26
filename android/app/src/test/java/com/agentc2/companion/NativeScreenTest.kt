@@ -31,6 +31,149 @@ class NativeScreenTest {
         }
     }
 
+    @Test fun hostToolsKeepConfigurationAndResourceReadingsScopedToHostIds() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val hosts = JSONArray(listOf(
+            obj("id" to "default", "name" to "Build", "kind" to "local", "enabled" to true),
+            obj("id" to "remote", "name" to "Build", "kind" to "ssh", "target" to "build.fixture", "port" to 2222, "enabled" to true),
+            obj("id" to "unused", "name" to "Standby", "kind" to "ssh", "target" to "unused.fixture", "port" to 22, "enabled" to false)
+        ))
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.tab = "Tools"
+            model.bootstrap = obj("settings" to obj("hosts" to hosts, "presets" to JSONArray().put(obj(
+                "id" to "review", "name" to "Review build", "hostId" to "remote", "provider" to "claude", "cwd" to "/repo/build",
+                "roeProfile" to "gated", "attentionHooks" to true, "requiresTerminal" to true,
+                "instructions" to "Private preset instructions"))))
+            model.inventory = obj("hosts" to JSONArray(listOf(obj("id" to "default", "connected" to true),
+                obj("id" to "remote", "connected" to false))))
+            attachSocket(model)
+        }
+        compose.onNodeWithText("Hosts & presets").performScrollTo().performClick()
+        compose.onNodeWithText("Build (default)").assertExists()
+        compose.onNodeWithText("build.fixture · port 2222").assertExists()
+        compose.onNodeWithText("Review build").performScrollTo().assertExists()
+        compose.onNodeWithText("Working directory · /repo/build").assertExists()
+        compose.onNodeWithText("Terminal required").assertExists()
+        compose.onNodeWithText("Private preset instructions", substring = true).assertDoesNotExist()
+        capture("host-presets", requireNotNull(ShadowDialog.getLatestDialog().window))
+        compose.onNodeWithText("Close").performClick()
+        compose.onNodeWithText("Host health").performScrollTo().performClick()
+        compose.runOnIdle {
+            val reading = obj("hostId" to "default", "name" to "Local preview host", "connected" to true,
+                "cpuPercent" to 31, "memoryUsed" to 2_147_483_648L, "memoryTotal" to 4_294_967_296L,
+                "disks" to JSONArray().put(obj("path" to "/", "free" to 4_000_000_000L, "total" to 8_000_000_000L)),
+                "sampledAt" to System.currentTimeMillis())
+            wire.reply(model, "health", JSONArray().put(reading))
+        }
+        compose.onNodeWithText("Build (default)").assertExists()
+        compose.onNodeWithText("Build (remote)").assertExists()
+        compose.onNodeWithText("Standby (unused)").assertExists()
+        compose.onNodeWithText("CPU · ${"%.1f".format(31.0)}%").assertExists()
+        compose.onNodeWithText("Storage /", substring = true).assertExists()
+        compose.onNodeWithText("Unavailable").assertExists()
+        compose.onNodeWithText("Disabled").assertExists()
+        capture("host-health", requireNotNull(ShadowDialog.getLatestDialog().window))
+        compose.runOnIdle {
+            assertTrue(wire.sent.all { it.optString("method") in listOf("state", "inventory", "health") })
+        }
+    }
+
+    @Test fun scheduledRunRecoveryKeepsRetryAndOutputScopedToTheReviewedRun() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val name = "hq-123456789abc"
+        val launch = "e".repeat(32)
+        val run = obj("id" to "run-qa", "jobId" to "daily", "jobName" to "Daily tests", "hostId" to "qa",
+            "provider" to "codex", "status" to "unknown", "sessionKey" to "qa/tmux:$name", "launchId" to launch,
+            "retryBlocked" to true, "startedAt" to "2026-06-01T04:00:00Z", "error" to "Launch acknowledgement unavailable")
+        val noIdentity = obj("id" to "run-build", "jobId" to "daily-build", "jobName" to "Build tests", "hostId" to "build",
+            "provider" to "codex", "status" to "failed", "retryBlocked" to true, "startedAt" to "2026-06-01T05:00:00Z",
+            "exitCode" to 2, "durationMs" to 1400)
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.tab = "Tools"
+            model.bootstrap = obj("capabilities" to JSONArray(listOf("scheduled:runs", "scheduled:retry", "scheduled:reconcile")),
+                "settings" to obj("hosts" to JSONArray(listOf(obj("id" to "qa", "name" to "QA"),
+                    obj("id" to "build", "name" to "Build")))))
+            model.inventory = obj("sessions" to JSONArray(listOf("qa" to "a", "build" to "b").map { (host, generation) ->
+                obj("key" to "$host/tmux:$name", "id" to name, "hostId" to host, "transport" to "terminal",
+                    "canAttach" to true, "terminalGeneration" to generation.repeat(64))
+            }))
+            attachSocket(model)
+        }
+        compose.onNodeWithText("Scheduled jobs").performScrollTo().performClick()
+        compose.runOnIdle { wire.reply(model, "scheduled:runs", JSONArray(listOf(run, noIdentity))) }
+        val list = compose.onNode(hasAnyAncestor(isDialog()) and hasScrollAction())
+        fun row(label: String): SemanticsNodeInteraction {
+            list.performScrollToNode(hasText(label))
+            return compose.onNodeWithText(label)
+        }
+        row("Launch acknowledgement unavailable").assertExists()
+        row("Exit code 2 · ${"%.1f".format(1.4)} s").assertExists()
+        row("Original launch identity unavailable. Reconcile the history first.").assertExists()
+        row("Request retry").assertIsEnabled()
+        assertEquals(1, compose.onAllNodesWithText("Request retry").fetchSemanticsNodes().size)
+        row("Request retry").performClick()
+        compose.onNodeWithText("Queue a retry for Daily tests on QA (qa)?", substring = true).assertExists()
+        compose.onNodeWithText(launch, substring = true).assertExists()
+        capture("scheduled-run-retry", requireNotNull(ShadowDialog.getLatestDialog().window))
+        compose.onNodeWithText("Cancel").performClick()
+        compose.runOnIdle { assertTrue(wire.sent.none { it.optString("method") == "scheduled:retry" }) }
+        row("Request retry").performClick()
+        compose.onNodeWithText("Confirm").performClick()
+        compose.runOnIdle {
+            val args = wire.sent.single { it.optString("method") == "scheduled:retry" }.getJSONArray("args")
+            assertEquals(1, args.length())
+            assertEquals("run-qa", args.getString(0))
+            wire.reply(model, "scheduled:retry", JSONArray(listOf(org.json.JSONObject(run.toString()).put("retryRequested", true), noIdentity)))
+        }
+        row("Retry queued").assertExists()
+        compose.onNodeWithText("Request retry").assertDoesNotExist()
+        row("Open output · qa").performClick()
+        compose.runOnIdle {
+            val args = wire.sent.single { it.optString("method") == "terminal:open" }.getJSONArray("args")
+            assertEquals(name, args.getString(0))
+            assertEquals("qa", args.getString(3))
+            assertEquals("a".repeat(64), args.getString(4))
+            assertTrue(wire.sent.none { it.optString("method") == "terminal:take" || it.optString("method") == "create" })
+        }
+    }
+
+    @Test fun scheduledRunsReadTheRetryOutcomeOnReconnectWithoutResendingIt() {
+        val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
+        val run = obj("id" to "run-fixture", "jobName" to "Fixture tests", "hostId" to "qa", "status" to "uncertain",
+            "provider" to "codex", "retryBlocked" to true, "launchId" to "b".repeat(32), "startedAt" to "2026-06-01T04:00:00Z")
+        val wire = compose.runOnIdle {
+            model.paired = true
+            model.tab = "Tools"
+            model.bootstrap = obj("capabilities" to JSONArray(listOf("scheduled:runs", "scheduled:retry", "scheduled:reconcile")))
+            attachSocket(model)
+        }
+        compose.onNodeWithText("Scheduled jobs").performScrollTo().performClick()
+        compose.runOnIdle { wire.reply(model, "scheduled:runs", JSONArray().put(run)) }
+        compose.onNodeWithText("Request retry").performClick()
+        compose.onNodeWithText("Confirm").performClick()
+        compose.runOnIdle {
+            assertEquals(1, wire.sent.count { it.optString("method") == "scheduled:retry" })
+            model.leaveForeground()
+        }
+        compose.onNodeWithText("Reconnect to read scheduled run history.").assertExists()
+        val restored = compose.runOnIdle { attachSocket(model) }
+        compose.waitUntil(5000) { compose.runOnIdle { restored.sent.any { it.optString("method") == "scheduled:runs" } } }
+        val queued = JSONArray().put(run.put("retryRequested", true))
+        compose.runOnIdle { restored.reply(model, "scheduled:runs", queued) }
+        compose.onNodeWithText("Retry queued").assertExists()
+        compose.onNodeWithText("Request retry").assertDoesNotExist()
+        compose.onNodeWithText("Reconcile history").performClick()
+        compose.runOnIdle {
+            val reconcile = restored.sent.single { it.optString("method") == "scheduled:reconcile" }
+            assertEquals(0, reconcile.getJSONArray("args").length())
+            restored.reply(model, "scheduled:reconcile", queued)
+            assertTrue(restored.sent.none { it.optString("method") == "scheduled:retry" || it.optString("method") == "create" })
+        }
+        compose.onNodeWithText("Scheduled history reconciled.").assertExists()
+    }
+
     @Test fun loopBreakerRequiresControlledReviewAndTheExactFaultForActions() {
         val model = ViewModelProvider(compose.activity)[CompanionModel::class.java]
         val name = "hq-112233445566"

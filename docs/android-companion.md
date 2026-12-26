@@ -26,6 +26,10 @@ From the main **Tools** tab, open **Flash Traffic** to review verified Claude pe
 
 Open **Faults** in the main **Tools** tab to find the terminal for a Loop Breaker fault. **Observe** opens the terminal in read-only mode. Take control and confirm **Review current fault** in the terminal's tools. The desktop applies the preset's auto-interrupt policy if review detects a new fault. Review the named target and fault evidence before confirming an interrupt or reset. When an interrupt's outcome is uncertain, inspect the terminal and refresh the fault before acting again.
 
+Open **Scheduled jobs** in **Tools** to inspect run status, duration, exit codes and available session output. Edit schedules on the desktop. **Reconcile history** checks the saved history without queuing a retry. If the desktop reports an eligible blocked run, **Request retry** confirms the run and host and queues the retry with its original launch identity. If the phone loses the reply, refresh history to verify the request.
+
+Use **Hosts & presets** to check the configured route, preset scope and reported permission defaults. Edit them on the desktop. **Host health** distinguishes a connected host, an unavailable host and a host disabled in settings. It shows the measurements and sample time the desktop reports for each host.
+
 On a managed worktree choose **Send SitRep**, select the destination, and enter the objective and summary. A different host needs an absolute path to its primary checkout. Review the patch, destination and gated permissions before confirming. Run verification commands on the desktop. A changed, incompatible or truncated patch requires further review.
 
 After taking control of a terminal, choose **Tools → Resize** to fit it to the phone’s current terminal area. Observer views redraw when the controller changes the terminal size.
