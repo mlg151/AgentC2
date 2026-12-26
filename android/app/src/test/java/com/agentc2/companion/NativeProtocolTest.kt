@@ -406,6 +406,36 @@ class NativeProtocolTest {
         }
     }
 
+    @Test fun reconnectStopsMonitoringIfNotificationPermissionWasRevokedWhileOffline() {
+        val prefs = model.keys.prefs
+        val main = shadowOf(Looper.getMainLooper())
+        val wire = TestSocket()
+        var attempts = 0
+        lateinit var listener: CompanionSocketListener
+        val service = AlertService { _, _, _, incoming ->
+            attempts++
+            listener = incoming
+            wire
+        }
+        val controller = ServiceController.of(service, Intent()).create()
+        val manager = service.getSystemService(NotificationManager::class.java)
+        try {
+            prefs.edit().putString("monitor", origin).apply()
+            assertEquals(Service.START_STICKY, service.onStartCommand(null, 0, 1))
+            assertEquals(1, attempts)
+            listener.onFailure(wire, java.io.IOException("lost network"), null)
+            main.idle()
+            shadowOf(manager).setNotificationsEnabled(false)
+            main.idleFor(60, TimeUnit.SECONDS)
+            assertEquals("Permission denial must stop the pending reconnect", 1, attempts)
+            assertFalse(prefs.contains("monitor"))
+            assertTrue(manager.activeNotifications.isEmpty())
+            assertTrue(wire.sent.isEmpty())
+        } finally {
+            controller.destroy()
+        }
+    }
+
     @Test fun receiveOnlyServiceReconcilesPrivateAlertsWithoutRepeatingThem() {
         val controller = Robolectric.buildService(AlertService::class.java).create()
         val service = controller.get()

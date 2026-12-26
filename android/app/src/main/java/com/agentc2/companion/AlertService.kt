@@ -107,6 +107,7 @@ class AlertService internal constructor(
     }
 
     private fun connect() {
+        if (!manager.areNotificationsEnabled()) return end()
         val policy = ConnectionPolicy.parse(origin) ?: return end()
         val attempt = ++generation
         val listener = CompanionSocketListener(
